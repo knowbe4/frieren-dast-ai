@@ -24,6 +24,15 @@ from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Proxy-history source tag. The agent-browser is the copilot's own in-process browser, so
+# every request it makes (the login cascade's navigations, the SPA login POST, session
+# probes, browser_navigate) is labeled "copilot" in proxy history — NOT "proxy", which
+# denotes external/manual browsing. The proxy reads this x-dast-source request header to set
+# the entry source and strips it before forwarding upstream (dast/proxy/proxy_server.py);
+# this is the same mechanism send_request / browser_fetch already use to tag their traffic.
+_SOURCE_HEADER = "x-dast-source"
+_SOURCE_LABEL = "copilot"
+
 # Compact page view for the model: forms (with fields), buttons, and links.
 _SNAPSHOT_JS = r"""
 () => {
@@ -233,7 +242,12 @@ class AgentBrowser:
             if not self._headless:
                 logger.info("AgentBrowser launched in headed mode (visible window)")
 
-            self._context = await self._browser.new_context(ignore_https_errors=True)
+            # Tag every request this context makes (navigations, clicks → page loads) with
+            # the copilot source header so the proxy labels them "copilot", not "proxy".
+            self._context = await self._browser.new_context(
+                ignore_https_errors=True,
+                extra_http_headers={_SOURCE_HEADER: _SOURCE_LABEL},
+            )
             if self._read_only:
                 from dast.utils.read_only import make_route_guard
                 await self._context.route("**/*", make_route_guard("agent-browser"))
@@ -447,7 +461,11 @@ class AgentBrowser:
         endpoint without touching the form DOM, so it works regardless of shadow DOM /
         iframes. Returns {ok, status, text, headers}."""
         page = await self._ensure_page()
-        fetch_kwargs: Dict[str, Any] = {"method": "POST", "headers": headers or {}}
+        # Explicit per-request headers can override the context's extra_http_headers, so
+        # re-assert the copilot source tag here (the SPA login POST must read as "copilot").
+        req_headers = dict(headers or {})
+        req_headers.setdefault(_SOURCE_HEADER, _SOURCE_LABEL)
+        fetch_kwargs: Dict[str, Any] = {"method": "POST", "headers": req_headers}
         if body is not None:
             fetch_kwargs["data"] = body
         try:
@@ -542,8 +560,12 @@ class AgentBrowser:
         app's session endpoint to confirm a real account). Returns {ok, status,
         text, headers}. Never raises."""
         page = await self._ensure_page()
+        # Re-assert the copilot source tag (explicit headers can override context defaults),
+        # so the post-login session probe reads as "copilot" in history, not "proxy".
+        req_headers = dict(headers or {})
+        req_headers.setdefault(_SOURCE_HEADER, _SOURCE_LABEL)
         try:
-            resp = await page.request.fetch(url, method="GET", headers=headers or {})
+            resp = await page.request.fetch(url, method="GET", headers=req_headers)
             text = await resp.text()
             return {"ok": True, "status": resp.status, "text": text[:20000],
                     "headers": {k: v for k, v in resp.headers.items()}}

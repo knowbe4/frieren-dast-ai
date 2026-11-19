@@ -30,15 +30,23 @@ logger = get_logger(__name__)
 
 
 async def _confirmed_authenticated(ctx: LoginContext, url: str) -> bool:
-    """URL heuristic first; on an inconclusive URL, the structural verdict.
+    """POSITIVE session proof — NOT the bare "not on a login path" heuristic.
 
-    The old check also required ``url != ctx.url`` — a hash-routed SPA (or one that
-    renders the dashboard at the same path) NEVER left the login URL, so a working
-    login read as failed and the cascade burned its LLM steps for nothing. Now an
-    unchanged URL just falls through to the probe: root wall check + the profile's
-    probe endpoint + session-cookie heuristic.
+    The old check trusted ``looks_authenticated(url)`` FIRST: with no
+    ``success_url_suffix`` that returns True for ANY non-login URL, so when
+    ``auth_url`` is the site ROOT ``/`` (the SPA renders the login at ``/`` without
+    changing the URL) a GUEST session read as authenticated — the false-success the
+    LLM strategy then reported at step 0 with zero login requests. The only URL signal
+    trusted now is an operator-configured ``success_url_suffix`` (ground truth); every
+    other case requires the structural probe to POSITIVELY confirm a session (root-wall
+    check + the profile's session endpoint + a real session cookie — not cf_bm/_ga).
+
+    This keeps the legitimate "SPA renders the dashboard at the same path after a real
+    login" case working: once the form is submitted the server sets a real session
+    cookie, so ``verify_authenticated`` confirms it (tier 4) even though the URL never
+    changed — the distinction is positive session proof, not mere not-on-login-page.
     """
-    if looks_authenticated(url, ctx.success_url_suffix):
+    if ctx.success_url_suffix and looks_authenticated(url, ctx.success_url_suffix):
         return True
     try:
         cookies = await ctx.browser.export_cookies()
@@ -71,7 +79,11 @@ class LlmStrategy:
         history: List[Dict[str, Any]] = []
         for step in range(ctx.max_llm_steps):
             current = await current_url(ctx.browser)
-            if await _confirmed_authenticated(ctx, current):
+            # Only conclude "already authenticated" AFTER at least one action: a no-op
+            # conclusion at step 0 (before any login request) is never a login — it was
+            # the bare-root false-success. Once we have driven the form, a positive
+            # session probe here is a real win (the same-path-dashboard case).
+            if history and await _confirmed_authenticated(ctx, current):
                 logger.info("llm login: solved", url=current, steps=step)
                 return LoginResult(ok=True, engine="llm", url=current,
                                    llm_steps=step, actions=history)
@@ -99,12 +111,19 @@ class LlmStrategy:
                              action=action.get("action"), selector=action.get("selector"))
 
         final = await current_url(ctx.browser)
+        # A no-op attempt (the model stopped / could not act, so ZERO actions were taken)
+        # is never a login: it must not report ok=True and must not be journaled as an
+        # "llm" win (a journaled no-op win is reordered to the FRONT of every future
+        # cascade, so llm then runs before the strategies that actually POST credentials).
+        if not history:
+            logger.info("llm login: no action taken — not a login", url=final)
+            return LoginResult(ok=False, engine="none", url=final, llm_steps=0,
+                               actions=[], error="login not completed (no action taken)")
         authenticated = await _confirmed_authenticated(ctx, final)
-        engine = "llm" if history else "none"
-        logger.info("llm login: finished", ok=authenticated, engine=engine,
+        logger.info("llm login: finished", ok=authenticated, engine="llm",
                     url=final, llm_steps=len(history))
         return LoginResult(
-            ok=authenticated, engine=engine, url=final,
+            ok=authenticated, engine="llm", url=final,
             llm_steps=len(history), actions=history,
             error="" if authenticated else "login not completed",
         )

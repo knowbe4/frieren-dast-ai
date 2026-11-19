@@ -343,6 +343,23 @@ async def _login_profile_with_credentials(ctx: ToolContext, store: Any, profile:
     except Exception as exc:
         logger.debug("activate_login_profile: browser-context seed/verify skipped",
                      slug=profile.slug, error=str(exc)[:120])
+    # Land the agent-browser on an AUTHENTICATED page. The spa_api path authenticates via
+    # a POST /spa/auth/login API call and never navigates, so after a successful login the
+    # visible browser is left parked on the root/login page and looks logged-out even though
+    # the session is valid. Re-navigate to a post-login app page — the app root (auth_url is
+    # the site root for credential-only SPA profiles), falling back to the cascade's final
+    # URL when the origin cannot be derived. Best-effort: a nav error never fails the login.
+    try:
+        from urllib.parse import urlparse as _urlparse2
+        _pr = _urlparse2(auth_url)
+        _landing = (f"{_pr.scheme}://{_pr.netloc}/" if _pr.scheme and _pr.netloc
+                    else (getattr(result, "url", "") or ""))
+        _in_scope = getattr(ctx, "is_in_scope", None)
+        if _landing and (_in_scope is None or _in_scope(_landing)):
+            await browser.navigate(_landing)
+    except Exception as exc:
+        logger.debug("activate_login_profile: post-login navigate skipped",
+                     slug=profile.slug, error=str(exc)[:120])
     try:
         if engine is not None:
             simple = {c["name"]: c.get("value", "") for c in full if c.get("name")}

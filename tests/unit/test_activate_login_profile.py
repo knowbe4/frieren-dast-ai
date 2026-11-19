@@ -46,6 +46,11 @@ class _FakeBrowser:
         self.resynced = 0
         self.cleared_hosts = []
         self.events = []  # ordered log of ("clear", host) / ("seed", cookies)
+        self.navigated = []  # post-login landing navigations (Fix 3)
+
+    async def navigate(self, url, **kwargs):
+        self.navigated.append(url)
+        return {"ok": True, "url": url}
 
     async def export_cookies_full(self):
         return list(self._full)
@@ -166,6 +171,39 @@ async def test_login_profile_with_credentials_clears_context_before_login_then_s
     # Clear happened BEFORE the fresh-session seed (clean slate -> full capture -> re-seed).
     kinds = [e[0] for e in browser.events]
     assert kinds == ["clear", "seed"], kinds
+
+
+@pytest.mark.asyncio
+async def test_login_profile_with_credentials_lands_browser_on_authenticated_page(monkeypatch):
+    # Fix 3: the spa_api path authenticates via a POST and never navigates, so after a
+    # successful login the agent-browser must be re-navigated to a post-login page (the app
+    # root derived from auth_url) so the visible context renders authenticated, not logged-out.
+    _patch_login_deps(monkeypatch, login_ok=True, authed=True)
+    browser = _FakeBrowser()
+    store = _FakeStore()
+    ctx = SimpleNamespace(browser=browser, _session=_FakeEngine(),
+                          is_in_scope=lambda u: True, store=store)
+
+    result = await session_tools._login_profile_with_credentials(ctx, store, _profile())
+
+    assert result["ok"] is True
+    # It landed on the app ROOT (origin of auth_url https://app.x/login), not the login page.
+    assert browser.navigated == ["https://app.x/"], browser.navigated
+
+
+@pytest.mark.asyncio
+async def test_login_profile_with_credentials_does_not_land_on_failed_login(monkeypatch):
+    # A failed login never navigates (and never persists/seeds).
+    _patch_login_deps(monkeypatch, login_ok=False)
+    browser = _FakeBrowser()
+    store = _FakeStore()
+    ctx = SimpleNamespace(browser=browser, _session=_FakeEngine(),
+                          is_in_scope=lambda u: True, store=store)
+
+    result = await session_tools._login_profile_with_credentials(ctx, store, _profile())
+
+    assert result["ok"] is False
+    assert browser.navigated == []
 
 
 @pytest.mark.asyncio

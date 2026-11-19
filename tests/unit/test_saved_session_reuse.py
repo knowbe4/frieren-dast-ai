@@ -84,13 +84,26 @@ async def test_saved_session_not_attempted_without_cookies():
 
 def test_parse_set_cookie_defaults_domain_to_request_host():
     c = AgentBrowser._parse_set_cookie("sid=xyz; Path=/; HttpOnly; Secure", "app.x")
+    # sameSite defaults to Lax (so the context resends it on a top-level navigate).
     assert c == {"name": "sid", "value": "xyz", "domain": "app.x", "path": "/",
-                 "secure": True, "httpOnly": True}
+                 "secure": True, "httpOnly": True, "sameSite": "Lax"}
 
 
 def test_parse_set_cookie_honors_explicit_domain():
     c = AgentBrowser._parse_set_cookie("t=1; Domain=.sub.app.x; Path=/a", "login.app.x")
     assert c["domain"] == "sub.app.x" and c["path"] == "/a"
+
+
+def test_parse_set_cookie_secure_from_attribute_and_samesite():
+    # No Secure attribute -> secure is False (honest, not defaulted on); SameSite honored.
+    c = AgentBrowser._parse_set_cookie("sid=1; Path=/; SameSite=Strict", "app.x")
+    assert c["secure"] is False and c["sameSite"] == "Strict"
+    # SameSite=None without Secure is downgraded to Lax (Chromium would otherwise drop it).
+    c2 = AgentBrowser._parse_set_cookie("sid=1; SameSite=None", "app.x")
+    assert c2["sameSite"] == "Lax"
+    # SameSite=None WITH Secure is preserved.
+    c3 = AgentBrowser._parse_set_cookie("sid=1; SameSite=None; Secure", "app.x")
+    assert c3["sameSite"] == "None" and c3["secure"] is True
 
 
 def test_parse_set_cookie_rejects_malformed():

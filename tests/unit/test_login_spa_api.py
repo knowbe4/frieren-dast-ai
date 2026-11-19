@@ -199,6 +199,47 @@ async def test_spa_api_accepts_when_probe_confirms_session():
 
 
 @pytest.mark.asyncio
+async def test_spa_api_configured_probe_inconclusive_does_not_promote():
+    """A CONFIGURED probe that cannot confirm (None) must NOT journal success or return
+    logged_in — otherwise a 'MFA pending'/empty-204 endpoint poisons the next cascade's
+    front. The candidate is skipped and the login fails."""
+    from dast.session.account_state import AuthProbeConfig
+
+    class _NoSessionBrowser(_FakeBrowser):
+        async def export_cookies(self):
+            return {"_ga": "analytics"}  # no session-looking cookie -> no positive heuristic
+
+    def responder(url):
+        return {"ok": True, "status": 200, "text": '{"redirectTo":"/app/dashboard"}'}
+
+    # The probe endpoint 200s with a non-JSON body (verdict None); the root is a non-wall 200.
+    browser = _NoSessionBrowser(responder)
+    probe = AuthProbeConfig(probe_url="/spa/session", expect_json_path="user.id")
+    result = await spa_api.attempt(browser, "https://app.x/login", "e@x", "p",
+                                   store=_FakeStore(), session=_FakeSession(), probe=probe)
+    assert result.get("ok") is False
+    assert result.get("logged_in") is False
+
+
+@pytest.mark.asyncio
+async def test_spa_api_no_probe_inconclusive_still_succeeds_legacy():
+    """No probe configured: an inconclusive confirm (None) falls back to legacy success,
+    so a genuinely-good login on an app with no probe still works."""
+    class _NoSessionBrowser(_FakeBrowser):
+        async def export_cookies(self):
+            return {"_ga": "analytics"}  # no session cookie -> confirm is inconclusive
+
+    def responder(url):
+        return {"ok": True, "status": 200, "text": '{"redirectTo":"/app/dashboard"}'}
+
+    browser = _NoSessionBrowser(responder)
+    result = await spa_api.attempt(browser, "https://app.x/login", "e@x", "p",
+                                   store=_FakeStore(), session=_FakeSession())  # probe=None
+    assert result.get("ok") is True
+    assert result.get("verified") is None  # inconclusive, accepted because no probe configured
+
+
+@pytest.mark.asyncio
 async def test_spa_api_probe_expect_cookie_gates_success():
     """A configured expect_cookie is a hard expectation: missing → contradicted →
     the candidate is rejected even though the body looked successful."""

@@ -69,3 +69,45 @@ async def test_adaptive_login_refuses_placeholder_email(monkeypatch) -> None:
     })
     assert result["ok"] is False
     assert "placeholder" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_adaptive_login_refuses_email_equals_password(monkeypatch) -> None:
+    """A model with no real creds pastes the profile SLUG into BOTH fields — refuse it
+    and steer to activate_login_profile instead of POSTing a slug as the credential."""
+    async def _boom(*a, **k):
+        raise AssertionError("cascade must not run for a slug-as-credential")
+
+    monkeypatch.setattr(login_cascade, "adaptive_login", _boom)
+    ctx = SimpleNamespace(browser=object(), is_in_scope=lambda u: True,
+                          store=None, _session=None)
+    result = await _adaptive_login(ctx, {
+        "url": "https://app.example.com/login",
+        "email": "is8804-account-b",
+        "password": "is8804-account-b",
+    })
+    assert result["ok"] is False
+    assert "activate_login_profile" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_adaptive_login_refuses_email_that_is_a_profile_slug(monkeypatch) -> None:
+    """An email that resolves to an existing login-profile slug means the model pasted a
+    slug — refuse and steer to activate_login_profile (which reads the encrypted creds)."""
+    async def _boom(*a, **k):
+        raise AssertionError("cascade must not run for a profile slug")
+
+    monkeypatch.setattr(login_cascade, "adaptive_login", _boom)
+    import dast.profiles.store as store_mod
+    monkeypatch.setattr(store_mod, "load_profile",
+                        lambda slug: object() if slug == "is8804-account-b" else None)
+    ctx = SimpleNamespace(browser=object(), is_in_scope=lambda u: True,
+                          store=None, _session=None)
+    result = await _adaptive_login(ctx, {
+        "url": "https://app.example.com/login",
+        "email": "is8804-account-b",
+        "password": "a-different-value",
+    })
+    assert result["ok"] is False
+    assert "activate_login_profile" in result["error"]
+    assert "slug" in result["error"].lower()

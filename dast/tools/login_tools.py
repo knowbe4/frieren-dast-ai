@@ -60,6 +60,27 @@ async def _adaptive_login(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
             "active login profile/session: just make your request directly (the session "
             "auto-relogins from the profile on 401/expiry). Do not call login tools with "
             "made-up credentials.")}
+    # Same guard family: a model that lacks the real creds tends to paste the only handle it
+    # has — the login-profile SLUG — as BOTH email and password, or a slug as the email. Neither
+    # is a credential; posting it is noise that can trip account lockout. Steer to
+    # activate_login_profile, which reads the encrypted creds itself (the model never sees them).
+    if email == password:
+        return {"ok": False, "error": (
+            "refusing to log in with email == password (both are "
+            f"'{email}') — that is not a real credential pair, it looks like a profile slug or "
+            "placeholder pasted into both fields. If you want to authenticate a saved login "
+            "profile, call activate_login_profile(slug=...) instead — it reads the encrypted "
+            "username/password itself; you never pass them here.")}
+    try:
+        from dast.profiles.store import load_profile as _load_profile
+        if _load_profile(email) is not None:
+            return {"ok": False, "error": (
+                f"'{email}' is a saved login-profile slug, not a credential. Call "
+                f"activate_login_profile(slug='{email}') to authenticate as that profile — it "
+                "reads the encrypted username/password itself (you never see them). Do not pass a "
+                "profile slug to browser_login.")}
+    except Exception:  # noqa: BLE001 — the profile lookup is a guard, never break login on it
+        pass
     if not ctx.is_in_scope(url):
         return {"ok": False, "error": "url is out of scope", "url": url}
     success_url_suffix = str(args.get("success_url_suffix", "")).strip() or None

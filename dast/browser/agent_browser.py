@@ -282,10 +282,18 @@ class AgentBrowser:
             name, domain = c.get("name"), (c.get("domain") or "").lstrip(".")
             if not name or not domain:
                 continue
+            secure = bool(c.get("secure", True))
+            # Carry a valid sameSite so the context RESENDS the cookie on a top-level navigate;
+            # Playwright export gives Strict/Lax/None, older saved sessions may omit it (-> Lax).
+            same_site = str(c.get("sameSite") or "Lax")
+            if same_site not in ("Strict", "Lax", "None"):
+                same_site = "Lax"
+            if same_site == "None" and not secure:
+                same_site = "Lax"
             pw_cookies.append({
                 "name": name, "value": c.get("value", ""), "domain": domain,
-                "path": c.get("path", "/"), "secure": bool(c.get("secure", True)),
-                "httpOnly": bool(c.get("httpOnly", False)),
+                "path": c.get("path", "/"), "secure": secure,
+                "httpOnly": bool(c.get("httpOnly", False)), "sameSite": same_site,
             })
         if pw_cookies:
             try:
@@ -370,10 +378,18 @@ class AgentBrowser:
             name, domain = c.get("name"), (c.get("domain") or "").lstrip(".")
             if not name or not domain:
                 continue
+            secure = bool(c.get("secure", True))
+            # Carry a valid sameSite so the context RESENDS the cookie on a top-level navigate;
+            # Playwright export gives Strict/Lax/None, older saved sessions may omit it (-> Lax).
+            same_site = str(c.get("sameSite") or "Lax")
+            if same_site not in ("Strict", "Lax", "None"):
+                same_site = "Lax"
+            if same_site == "None" and not secure:
+                same_site = "Lax"
             pw_cookies.append({
                 "name": name, "value": c.get("value", ""), "domain": domain,
-                "path": c.get("path", "/"), "secure": bool(c.get("secure", True)),
-                "httpOnly": bool(c.get("httpOnly", False)),
+                "path": c.get("path", "/"), "secure": secure,
+                "httpOnly": bool(c.get("httpOnly", False)), "sameSite": same_site,
             })
         if not pw_cookies:
             return 0
@@ -455,7 +471,11 @@ class AgentBrowser:
         name = name.strip()
         if not name:
             return None
-        domain, path, secure, http_only = default_host, "/", True, False
+        # ``secure`` is read from the attribute (NOT defaulted on) and ``sameSite`` defaults to
+        # "Lax" — Playwright's add_cookies needs a valid sameSite, and a cookie added without one
+        # can be stored but not RESENT on a top-level navigate, so the browser context ends up
+        # unauthenticated even though the Set-Cookie landed (the browser-context login bug).
+        domain, path, secure, http_only, same_site = default_host, "/", False, False, "Lax"
         for attr in parts[1:]:
             key, _, val = attr.partition("=")
             key = key.strip().lower()
@@ -467,10 +487,17 @@ class AgentBrowser:
                 secure = True
             elif key == "httponly":
                 http_only = True
+            elif key == "samesite" and val.strip():
+                same_site = {"strict": "Strict", "lax": "Lax", "none": "None"}.get(
+                    val.strip().lower(), "Lax")
         if not domain:
             return None
+        # Chromium rejects a SameSite=None cookie that is not Secure, and add_cookies is
+        # all-or-nothing — downgrade so one such cookie can't drop the whole batch.
+        if same_site == "None" and not secure:
+            same_site = "Lax"
         return {"name": name, "value": value.strip(), "domain": domain,
-                "path": path, "secure": secure, "httpOnly": http_only}
+                "path": path, "secure": secure, "httpOnly": http_only, "sameSite": same_site}
 
     async def api_get(self, url: str, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """Network-level GET through the browser context (carries its cookies/bearer,

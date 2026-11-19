@@ -314,14 +314,51 @@ class AgentBrowser:
             logger.debug("AgentBrowser: export_cookies failed", error=str(exc))
             return {}
 
-    async def clear_cookies(self) -> None:
-        """Clear all browser cookies so stale sessions don't interfere with login."""
-        if self._context is not None:
+    async def clear_cookies(self, host: Optional[str] = None) -> None:
+        """Clear browser-context cookies so stale sessions don't interfere with login.
+
+        ``host=None`` clears ALL context cookies (the reset path used before a login-page
+        navigate). When a *host* is given, clear only cookies in that host's cookie scope
+        (sibling-subdomain aware), so clearing one target's polluted session in a shared
+        reuse-one-browser run does not wipe another host's live session. Falls back to a
+        full clear if the per-host enumeration/clear cannot run. Best-effort: never raises."""
+        if self._context is None:
+            return
+        if not host:
             try:
                 await self._context.clear_cookies()
                 logger.info("AgentBrowser cookies cleared")
             except Exception as exc:
                 logger.debug("AgentBrowser: clear_cookies failed", error=str(exc))
+            return
+        from dast.proxy.auth_headers import host_matches_cookie_scope
+        try:
+            current = await self._context.cookies()
+        except Exception as exc:
+            logger.debug("AgentBrowser: scoped clear read failed, clearing all",
+                         host=host, error=str(exc)[:120])
+            try:
+                await self._context.clear_cookies()
+            except Exception:
+                pass
+            return
+        cleared = 0
+        for c in current:
+            name = c.get("name")
+            domain = (c.get("domain") or "").lstrip(".")
+            if not name or not domain:
+                continue
+            if not host_matches_cookie_scope(domain, host):
+                continue
+            try:
+                # Clear by name+domain (any path) using the cookie's own stored domain so the
+                # Playwright filter matches exactly; omit path so all paths for the pair go.
+                await self._context.clear_cookies(name=name, domain=c.get("domain"))
+                cleared += 1
+            except Exception as exc:
+                logger.debug("AgentBrowser: per-cookie clear failed",
+                             name=name, error=str(exc)[:80])
+        logger.info("AgentBrowser cleared host-scoped cookies", host=host, count=cleared)
 
     async def resync_cookies(self) -> int:
         """Re-read cookies from the proxy jar into the browser context.

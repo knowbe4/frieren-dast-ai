@@ -258,6 +258,20 @@ async def _login_profile_with_credentials(ctx: ToolContext, store: Any, profile:
                    if getattr(cred, "totp_secret", "")
                    and may_use_totp(getattr(profile, "test_account", False), cred.username)
                    else "")
+    # Clean slate: a warm agent-browser CONTEXT polluted by a prior failed attempt or an
+    # /app/login navigate (stale CSRF-TOKEN / stale _knowbe4_session_new) makes the
+    # double-submit login capture only a PARTIAL session — the server, seeing an existing
+    # session, re-issues the CSRF cookie but not the httpOnly session cookie, so capture lands
+    # 2 cookies instead of 4 and the resulting session is invalid (401) even though login
+    # reports success. Clear this host's context cookies BEFORE driving the login so it starts
+    # from zero; the fresh full session is re-seeded via seed_saved_session below.
+    try:
+        from urllib.parse import urlparse as _urlparse
+        _login_host = (_urlparse(auth_url).hostname or "").lower()
+        await browser.clear_cookies(host=_login_host or None)
+    except Exception as exc:
+        logger.debug("activate_login_profile: pre-login cookie clear skipped",
+                     slug=profile.slug, error=str(exc)[:120])
     try:
         from dast.browser.login_cascade import adaptive_login
         from dast.session.account_state import AuthProbeConfig

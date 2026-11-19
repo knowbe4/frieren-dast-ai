@@ -44,13 +44,20 @@ class _FakeBrowser:
             {"name": "sid", "value": "s", "domain": "app.x", "sameSite": "Lax"}]
         self.seeded = None
         self.resynced = 0
+        self.cleared_hosts = []
+        self.events = []  # ordered log of ("clear", host) / ("seed", cookies)
 
     async def export_cookies_full(self):
         return list(self._full)
 
     async def seed_saved_session(self, cookies):
         self.seeded = cookies
+        self.events.append(("seed", cookies))
         return len(cookies)
+
+    async def clear_cookies(self, host=None):
+        self.cleared_hosts.append(host)
+        self.events.append(("clear", host))
 
     async def resync_cookies(self):
         self.resynced += 1
@@ -138,6 +145,27 @@ async def test_login_profile_with_credentials_seeds_browser_context(monkeypatch)
     # ...and the jar/named session were also populated (parity with send_request).
     assert store.imported is not None
     assert engine._last_login["url"] == "https://app.x/login"
+
+
+@pytest.mark.asyncio
+async def test_login_profile_with_credentials_clears_context_before_login_then_seeds(monkeypatch):
+    # A warm/polluted agent-browser context (stale CSRF/session from a prior attempt) makes
+    # the double-submit login capture only a partial session. The credential login must clear
+    # this host's context cookies BEFORE driving the login, then re-seed the fresh full session.
+    _patch_login_deps(monkeypatch, login_ok=True, authed=True)
+    browser = _FakeBrowser()
+    store = _FakeStore()
+    ctx = SimpleNamespace(browser=browser, _session=_FakeEngine(),
+                          is_in_scope=lambda u: True, store=store)
+
+    result = await session_tools._login_profile_with_credentials(ctx, store, _profile())
+
+    assert result["ok"] is True
+    # Scoped to the auth_url host.
+    assert browser.cleared_hosts == ["app.x"]
+    # Clear happened BEFORE the fresh-session seed (clean slate -> full capture -> re-seed).
+    kinds = [e[0] for e in browser.events]
+    assert kinds == ["clear", "seed"], kinds
 
 
 @pytest.mark.asyncio

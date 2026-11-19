@@ -273,21 +273,14 @@ def strip_pasted_secret_headers(headers: Dict[str, str]) -> list:
 _CALLER_AUTH_HEADER_NAMES = ("cookie", "authorization", "x-csrf-token", "x-xsrf-token")
 
 
-def strip_caller_auth_headers(headers: Dict[str, str]) -> list:
-    """Remove ALL caller-supplied auth headers (``Cookie``/``Authorization``/
-    ``X-CSRF-Token``/``X-XSRF-Token``), case-insensitive, mutating ``headers``; return the
-    stripped header NAMES.
-
-    For the copilot-facing tools (``browser_fetch``, ``send_request``) where the managed
-    session/browser is the sole source of truth for auth: the copilot repeatedly pastes a
-    STALE raw Cookie/Bearer/CSRF token into the headers arg, and that override breaks the
-    request (the live session would otherwise supply the right one). Unlike
-    :func:`strip_pasted_secret_headers` this drops the header regardless of whether the value
-    looks like a raw secret. Every other caller header (Origin/Referer/Content-Type/Accept/
-    X-Requested-With/...) is left untouched."""
-    stripped = []
+def strip_caller_auth_headers(headers) -> List[str]:
+    """Remove every caller-supplied auth header, mutating *headers* in place, and return
+    the stripped header NAMES. ``headers`` may be any mutable mapping or ``None``."""
+    if not isinstance(headers, dict):
+        return []
+    stripped: List[str] = []
     for name in list(headers.keys()):
-        if name.lower() in _CALLER_AUTH_HEADER_NAMES:
+        if str(name).lower() in _CALLER_AUTH_HEADER_NAMES:
             headers.pop(name, None)
             stripped.append(name)
     return stripped

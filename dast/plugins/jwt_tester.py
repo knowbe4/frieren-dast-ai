@@ -89,6 +89,43 @@ def _escalate_claims(payload: dict) -> dict:
     return out
 
 
+class _BrowserResp:
+    """Minimal httpx.Response look-alike so browser_fetch results flow through the
+    same ``_accepted``/``_finding`` code the httpx path uses."""
+
+    def __init__(self, result: dict) -> None:
+        self.status_code: int = int(result.get("status") or 0)
+        self.text: str = result.get("body") or ""
+
+        class _H(dict):
+            def get(self, k, default=None):  # case-insensitive
+                for kk, vv in self.items():
+                    if kk.lower() == str(k).lower():
+                        return vv
+                return default
+
+        self.headers = _H(result.get("headers") or {})
+
+
+async def _browser_send(ctx, method: str, url: str, headers: dict,
+                        body: Optional[str]):
+    """Replay a request through the live browser (Origin/Referer + credentials) with
+    no_attach, so a FORGED token is what's actually tested. Returns a _BrowserResp or
+    None on failure."""
+    from dast.tools.base import run_tool
+    try:
+        result = await run_tool(ctx, "browser_fetch", {
+            "url": url, "method": method, "body": body,
+            "headers": headers, "no_attach": True,
+        })
+    except Exception as exc:
+        logger.debug("JWT tester: browser_fetch failed", url=url, error=str(exc)[:120])
+        return None
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None
+    return _BrowserResp(result)
+
+
 # ── plugin ─────────────────────────────────────────────────────────────────
 
 class JwtTesterPlugin(ProxyPlugin):
@@ -166,35 +203,76 @@ class JwtTesterPlugin(ProxyPlugin):
             baseline_text = baseline.text
             baseline_len = len(baseline_text)
 
+            # Origin-gate fallback: when httpx got 401/403 on an Authorization-header JWT
+            # and a live copilot browser is published on the store, httpx may simply be
+            # blind to an Origin/Referer gate (it can't carry them). Retry the baseline
+            # through the browser (no_attach: the forged/real token we send is what's
+            # tested, not the session's). If the browser reaches the endpoint, run every
+            # probe through it. Authorization-location only — an in-page fetch can't set a
+            # Cookie header, so cookie-location JWTs stay on httpx.
+            browser = getattr(store, "active_browser", None)
+            use_browser = False
+            browser_ctx = None
+            if location == "header" and baseline_status in (401, 403) and browser is not None:
+                from dast.tools.context import ToolContext
+                browser_ctx = ToolContext(store=store, browser=browser)
+                b_base = await _browser_send(browser_ctx, entry.method, entry.url,
+                                             forward_headers, body)
+                if b_base is not None and 200 <= b_base.status_code < 300 and len(b_base.text) > 50:
+                    use_browser = True
+                    baseline = b_base
+                    baseline_status = b_base.status_code
+                    baseline_text = b_base.text
+                    baseline_len = len(baseline_text)
+                    log_event("JWT Tester", "info",
+                              "Origin-gated endpoint — switching JWT probes to the live browser",
+                              url=entry.url, source="plugin")
+                    # No-Bearer oracle: still 2xx WITHOUT the Authorization header? Then the
+                    # session COOKIE (which rides every in-page fetch) is the real credential,
+                    # not the JWT — any forged-token 2xx would be a cookie FP. Skip.
+                    no_bearer = {k: v for k, v in forward_headers.items()
+                                 if k.lower() != "authorization"}
+                    b_oracle = await _browser_send(browser_ctx, entry.method, entry.url,
+                                                   no_bearer, body)
+                    if (b_oracle is not None and 200 <= b_oracle.status_code < 300
+                            and len(b_oracle.text) > 50):
+                        log_event("JWT Tester", "info",
+                                  "Skipping — endpoint authenticated by session cookie, not the JWT",
+                                  url=entry.url, source="plugin")
+                        return
+
             # Verify the JWT is actually enforced: send request without auth header.
             # If the server still responds with matching status+body, the endpoint doesn't
             # use this JWT for authorization — skip all JWT attack tests to avoid FPs.
-            no_auth_headers = {k: v for k, v in forward_headers.items()
-                               if k.lower() not in ("authorization", "cookie")}
-            try:
-                no_auth_resp = await client.request(
-                    entry.method, entry.url, headers=no_auth_headers,
-                    content=body.encode() if body else None,
-                )
-                if (no_auth_resp.status_code not in (401, 403)
-                        and baseline_status in (401, 403)):
-                    log_event("JWT Tester", "info",
-                              "Skipping — endpoint accessible without JWT "
-                              f"(no-auth {no_auth_resp.status_code}, baseline {baseline_status})",
-                              url=entry.url, source="plugin")
-                    return
-                # If unauthenticated request gets same success status and non-trivially
-                # similar body length, the JWT isn't doing auth — bail out entirely.
-                if (no_auth_resp.status_code == baseline_status
-                        and baseline_status not in (401, 403)
-                        and len(no_auth_resp.text) > 50
-                        and abs(len(no_auth_resp.text) - baseline_len) < baseline_len * 0.2):
-                    log_event("JWT Tester", "info",
-                              "Skipping JWT tests — endpoint accessible without auth token",
-                              url=entry.url, source="plugin")
-                    return
-            except Exception as exc:
-                logger.debug("no-auth baseline check failed; proceeding with JWT tests", url=entry.url, error=str(exc))
+            # (httpx path only; the browser path did its own no-Bearer oracle above.)
+            if not use_browser:
+                no_auth_headers = {k: v for k, v in forward_headers.items()
+                                   if k.lower() not in ("authorization", "cookie")}
+                try:
+                    no_auth_resp = await client.request(
+                        entry.method, entry.url, headers=no_auth_headers,
+                        content=body.encode() if body else None,
+                    )
+                    if (no_auth_resp.status_code not in (401, 403)
+                            and baseline_status in (401, 403)):
+                        log_event("JWT Tester", "info",
+                                  "Skipping — endpoint accessible without JWT "
+                                  f"(no-auth {no_auth_resp.status_code}, baseline {baseline_status})",
+                                  url=entry.url, source="plugin")
+                        return
+                    # If unauthenticated request gets same success status and non-trivially
+                    # similar body length, the JWT isn't doing auth — bail out entirely.
+                    if (no_auth_resp.status_code == baseline_status
+                            and baseline_status not in (401, 403)
+                            and len(no_auth_resp.text) > 50
+                            and abs(len(no_auth_resp.text) - baseline_len) < baseline_len * 0.2):
+                        log_event("JWT Tester", "info",
+                                  "Skipping JWT tests — endpoint accessible without auth token",
+                                  url=entry.url, source="plugin")
+                        return
+                except Exception as exc:
+                    logger.debug("no-auth baseline check failed; proceeding with JWT tests",
+                                 url=entry.url, error=str(exc))
 
             def _accepted(resp) -> bool:
                 if resp is None:
@@ -226,8 +304,11 @@ class JwtTesterPlugin(ProxyPlugin):
                     return False
                 return True
 
-            async def _try(new_token: str) -> Tuple[Optional[httpx.Response], dict]:
+            async def _try(new_token: str) -> Tuple[Optional[object], dict]:
                 h = _swap_token(forward_headers, header_name, location, new_token)
+                if use_browser:
+                    resp = await _browser_send(browser_ctx, entry.method, entry.url, h, body)
+                    return resp, h
                 try:
                     resp = await client.request(
                         entry.method, entry.url, headers=h,

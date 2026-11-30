@@ -581,10 +581,18 @@ class CopilotService:
         """Close and detach this session's own AgentBrowser, if any."""
         browser = session.pop("_agent_browser", None)
         if browser is not None:
+            self._unpublish_active_browser(browser)
             try:
                 await browser.close()
             except Exception as exc:
                 logger.debug("session AgentBrowser close error", error=str(exc))
+
+    def _unpublish_active_browser(self, browser) -> None:
+        """Clear the store's active-browser registry, but only if it still points at
+        THIS browser — an older session's teardown must not wipe a newer run's handle."""
+        store = getattr(self._ctx, "store", None)
+        if store is not None and getattr(store, "active_browser", None) is browser:
+            store.active_browser = None
 
     async def _session_reaper(self) -> None:
         """Periodically close browsers for sessions idle/blocked longer than the TTL."""
@@ -1019,6 +1027,10 @@ class CopilotService:
         # each turn so a session_name set after browser creation still propagates.
         if browser is not None:
             browser.session_name = getattr(session.get("engine"), "session_name", None)
+            # Publish to the store so session-agnostic plugins (jwt_tester) can replay
+            # through the live authenticated browser. Cleared (identity-checked) on teardown.
+            if ctx.store is not None:
+                ctx.store.active_browser = browser
         tool_ctx = AgentToolContext(
             proxy_port=ctx.proxy_port,
             dashboard_port=getattr(ctx, "dashboard_port", 8088),
@@ -1354,6 +1366,7 @@ class CopilotService:
         # open per stopped run. pop() makes this idempotent with _cleanup_session.
         browser = session.pop("_agent_browser", None)
         if browser is not None:
+            self._unpublish_active_browser(browser)
             try:
                 from dast.utils.tasks import spawn_tracked
                 spawn_tracked(browser.close(), name="close-session-browser-on-stop")
@@ -2041,6 +2054,7 @@ class CopilotService:
         # and browser.close() is async, so schedule it as a tracked task.
         browser = session.pop("_agent_browser", None)
         if browser is not None:
+            self._unpublish_active_browser(browser)
             try:
                 from dast.utils.tasks import spawn_tracked
                 spawn_tracked(browser.close(), name="close-session-browser")

@@ -210,6 +210,9 @@ _FETCH_SCHEMA = {
         "headers": {"type": "object", "description": "Request headers (Content-Type defaults to application/json). "
                     "Never set Cookie or Authorization: the browser session supplies them."},
         "body": {"type": "string", "description": "Request body (JSON string for POST/PUT)."},
+        "no_attach": {"type": "boolean", "description": "Send the caller's EXACT headers — do "
+                      "not strip caller auth or inject the session's cookie/CSRF/Bearer. For "
+                      "auth-testing (e.g. forged-token probes). Routed in-page for Origin/Referer."},
     },
     "required": ["url"],
 }
@@ -259,16 +262,25 @@ async def _fetch(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     headers = dict(args.get("headers") or {"Content-Type": "application/json"})
     body = args.get("body")
 
+    # no_attach: send the caller's EXACT headers — do not strip caller auth, do not
+    # re-inject the session's cookie/CSRF/Bearer. Needed for auth-testing (e.g. the JWT
+    # tester's forged-token probes), where clobbering the forged token with the live
+    # session's real token would make the test meaningless. Always routed in-page below so
+    # the browser still supplies Origin/Referer for origin-gated endpoints.
+    no_attach = bool(args.get("no_attach"))
+
     # Drop any caller-pasted auth (Cookie/Authorization/X-CSRF-Token/X-XSRF-Token): the
     # browser session owns the jar + CSRF, and a stale hand-pasted value overrides it and
     # breaks the request (THE recurring copilot failure). Keep every other caller header
     # (Origin/Referer/Content-Type/Accept/X-Requested-With/...). attach() below re-injects
     # the live session's cookie/CSRF/Bearer.
-    from dast.proxy.auth_headers import strip_caller_auth_headers
-    dropped_auth = strip_caller_auth_headers(headers)
-    if dropped_auth:
-        logger.debug("browser_fetch dropped caller-supplied auth header(s)",
-                     headers=",".join(dropped_auth))
+    dropped_auth: list = []
+    if not no_attach:
+        from dast.proxy.auth_headers import strip_caller_auth_headers
+        dropped_auth = strip_caller_auth_headers(headers)
+        if dropped_auth:
+            logger.debug("browser_fetch dropped caller-supplied auth header(s)",
+                         headers=",".join(dropped_auth))
     if not any(k.lower() == "content-type" for k in headers):
         headers["Content-Type"] = "application/json"
 
@@ -282,39 +294,43 @@ async def _fetch(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     # its OWN native XHR; page.request.fetch does not carry that, so a tool fetch 401s while
     # the app's native calls 200. The MITM proxy captured that Bearer — attach the freshest
     # non-expired one for this host, but only when the caller did not supply an Authorization.
-    caller_had_auth = any(k.lower() == "authorization" for k in headers)
-    try:
-        from urllib.parse import unquote
-        raw_cookies = await browser.export_cookies()
-        # CSRF cookies arrive percent-encoded from the browser; attach() does not unquote,
-        # so decode here or the SPA 403s a state-changing call on a mismatched token.
-        cookie_map = {k: unquote(str(v)) for k, v in (raw_cookies or {}).items()}
-    except Exception:
-        cookie_map = {}
-
-    bearer_rec = None
-    if not caller_had_auth and getattr(ctx, "store", None):
+    if no_attach:
+        # Raw passthrough: the caller's headers ARE the request (forged-token testing).
+        fetch_headers = dict(headers)
+    else:
+        caller_had_auth = any(k.lower() == "authorization" for k in headers)
         try:
-            from dast.session.auth_provider import scan_history_bearer
-            _parsed = urlparse(url)
-            bearer_rec = scan_history_bearer(
-                ctx.store, _parsed.hostname or "", _parsed.path or "/")
-        except Exception as exc:
-            logger.debug("browser_fetch: bearer resolution failed", error=str(exc)[:120])
-    # When the browser already has session cookies for this host, skip the
-    # captured Bearer — cookie-auth endpoints (e.g. KMSAT /graphql) reject
-    # the extra Authorization header even though the cookies are valid.
-    if bearer_rec and cookie_map:
-        logger.debug("browser_fetch: skipping captured Bearer (session cookies present)")
-        bearer_rec = None
+            from urllib.parse import unquote
+            raw_cookies = await browser.export_cookies()
+            # CSRF cookies arrive percent-encoded from the browser; attach() does not unquote,
+            # so decode here or the SPA 403s a state-changing call on a mismatched token.
+            cookie_map = {k: unquote(str(v)) for k, v in (raw_cookies or {}).items()}
+        except Exception:
+            cookie_map = {}
 
-    fetch_headers = dict(headers)
-    from dast.session.auth_provider import attach as _attach
-    _res = _attach(fetch_headers, transport="browser", cookies=cookie_map,
-                   bearer_rec=bearer_rec)
-    if _res.attached_bearer:
-        logger.debug("browser_fetch: attached captured Bearer",
-                     host=urlparse(url).hostname)
+        bearer_rec = None
+        if not caller_had_auth and getattr(ctx, "store", None):
+            try:
+                from dast.session.auth_provider import scan_history_bearer
+                _parsed = urlparse(url)
+                bearer_rec = scan_history_bearer(
+                    ctx.store, _parsed.hostname or "", _parsed.path or "/")
+            except Exception as exc:
+                logger.debug("browser_fetch: bearer resolution failed", error=str(exc)[:120])
+        # When the browser already has session cookies for this host, skip the
+        # captured Bearer — cookie-auth endpoints (e.g. KMSAT /graphql) reject
+        # the extra Authorization header even though the cookies are valid.
+        if bearer_rec and cookie_map:
+            logger.debug("browser_fetch: skipping captured Bearer (session cookies present)")
+            bearer_rec = None
+
+        fetch_headers = dict(headers)
+        from dast.session.auth_provider import attach as _attach
+        _res = _attach(fetch_headers, transport="browser", cookies=cookie_map,
+                       bearer_rec=bearer_rec)
+        if _res.attached_bearer:
+            logger.debug("browser_fetch: attached captured Bearer",
+                         host=urlparse(url).hostname)
 
     # Two transports:
     #  - page.request.fetch (APIRequestContext): carries the context jar but does NOT run in
@@ -374,7 +390,14 @@ async def _fetch(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
             return None
 
     same_origin = _same_origin(url, page.url)
-    if same_origin:
+    if no_attach:
+        # Force in-page: the browser supplies Origin/Referer (what an origin gate wants)
+        # and sends exactly fetch_headers (the forged token). page.request.fetch would omit
+        # Origin and fail the gate. Note: in-page fetch also rides the jar cookies
+        # (credentials:'include'), so the caller must use the no-Bearer oracle (below) to
+        # rule out cookie-auth before trusting a forged-Bearer 2xx.
+        result = await _via_inpage()
+    elif same_origin:
         result = await _via_inpage()
         if result is None:  # the evaluate itself threw — try the network transport
             result = await _via_apirequest()

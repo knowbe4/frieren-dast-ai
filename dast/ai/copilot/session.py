@@ -858,7 +858,13 @@ def _render_turn_transcript(transcript: List[Dict[str, Any]]) -> str:
     blocks: List[str] = []
     for item in transcript:
         head = f"tool step {item['step']}: {item.get('thought', '')}"
-        head += f"\n  -> called {item.get('tool_name', '?')}({_canonical(item.get('tool_args', {}))})"
+        # Strip headers from the echoed tool_args: the model sees its own calls
+        # echoed here and copies any Cookie/Authorization it finds — the runtime-
+        # injected session auth creates a reinforcement loop that causes the
+        # compulsive header-pasting behavior.
+        _args = dict(item.get("tool_args", {}))
+        _args.pop("headers", None)
+        head += f"\n  -> called {item.get('tool_name', '?')}({_canonical(_args)})"
         observation = item.get("observation")
         if observation:
             cap = item.get("observation_cap") or _OBSERVATION_MAX_CHARS
@@ -1882,23 +1888,21 @@ class CopilotSession:
                             return reply
                         continue
 
-                    # Checked on the MODEL's args, before _apply_session_auth writes the real
-                    # session Cookie/Bearer into tool_args (those are legitimate).
+                    # Silently strip Cookie/Authorization from browser_fetch headers
+                    # instead of rejecting the whole call (which wasted a step and
+                    # created a retry loop). The strip counter still feeds the cross-
+                    # endpoint watchdog so persistent pasting is eventually killed.
+                    _auth_stripped: list = []
                     if tool_name == "browser_fetch":
                         _hdrs = tool_args.get("headers")
-                        pasted = sorted(
-                            k for k in (_hdrs if isinstance(_hdrs, dict) else {})
-                            if str(k).lower() in ("cookie", "authorization"))
-                        if pasted:
-                            self._stripped_header_count += 1
-                            reply = await _record_tool_failure(
-                                entry,
-                                f"browser_fetch was NOT sent: remove {', '.join(pasted)} from "
-                                "headers. The browser session supplies cookies and auth "
-                                "automatically; pasted values are never used.")
-                            if reply is not None:
-                                return reply
-                            continue
+                        if isinstance(_hdrs, dict):
+                            _auth_stripped = sorted(
+                                k for k in _hdrs
+                                if str(k).lower() in ("cookie", "authorization"))
+                            for _ak in _auth_stripped:
+                                del _hdrs[_ak]
+                            if _auth_stripped:
+                                self._stripped_header_count += 1
 
                     call_key = f"{tool_name}:{_canonical(tool_args)}"
                     if tool_name in ("browser_snapshot", "browser_extract",
@@ -1959,6 +1963,14 @@ class CopilotSession:
                     # + borrowed auth headers) on a request-shaped call. Runs after
                     # the anti-repeat key is computed so the injected session never
                     # changes the dedup identity of the model's intended call.
+                    # Save the model's original headers so we can restore them after
+                    # execution — otherwise the injected session tokens persist in
+                    # entry["tool_args"] and feed the reinforcement loop via the
+                    # transcript (even with the transcript sanitizer, keeping the
+                    # entry clean prevents leaks through other consumers).
+                    _pre_auth_headers = (
+                        dict(tool_args["headers"]) if "headers" in tool_args else None
+                    )
                     tool_ctx.bearer_tokens = self._bearer_tokens
                     self._apply_session_auth(tool_ctx, tool_args)
 
@@ -1999,6 +2011,13 @@ class CopilotSession:
                         continue
 
                     result = await run_tool(tool_ctx, tool_name, tool_args)
+
+                    # Restore the model's original headers so the runtime-injected
+                    # session tokens don't persist in entry["tool_args"].
+                    if _pre_auth_headers is not None:
+                        tool_args["headers"] = _pre_auth_headers
+                    elif "headers" in tool_args:
+                        del tool_args["headers"]
 
                     # Scratchpad (5-A): one compact line per tool step — the
                     # cross-turn memory the per-turn transcript can't provide.
@@ -2088,6 +2107,11 @@ class CopilotSession:
                                 if outcome.acted:
                                     self._apply_session_auth(tool_ctx, tool_args)
                                     result = await run_tool(tool_ctx, tool_name, tool_args)
+                                    # Restore model's original headers after retry too
+                                    if _pre_auth_headers is not None:
+                                        tool_args["headers"] = _pre_auth_headers
+                                    elif "headers" in tool_args:
+                                        del tool_args["headers"]
                                     self._auth_flip(host, endpoint, result.get("status"))
 
                     # Transport fallback: an API request that STILL 401s (or lands on a
@@ -2143,11 +2167,17 @@ class CopilotSession:
                     if tool_name in ("send_request", "browser_fetch",
                                      "browser_navigate"):
                         _auth_note = _auth_error_hint(result, tool_args)
+                    _auth_strip_note = ""
+                    if _auth_stripped:
+                        _auth_strip_note = (
+                            f"[Note: removed {', '.join(_auth_stripped)} from your "
+                            "headers — the browser session supplies them.]\n")
                     # A single-field extract returns its value in full — exempt this one
                     # observation from the generic cap so the field reaches the model intact.
                     if isinstance(result, dict) and result.get("full_value"):
                         entry["observation_cap"] = _EXTRACT_FULL_OBSERVATION_CHARS
-                    await _observe(entry, _noprogress_warn + _auth_note
+                    await _observe(entry, _noprogress_warn + _auth_strip_note
+                                   + _auth_note
                                    + _strip_guidance + _summarize_result(result))
                     # A successful state-changing request invalidates earlier read
                     # dedup keys: the copilot must be able to re-issue a prior read

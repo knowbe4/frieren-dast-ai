@@ -15,6 +15,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   FORGED token is what's actually tested; and `jwt_tester` falls back to the browser when an
   Authorization-header JWT baselines 401/403, using a no-Bearer oracle to rule out cookie-auth
   endpoints before trusting a result.
+- **copilot: truncation-placeholder URL no longer dead-ends a run** — when the model ran out of
+  output budget mid tool-call and stubbed its URL with a placeholder (e.g. `https://<UNKNOWN>/graphql`,
+  typically after inlining a large GraphQL body + pasted auth headers), the live scope gate
+  (`CopilotSession._scope_gate`) treated it as a real out-of-scope host and raised an operator
+  approve-pause that halted the autonomous run. It now detects the placeholder (`_is_placeholder_url`)
+  before any pause and returns a corrective, self-correctable observation telling the model to
+  re-issue with the complete absolute URL (and to keep large bodies in `variables` / drop pasted
+  auth headers). Live navigate/fetch/send URLs are not silently backfilled — the model must re-issue
+  the URL it intended.
 
 ### Added (sub-agents & mission loop round 5-C)
 - **AttackSubagent — the XBOW pattern** (5-C-1) — candidates the scan could not

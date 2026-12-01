@@ -591,7 +591,9 @@ async def test_session_auth_injects_jar_cookies_and_borrowed_headers():
     captured: Dict[str, Any] = {}
 
     async def fake_run_tool(_ctx, _name, args):
-        captured["args"] = args
+        # Snapshot headers at execution time — after _apply_session_auth has
+        # injected them but before the post-execution restore cleans them up.
+        captured["headers"] = dict(args.get("headers", {}))
         return {"ok": True, "status": 200}
 
     steps = [
@@ -604,7 +606,7 @@ async def test_session_auth_injects_jar_cookies_and_borrowed_headers():
          patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
         await session.send("go", ctx, on_event=on_event, wait_for_human=_deny_human())
 
-    headers = captured["args"]["headers"]
+    headers = captured["headers"]
     assert headers["Cookie"] == "session=abc"  # from the host-scoped jar
     # Authorization is NOT borrowed from the global history directly (that would
     # leak a token across concurrent sessions); it is captured into this engine's
@@ -628,7 +630,7 @@ async def test_session_auth_never_overwrites_model_set_headers():
     captured: Dict[str, Any] = {}
 
     async def fake_run_tool(_ctx, _name, args):
-        captured["args"] = args
+        captured["headers"] = dict(args.get("headers", {}))
         return {"ok": True, "status": 200}
 
     steps = [
@@ -642,7 +644,7 @@ async def test_session_auth_never_overwrites_model_set_headers():
          patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
         await session.send("go", ctx, on_event=on_event, wait_for_human=_deny_human())
 
-    headers = captured["args"]["headers"]
+    headers = captured["headers"]
     assert headers["Authorization"] == "Bearer MINE"  # model's header preserved
     assert headers["Cookie"] == "session=abc"  # jar cookie still added
 
@@ -666,7 +668,7 @@ async def test_session_auth_strips_model_pasted_stale_cookie():
     captured: Dict[str, Any] = {}
 
     async def fake_run_tool(_ctx, _name, args):
-        captured["args"] = args
+        captured["headers"] = dict(args.get("headers", {}))
         return {"ok": True, "status": 200}
 
     steps = [
@@ -681,7 +683,7 @@ async def test_session_auth_strips_model_pasted_stale_cookie():
          patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
         await session.send("go", ctx, on_event=on_event, wait_for_human=_deny_human())
 
-    headers = captured["args"]["headers"]
+    headers = captured["headers"]
     # stale cookie replaced with the active jar session
     assert "STALE" not in headers["Cookie"]
     assert "session=ACTIVE" in headers["Cookie"]
@@ -1391,6 +1393,153 @@ def test_summarize_result_passes_full_value_result_through():
     token = "J" * 1500
     out = _summarize_result({"ok": True, "values": [token], "full_value": True})
     assert token in out
+
+
+# ── header-pasting reinforcement loop fix ─────────────────────────────────────
+
+
+def test_turn_transcript_strips_headers_from_tool_args():
+    """The turn transcript must NOT echo request headers back to the model —
+    runtime-injected Cookie/Authorization creates a reinforcement loop that
+    causes the compulsive header-pasting behavior."""
+    transcript = [
+        {"step": 1, "thought": "probe", "tool_name": "send_request",
+         "tool_args": {"url": "https://app.example.test/api",
+                       "method": "GET",
+                       "headers": {"Cookie": "session=SECRET",
+                                   "Authorization": "Bearer TOKEN",
+                                   "Content-Type": "application/json"}}},
+    ]
+    rendered = _render_turn_transcript(transcript)
+    assert "SECRET" not in rendered
+    assert "TOKEN" not in rendered
+    assert "Cookie" not in rendered
+    assert "Authorization" not in rendered
+    # The URL and method ARE shown (they're not in headers)
+    assert "app.example.test/api" in rendered
+    assert "GET" in rendered
+
+
+def test_turn_transcript_preserves_non_header_args():
+    """Stripping headers must not affect other tool_args fields."""
+    transcript = [
+        {"step": 1, "thought": "probe", "tool_name": "send_request",
+         "tool_args": {"url": "https://app.example.test/x", "method": "POST",
+                       "body": '{"query":"{ me { id } }"}'}},
+    ]
+    rendered = _render_turn_transcript(transcript)
+    assert "app.example.test/x" in rendered
+    assert "POST" in rendered
+    assert "me { id }" in rendered
+
+
+def test_turn_transcript_does_not_mutate_original_entry():
+    """Stripping headers for rendering must use a copy, not mutate the entry."""
+    entry = {"step": 1, "thought": "t", "tool_name": "send_request",
+             "tool_args": {"url": "https://app.example.test/x",
+                           "headers": {"Cookie": "session=abc"}}}
+    _render_turn_transcript([entry])
+    assert "headers" in entry["tool_args"]
+    assert entry["tool_args"]["headers"]["Cookie"] == "session=abc"
+
+
+_BROWSER_FETCH_TOOL = _FakeTool(
+    "browser_fetch",
+    input_schema={"properties": {"url": {}, "method": {}, "headers": {}, "body": {}},
+                  "required": ["url"]},
+)
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_pasted_cookie_silently_stripped():
+    """browser_fetch with Cookie/Authorization in headers should proceed (not be
+    rejected). The auth keys are silently stripped and a note appears in the
+    observation."""
+    session = CopilotSession("s-bfstrip")
+    events, on_event = _collector()
+    tools = _TOOLS + [_BROWSER_FETCH_TOOL]
+
+    captured: Dict[str, Any] = {}
+
+    async def fake_run_tool(_ctx, name, args):
+        captured["name"] = name
+        captured["args"] = dict(args)
+        captured["headers"] = dict(args.get("headers", {}))
+        return {"ok": True, "status": 200, "body": "{}"}
+
+    steps = [
+        {"action": "call_tool", "thought": "fetch", "tool_name": "browser_fetch",
+         "tool_args": {"url": "https://in.scope/graphql",
+                       "method": "POST",
+                       "headers": {"Cookie": "session=STALE",
+                                   "Authorization": "Bearer OLD",
+                                   "Content-Type": "application/json"},
+                       "body": '{"query":"{ me { id } }"}'}},
+        {"action": "reply", "thought": "done", "message": "ok"},
+    ]
+    ctx = _FakeCtx()
+    ctx.store = _FakeStore(cookies=[], entries=[])
+
+    with patch("dast.tools.all_tools", return_value=tools), \
+         patch("dast.tools.run_tool", new=fake_run_tool), \
+         patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
+        reply = await session.send("go", ctx, on_event=on_event,
+                                   wait_for_human=_deny_human())
+
+    assert reply.message == "ok"
+    assert reply.blocked_reason == ""
+    # The tool WAS called (not rejected)
+    assert captured["name"] == "browser_fetch"
+    # Cookie and Authorization were stripped BEFORE the tool ran
+    assert "Cookie" not in captured["headers"]
+    assert "Authorization" not in captured["headers"]
+    # Content-Type survived the strip
+    assert captured["headers"].get("Content-Type") == "application/json"
+    # The observation mentions the strip
+    observations = [e.get("observation", "") for e in events
+                    if e.get("type") == "observation"]
+    assert any("removed" in obs and "Cookie" in obs for obs in observations)
+
+
+@pytest.mark.asyncio
+async def test_entry_headers_cleaned_after_session_auth_injection():
+    """After _apply_session_auth injects cookies and run_tool executes, the
+    entry's tool_args.headers must be restored to the model's original values
+    (not the runtime-injected session tokens)."""
+    session = CopilotSession("s-clean-hdrs")
+    events, on_event = _collector()
+
+    store = _FakeStore(
+        cookies=[{"name": "session", "value": "INJECTED_BY_RUNTIME"}],
+        entries=[],
+    )
+    ctx = _FakeCtx()
+    ctx.store = store
+
+    async def fake_run_tool(_ctx, _name, _args):
+        return {"ok": True, "status": 200, "body": "{}"}
+
+    steps = [
+        {"action": "call_tool", "thought": "probe", "tool_name": "send_request",
+         "tool_args": {"url": "https://in.scope/api", "method": "GET",
+                       "headers": {"Content-Type": "application/json"}}},
+        {"action": "reply", "thought": "done", "message": "ok"},
+    ]
+
+    with patch("dast.tools.all_tools", return_value=_TOOLS), \
+         patch("dast.tools.run_tool", new=fake_run_tool), \
+         patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
+        reply = await session.send("go", ctx, on_event=on_event,
+                                   wait_for_human=_deny_human())
+
+    assert reply.message == "ok"
+    # Check the transcript entry's tool_args — should have model's original
+    # Content-Type but NOT the injected session cookie
+    entry_args = reply.transcript[0]["tool_args"]
+    hdrs = entry_args.get("headers", {})
+    assert hdrs.get("Content-Type") == "application/json"
+    assert "INJECTED_BY_RUNTIME" not in str(hdrs)
+    assert "x-dast-cookies-injected" not in hdrs
 
 
 # --- 5-A-1: progress scratchpad (cross-turn memory) --------------------------

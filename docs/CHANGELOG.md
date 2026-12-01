@@ -104,6 +104,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Findings tab gains a "Pentest report" button, per-finding "Retest" buttons
   and POE/verdict badges.
 
+### Fixed (header-pasting reinforcement loop)
+- **copilot: break the header-pasting reinforcement loop** — the model
+  compulsively pasted Cookie/Authorization into tool_args because
+  `_apply_session_auth` injected real session tokens into the same dict
+  the turn transcript echoed back, creating a reinforcement loop. Three
+  fixes: (1) `_render_turn_transcript` now strips `headers` from the
+  echoed tool_args so the model never sees injected session tokens;
+  (2) `browser_fetch` with pasted Cookie/Authorization is silently
+  stripped and the call proceeds (instead of rejecting and burning a
+  step); (3) runtime-injected headers are restored to the model's
+  originals after tool execution so the entry dict stays clean.
+
 ### Fixed (offensive round pre-flight)
 - `diff_responses` advertised to MCP clients always failed with "needs the
   in-process store"; store-less contexts now fetch both entries from the

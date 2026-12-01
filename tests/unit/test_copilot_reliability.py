@@ -1,5 +1,5 @@
-"""Copilot reliability guards: model-pasted session headers on browser_fetch are rejected at
-dispatch (while the copilot's OWN injected session still flows), the header-strip watchdog
+"""Copilot reliability guards: model-pasted session headers on browser_fetch are silently
+stripped (while the copilot's OWN injected session still flows), the header-strip watchdog
 guides before it kills, and dedup state resets on every auth-state change."""
 
 from __future__ import annotations
@@ -20,7 +20,11 @@ from tests.unit.test_copilot_session import (
     _FakeTool,
 )
 
-_FETCH_TOOLS = _TOOLS + [_FakeTool("browser_fetch")]
+_FETCH_TOOLS = _TOOLS + [_FakeTool(
+    "browser_fetch",
+    input_schema={"properties": {"url": {}, "method": {}, "headers": {}, "body": {}},
+                  "required": ["url"]},
+)]
 
 
 def _fetch_step(headers: Dict[str, str] | None = None, url: str = "https://in.scope/api") -> Dict[str, Any]:
@@ -49,16 +53,24 @@ def _jar_ctx() -> _FakeCtx:
     return ctx
 
 
-# ── browser_fetch: reject model-pasted Cookie/Authorization at dispatch ──
+# ── browser_fetch: silently strip model-pasted Cookie/Authorization ──
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header", ["Cookie", "cookie", "COOKIE", "Authorization", "authorization"])
-async def test_browser_fetch_pasted_session_header_is_rejected_not_sent(header):
-    run_tool = AsyncMock(return_value={"ok": True, "status": 200})
+async def test_browser_fetch_pasted_session_header_is_silently_stripped(header):
+    called = {"count": 0}
+
+    async def run_tool(_ctx, name, args):
+        called["count"] += 1
+        return {"ok": True, "status": 200}
+
     reply, obs = await _drive(CopilotSession("s-rej"), _jar_ctx(),
                               [_fetch_step({header: "x"}), _REPLY], run_tool)
-    run_tool.assert_not_called()
-    assert any("NOT sent" in o and header in o for o in obs)
+    # The tool IS called (not rejected — silent strip)
+    assert called["count"] == 1
+    # The observation notes the strip, not a rejection
+    assert any("removed" in o for o in obs)
+    assert not any("NOT sent" in o for o in obs)
     assert reply.message == "ok"
 
 

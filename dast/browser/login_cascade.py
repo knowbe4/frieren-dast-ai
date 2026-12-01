@@ -51,6 +51,29 @@ def _journal(url: str, outcome: str, **fields: str) -> None:
         logger.debug("adaptive_login: journal write failed", error=str(exc)[:120])
 
 
+def _should_journal_success(result: "LoginResult", verified: Optional[bool]) -> bool:
+    """Whether a strategy's ``ok=True`` should be LEARNED as this host's winner.
+
+    The journal reorders a learned winner to the FRONT of every future cascade, so a
+    FALSE success poisons every later login (llm got journaled, then ran before the
+    form/spa_api strategies that actually POST credentials — every later login a no-op).
+    Refuse to journal when:
+
+    * the structural probe POSITIVELY CONTRADICTS the win (``verified is False``); or
+    * it is a NO-OP win with no positive confirmation — zero actions AND zero llm_steps
+      AND the engine is ``llm``/``none`` (the engines that decide ``ok`` from the URL and
+      can report a no-op). A probe-unconfigured win (``verified is None``) is otherwise
+      still learned (legacy fail-open), but only when it did real login work; the form
+      strategy's reach-based wins (engine ``deterministic``) are unaffected.
+    """
+    if verified is False:
+        return False
+    noop = not result.actions and result.llm_steps == 0
+    if verified is not True and noop and result.engine in ("llm", "none"):
+        return False
+    return True
+
+
 async def _verify_cascade_success(ctx: "LoginContext", result: "LoginResult") -> Optional[bool]:
     """Structural probe of a strategy-reported success (tri-state). The form/llm
     strategies decide ``ok`` from URL heuristics — a poisoned winner journaled as
@@ -116,19 +139,24 @@ async def adaptive_login(
         # a terminal MFA wall, or (below) the final fall-through outcome is.
         if strategy.name != "spa_api":
             if result.ok:
-                # Journal only probe-verified successes: a heuristic win that the
-                # structural probe CONTRADICTS must not be learned as a winner.
+                # Journal only confirmable wins: a heuristic win the structural probe
+                # CONTRADICTS, or a NO-OP win with no positive confirmation, must not be
+                # learned as this host's winner (it gets reordered to the front of every
+                # future cascade).
                 verified = await _verify_cascade_success(ctx, result)
-                if verified is False:
-                    _journal(url, "error", strategy=result.engine,
-                             reason="login heuristic contradicted by structural session probe")
-                    logger.info("adaptive_login: heuristic win not journaling as success "
-                                "(probe contradicted)", strategy=result.engine, url=url)
-                else:
+                if _should_journal_success(result, verified):
                     fields = {"strategy": result.engine, "success_url": result.url}
                     if verified is True:
                         fields["verified"] = "1"
                     _journal(url, "success", **fields)
+                else:
+                    reason = ("login heuristic contradicted by structural session probe"
+                              if verified is False else
+                              "login reported success with no action and no positive "
+                              "session confirmation")
+                    _journal(url, "error", strategy=result.engine, reason=reason)
+                    logger.info("adaptive_login: win not journaled as success",
+                                strategy=result.engine, url=url, verified=verified)
             elif result.terminal:
                 _journal(url, "error", strategy=result.engine,
                          reason=result.error or "login not completed")

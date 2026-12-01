@@ -210,6 +210,10 @@ _ACTIVATE_SCHEMA = {
     "properties": {
         "slug": {"type": "string", "description": "Slug of a saved login profile (from list_login_profiles) "
                                                   "to load into a named session + the live jar so scans authenticate."},
+        "fresh": {"type": "boolean", "description": "When true, ignore (and clear) any stale saved session on "
+                                                    "the profile and log in LIVE from its stored credentials. Use "
+                                                    "this when a previous session went guest/expired and a normal "
+                                                    "activate keeps reusing the stale session. Default false."},
     },
     "required": ["slug"],
 }
@@ -254,6 +258,20 @@ async def _login_profile_with_credentials(ctx: ToolContext, store: Any, profile:
                    if getattr(cred, "totp_secret", "")
                    and may_use_totp(getattr(profile, "test_account", False), cred.username)
                    else "")
+    # Clean slate: a warm agent-browser CONTEXT polluted by a prior failed attempt or an
+    # /app/login navigate (stale CSRF-TOKEN / stale _knowbe4_session_new) makes the
+    # double-submit login capture only a PARTIAL session — the server, seeing an existing
+    # session, re-issues the CSRF cookie but not the httpOnly session cookie, so capture lands
+    # 2 cookies instead of 4 and the resulting session is invalid (401) even though login
+    # reports success. Clear this host's context cookies BEFORE driving the login so it starts
+    # from zero; the fresh full session is re-seeded via seed_saved_session below.
+    try:
+        from urllib.parse import urlparse as _urlparse
+        _login_host = (_urlparse(auth_url).hostname or "").lower()
+        await browser.clear_cookies(host=_login_host or None)
+    except Exception as exc:
+        logger.debug("activate_login_profile: pre-login cookie clear skipped",
+                     slug=profile.slug, error=str(exc)[:120])
     try:
         from dast.browser.login_cascade import adaptive_login
         from dast.session.account_state import AuthProbeConfig
@@ -302,6 +320,46 @@ async def _login_profile_with_credentials(ctx: ToolContext, store: Any, profile:
     except Exception as exc:
         logger.warning("activate_login_profile: session persist failed", slug=profile.slug,
                        error=str(exc)[:160])
+    # Seed the AGENT-BROWSER CONTEXT from the freshly exported cookies. The jar/named-session
+    # now carry the session (so send_request/repeater authenticate), but browser_navigate /
+    # browser_fetch run in the Playwright context, which is only lazily re-synced from the jar —
+    # so without this a top-level navigate renders /login and browser_fetch 401s even though the
+    # login succeeded. seed_saved_session re-adds the cookies with correct domain/sameSite so a
+    # navigate sends them. Then assert and warn (not fail) if it still probes unauthenticated.
+    try:
+        if full:
+            await browser.seed_saved_session(full)
+            from dast.session.account_state import (
+                AuthProbeConfig as _AuthProbeConfig,
+                session_is_authenticated as _session_is_authenticated,
+            )
+            verdict = await _session_is_authenticated(
+                browser, auth_url, _AuthProbeConfig.from_profile(profile))
+            if verdict is False:
+                logger.warning("activate_login_profile: logged in and jar seeded, but the "
+                               "agent-browser context still probes unauthenticated after seeding "
+                               "— browser_navigate/browser_fetch may not carry the session",
+                               slug=profile.slug)
+    except Exception as exc:
+        logger.debug("activate_login_profile: browser-context seed/verify skipped",
+                     slug=profile.slug, error=str(exc)[:120])
+    # Land the agent-browser on an AUTHENTICATED page. The spa_api path authenticates via
+    # a POST /spa/auth/login API call and never navigates, so after a successful login the
+    # visible browser is left parked on the root/login page and looks logged-out even though
+    # the session is valid. Re-navigate to a post-login app page — the app root (auth_url is
+    # the site root for credential-only SPA profiles), falling back to the cascade's final
+    # URL when the origin cannot be derived. Best-effort: a nav error never fails the login.
+    try:
+        from urllib.parse import urlparse as _urlparse2
+        _pr = _urlparse2(auth_url)
+        _landing = (f"{_pr.scheme}://{_pr.netloc}/" if _pr.scheme and _pr.netloc
+                    else (getattr(result, "url", "") or ""))
+        _in_scope = getattr(ctx, "is_in_scope", None)
+        if _landing and (_in_scope is None or _in_scope(_landing)):
+            await browser.navigate(_landing)
+    except Exception as exc:
+        logger.debug("activate_login_profile: post-login navigate skipped",
+                     slug=profile.slug, error=str(exc)[:120])
     try:
         if engine is not None:
             simple = {c["name"]: c.get("value", "") for c in full if c.get("name")}
@@ -338,6 +396,21 @@ async def _activate_login_profile(ctx: ToolContext, args: Dict[str, Any]) -> Dic
     profile = load_profile(slug)
     if profile is None:
         return {"ok": False, "error": f"no login profile with slug '{slug}'"}
+    # Forced fresh login: a stale saved_session can strand activation on a guest session
+    # and the only way to clear it used to be hand-editing the encrypted field. `fresh=true`
+    # drops the saved session and logs in LIVE from the stored credentials instead.
+    if bool(args.get("fresh", False)):
+        if getattr(profile, "saved_session", None):
+            try:
+                from dast.profiles.store import save_profile
+                profile.saved_session = None
+                save_profile(profile)
+                logger.info("activate_login_profile: fresh=true — cleared stale saved session",
+                            slug=slug)
+            except Exception as exc:
+                logger.warning("activate_login_profile: could not clear saved session",
+                               slug=slug, error=str(exc)[:120])
+        return await _login_profile_with_credentials(ctx, store, profile)
     state = getattr(profile, "saved_session", None) or {}
     cookies = state.get("cookies") or []
     if not cookies:

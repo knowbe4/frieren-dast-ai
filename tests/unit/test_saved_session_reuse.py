@@ -25,10 +25,14 @@ class _ReuseBrowser:
         self.seeded = 0
         self.logged_in = False
         self.navigated = []
+        self.cookies_cleared = 0
 
     async def seed_saved_session(self, cookies):
         self.seeded = len(cookies)
         return self.seeded
+
+    async def clear_cookies(self, host=None):
+        self.cookies_cleared += 1
 
     async def api_get(self, url, headers=None):
         return self._probe
@@ -72,6 +76,44 @@ async def test_saved_session_falls_through_when_stale():
 
 
 @pytest.mark.asyncio
+async def test_saved_session_clears_stale_cookies_on_failure():
+    # When the probe detects a stale session, the seeded cookies must be cleared from
+    # the browser context so subsequent strategies (spa_api, llm) start clean.
+    browser = _ReuseBrowser({"ok": True, "status": 401, "text": "unauthorized"})
+    strat = SavedSessionStrategy()
+    ctx = LoginContext(browser, "https://app.x/login", "a@x.com", "pw",
+                       saved_session=_SAVED)
+    result = await strat.attempt(ctx)
+    assert result.ok is False
+    assert result.error == "saved session expired"
+    assert browser.cookies_cleared == 1
+
+
+@pytest.mark.asyncio
+async def test_saved_session_clears_cookies_on_probe_failure():
+    # A probe that fails entirely (network error, no status) must also clear.
+    browser = _ReuseBrowser({"ok": False, "status": None, "text": ""})
+    strat = SavedSessionStrategy()
+    ctx = LoginContext(browser, "https://app.x/login", "a@x.com", "pw",
+                       saved_session=_SAVED)
+    result = await strat.attempt(ctx)
+    assert result.ok is False
+    assert browser.cookies_cleared == 1
+
+
+@pytest.mark.asyncio
+async def test_saved_session_does_not_clear_on_success():
+    # A valid saved session keeps the cookies (no spurious clear).
+    browser = _ReuseBrowser({"ok": True, "status": 200, "text": "<html>dashboard</html>"})
+    strat = SavedSessionStrategy()
+    ctx = LoginContext(browser, "https://app.x/login", "a@x.com", "pw",
+                       saved_session=_SAVED)
+    result = await strat.attempt(ctx)
+    assert result.ok is True
+    assert browser.cookies_cleared == 0
+
+
+@pytest.mark.asyncio
 async def test_saved_session_not_attempted_without_cookies():
     strat = SavedSessionStrategy()
     ctx = LoginContext(None, "https://app.x/login", "a@x.com", "pw", saved_session=None)
@@ -84,13 +126,26 @@ async def test_saved_session_not_attempted_without_cookies():
 
 def test_parse_set_cookie_defaults_domain_to_request_host():
     c = AgentBrowser._parse_set_cookie("sid=xyz; Path=/; HttpOnly; Secure", "app.x")
+    # sameSite defaults to Lax (so the context resends it on a top-level navigate).
     assert c == {"name": "sid", "value": "xyz", "domain": "app.x", "path": "/",
-                 "secure": True, "httpOnly": True}
+                 "secure": True, "httpOnly": True, "sameSite": "Lax"}
 
 
 def test_parse_set_cookie_honors_explicit_domain():
     c = AgentBrowser._parse_set_cookie("t=1; Domain=.sub.app.x; Path=/a", "login.app.x")
     assert c["domain"] == "sub.app.x" and c["path"] == "/a"
+
+
+def test_parse_set_cookie_secure_from_attribute_and_samesite():
+    # No Secure attribute -> secure is False (honest, not defaulted on); SameSite honored.
+    c = AgentBrowser._parse_set_cookie("sid=1; Path=/; SameSite=Strict", "app.x")
+    assert c["secure"] is False and c["sameSite"] == "Strict"
+    # SameSite=None without Secure is downgraded to Lax (Chromium would otherwise drop it).
+    c2 = AgentBrowser._parse_set_cookie("sid=1; SameSite=None", "app.x")
+    assert c2["sameSite"] == "Lax"
+    # SameSite=None WITH Secure is preserved.
+    c3 = AgentBrowser._parse_set_cookie("sid=1; SameSite=None; Secure", "app.x")
+    assert c3["sameSite"] == "None" and c3["secure"] is True
 
 
 def test_parse_set_cookie_rejects_malformed():

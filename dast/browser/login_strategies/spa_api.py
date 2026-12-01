@@ -203,13 +203,21 @@ async def attempt(
                 # session — "MFA pending" 200s and empty-204 bodies read as success here
                 # (and a false success is WORSE than a failure: the journal promotes it
                 # to the front of the next cascade). A positively-contradicted verdict
-                # (auth wall / guest / no session) skips this candidate and keeps trying;
-                # an inconclusive probe falls back to the legacy behavior.
+                # (auth wall / guest / no session) skips this candidate and keeps trying.
+                # An inconclusive verdict (None) is only trusted when NO probe is
+                # configured (legacy fail-open); when a probe IS configured and still
+                # can't confirm, do NOT promote this endpoint — keep trying candidates so
+                # a poisoned winner never lands in the journal.
                 confirmed = await _confirm_session(browser, url, probe)
                 if confirmed is False:
                     logger.info("spa_api: endpoint looked successful but the session "
                                 "probes as unauthenticated — trying next candidate",
                                 endpoint=endpoint)
+                    continue
+                if confirmed is None and probe is not None and probe.configured:
+                    logger.info("spa_api: endpoint looked successful but the configured probe "
+                                "could not confirm a session — not promoting, trying next "
+                                "candidate", endpoint=endpoint)
                     continue
                 synced = await _sync_session(browser, store, session, url, email,
                                              password, totp_secret)

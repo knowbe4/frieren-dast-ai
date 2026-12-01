@@ -24,6 +24,15 @@ from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Proxy-history source tag. The agent-browser is the copilot's own in-process browser, so
+# every request it makes (the login cascade's navigations, the SPA login POST, session
+# probes, browser_navigate) is labeled "copilot" in proxy history — NOT "proxy", which
+# denotes external/manual browsing. The proxy reads this x-dast-source request header to set
+# the entry source and strips it before forwarding upstream (dast/proxy/proxy_server.py);
+# this is the same mechanism send_request / browser_fetch already use to tag their traffic.
+_SOURCE_HEADER = "x-dast-source"
+_SOURCE_LABEL = "copilot"
+
 # Compact page view for the model: forms (with fields), buttons, and links.
 _SNAPSHOT_JS = r"""
 () => {
@@ -233,7 +242,12 @@ class AgentBrowser:
             if not self._headless:
                 logger.info("AgentBrowser launched in headed mode (visible window)")
 
-            self._context = await self._browser.new_context(ignore_https_errors=True)
+            # Tag every request this context makes (navigations, clicks → page loads) with
+            # the copilot source header so the proxy labels them "copilot", not "proxy".
+            self._context = await self._browser.new_context(
+                ignore_https_errors=True,
+                extra_http_headers={_SOURCE_HEADER: _SOURCE_LABEL},
+            )
             if self._read_only:
                 from dast.utils.read_only import make_route_guard
                 await self._context.route("**/*", make_route_guard("agent-browser"))
@@ -282,10 +296,18 @@ class AgentBrowser:
             name, domain = c.get("name"), (c.get("domain") or "").lstrip(".")
             if not name or not domain:
                 continue
+            secure = bool(c.get("secure", True))
+            # Carry a valid sameSite so the context RESENDS the cookie on a top-level navigate;
+            # Playwright export gives Strict/Lax/None, older saved sessions may omit it (-> Lax).
+            same_site = str(c.get("sameSite") or "Lax")
+            if same_site not in ("Strict", "Lax", "None"):
+                same_site = "Lax"
+            if same_site == "None" and not secure:
+                same_site = "Lax"
             pw_cookies.append({
                 "name": name, "value": c.get("value", ""), "domain": domain,
-                "path": c.get("path", "/"), "secure": bool(c.get("secure", True)),
-                "httpOnly": bool(c.get("httpOnly", False)),
+                "path": c.get("path", "/"), "secure": secure,
+                "httpOnly": bool(c.get("httpOnly", False)), "sameSite": same_site,
             })
         if pw_cookies:
             try:
@@ -306,14 +328,51 @@ class AgentBrowser:
             logger.debug("AgentBrowser: export_cookies failed", error=str(exc))
             return {}
 
-    async def clear_cookies(self) -> None:
-        """Clear all browser cookies so stale sessions don't interfere with login."""
-        if self._context is not None:
+    async def clear_cookies(self, host: Optional[str] = None) -> None:
+        """Clear browser-context cookies so stale sessions don't interfere with login.
+
+        ``host=None`` clears ALL context cookies (the reset path used before a login-page
+        navigate). When a *host* is given, clear only cookies in that host's cookie scope
+        (sibling-subdomain aware), so clearing one target's polluted session in a shared
+        reuse-one-browser run does not wipe another host's live session. Falls back to a
+        full clear if the per-host enumeration/clear cannot run. Best-effort: never raises."""
+        if self._context is None:
+            return
+        if not host:
             try:
                 await self._context.clear_cookies()
                 logger.info("AgentBrowser cookies cleared")
             except Exception as exc:
                 logger.debug("AgentBrowser: clear_cookies failed", error=str(exc))
+            return
+        from dast.proxy.auth_headers import host_matches_cookie_scope
+        try:
+            current = await self._context.cookies()
+        except Exception as exc:
+            logger.debug("AgentBrowser: scoped clear read failed, clearing all",
+                         host=host, error=str(exc)[:120])
+            try:
+                await self._context.clear_cookies()
+            except Exception:
+                pass
+            return
+        cleared = 0
+        for c in current:
+            name = c.get("name")
+            domain = (c.get("domain") or "").lstrip(".")
+            if not name or not domain:
+                continue
+            if not host_matches_cookie_scope(domain, host):
+                continue
+            try:
+                # Clear by name+domain (any path) using the cookie's own stored domain so the
+                # Playwright filter matches exactly; omit path so all paths for the pair go.
+                await self._context.clear_cookies(name=name, domain=c.get("domain"))
+                cleared += 1
+            except Exception as exc:
+                logger.debug("AgentBrowser: per-cookie clear failed",
+                             name=name, error=str(exc)[:80])
+        logger.info("AgentBrowser cleared host-scoped cookies", host=host, count=cleared)
 
     async def resync_cookies(self) -> int:
         """Re-read cookies from the proxy jar into the browser context.
@@ -370,10 +429,18 @@ class AgentBrowser:
             name, domain = c.get("name"), (c.get("domain") or "").lstrip(".")
             if not name or not domain:
                 continue
+            secure = bool(c.get("secure", True))
+            # Carry a valid sameSite so the context RESENDS the cookie on a top-level navigate;
+            # Playwright export gives Strict/Lax/None, older saved sessions may omit it (-> Lax).
+            same_site = str(c.get("sameSite") or "Lax")
+            if same_site not in ("Strict", "Lax", "None"):
+                same_site = "Lax"
+            if same_site == "None" and not secure:
+                same_site = "Lax"
             pw_cookies.append({
                 "name": name, "value": c.get("value", ""), "domain": domain,
-                "path": c.get("path", "/"), "secure": bool(c.get("secure", True)),
-                "httpOnly": bool(c.get("httpOnly", False)),
+                "path": c.get("path", "/"), "secure": secure,
+                "httpOnly": bool(c.get("httpOnly", False)), "sameSite": same_site,
             })
         if not pw_cookies:
             return 0
@@ -394,7 +461,11 @@ class AgentBrowser:
         endpoint without touching the form DOM, so it works regardless of shadow DOM /
         iframes. Returns {ok, status, text, headers}."""
         page = await self._ensure_page()
-        fetch_kwargs: Dict[str, Any] = {"method": "POST", "headers": headers or {}}
+        # Explicit per-request headers can override the context's extra_http_headers, so
+        # re-assert the copilot source tag here (the SPA login POST must read as "copilot").
+        req_headers = dict(headers or {})
+        req_headers.setdefault(_SOURCE_HEADER, _SOURCE_LABEL)
+        fetch_kwargs: Dict[str, Any] = {"method": "POST", "headers": req_headers}
         if body is not None:
             fetch_kwargs["data"] = body
         try:
@@ -455,7 +526,11 @@ class AgentBrowser:
         name = name.strip()
         if not name:
             return None
-        domain, path, secure, http_only = default_host, "/", True, False
+        # ``secure`` is read from the attribute (NOT defaulted on) and ``sameSite`` defaults to
+        # "Lax" — Playwright's add_cookies needs a valid sameSite, and a cookie added without one
+        # can be stored but not RESENT on a top-level navigate, so the browser context ends up
+        # unauthenticated even though the Set-Cookie landed (the browser-context login bug).
+        domain, path, secure, http_only, same_site = default_host, "/", False, False, "Lax"
         for attr in parts[1:]:
             key, _, val = attr.partition("=")
             key = key.strip().lower()
@@ -467,10 +542,17 @@ class AgentBrowser:
                 secure = True
             elif key == "httponly":
                 http_only = True
+            elif key == "samesite" and val.strip():
+                same_site = {"strict": "Strict", "lax": "Lax", "none": "None"}.get(
+                    val.strip().lower(), "Lax")
         if not domain:
             return None
+        # Chromium rejects a SameSite=None cookie that is not Secure, and add_cookies is
+        # all-or-nothing — downgrade so one such cookie can't drop the whole batch.
+        if same_site == "None" and not secure:
+            same_site = "Lax"
         return {"name": name, "value": value.strip(), "domain": domain,
-                "path": path, "secure": secure, "httpOnly": http_only}
+                "path": path, "secure": secure, "httpOnly": http_only, "sameSite": same_site}
 
     async def api_get(self, url: str, headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """Network-level GET through the browser context (carries its cookies/bearer,
@@ -478,8 +560,12 @@ class AgentBrowser:
         app's session endpoint to confirm a real account). Returns {ok, status,
         text, headers}. Never raises."""
         page = await self._ensure_page()
+        # Re-assert the copilot source tag (explicit headers can override context defaults),
+        # so the post-login session probe reads as "copilot" in history, not "proxy".
+        req_headers = dict(headers or {})
+        req_headers.setdefault(_SOURCE_HEADER, _SOURCE_LABEL)
         try:
-            resp = await page.request.fetch(url, method="GET", headers=headers or {})
+            resp = await page.request.fetch(url, method="GET", headers=req_headers)
             text = await resp.text()
             return {"ok": True, "status": resp.status, "text": text[:20000],
                     "headers": {k: v for k, v in resp.headers.items()}}

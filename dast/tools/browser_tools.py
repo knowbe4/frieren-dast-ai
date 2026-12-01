@@ -39,6 +39,17 @@ async def _navigate(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": "url is required"}
     if not ctx.is_in_scope(url):
         return {"ok": False, "error": "url is out of scope", "url": url}
+    # browser_navigate rides the agent-browser CONTEXT's own cookie jar. A caller-pasted
+    # Cookie / X-CSRF-Token / Authorization would either corrupt that session (landing the
+    # navigate on /app/login) or leak a stale/foreign credential, so strip them exactly like
+    # browser_fetch / send_request do. Navigation never carries these headers anyway — we drop
+    # them from the args so nothing downstream can honor them, and tell the model to stop
+    # pasting them.
+    from dast.proxy.auth_headers import strip_caller_auth_headers
+    _stripped = strip_caller_auth_headers(args.get("headers"))
+    if _stripped:
+        logger.warning("browser_navigate stripped caller-supplied auth header(s)",
+                       headers=",".join(_stripped))
     kwargs: Dict[str, Any] = {}
     wait_selector = str(args.get("wait_for", "")).strip()
     if wait_selector:
@@ -47,9 +58,15 @@ async def _navigate(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
         kwargs["timeout_ms"] = int(timeout_ms)
     try:
-        return await browser.navigate(url, **kwargs)
+        result = await browser.navigate(url, **kwargs)
     except Exception as exc:
         return {"ok": False, "error": f"navigate failed: {str(exc)[:200]}", "url": url}
+    if _stripped and isinstance(result, dict):
+        _flagged = ", ".join(dict.fromkeys(_stripped))
+        result["note"] = (
+            f"dropped caller-supplied auth header(s) ({_flagged}) — browser_navigate uses the "
+            "browser session automatically; do not paste Cookie/Authorization/X-CSRF-Token")
+    return result
 
 
 async def _snapshot(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:

@@ -136,6 +136,38 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   step); (3) runtime-injected headers are restored to the model's
   originals after tool execution so the entry dict stays clean.
 
+### Fixed (login robustness round 3)
+- **LLM login: require positive session proof for success** — the LLM login strategy
+  no longer declares success at step 0 (no-op) or on bare URL heuristics; it now requires
+  a structural session probe (`verify_authenticated`) to positively confirm an authenticated
+  session. Zero-action wins are never journaled, preventing the journal-poisoning cascade
+  that made the LLM run before deterministic/spa_api strategies.
+- **Browser context: clean-slate before credential login** — `_login_profile_with_credentials`
+  clears the host's cookies from the browser context before driving the login, then re-seeds
+  the fresh session after success. Prevents stale CSRF / session cookies from a prior attempt
+  from corrupting the new login's double-submit token capture.
+- **Browser context: refuse slug-as-credential** — `browser_login` no longer lets the
+  model pass a profile slug as both email and password (which was causing an `spa_api`
+  false-success on a guest session at `/app/login`).
+- **Browser context: land on authenticated page after spa_api login** — the `spa_api`
+  strategy authenticates via a POST without navigating, so the visible browser context was
+  still on the login page. After a successful credential login the browser is now navigated
+  to the app root so it renders authenticated.
+- **Saved-session stale cookie cleanup** — when the `SavedSessionStrategy` probes a
+  stored session and finds it stale (auth wall, probe failure), it now clears the seeded
+  cookies from the browser context. Previously, stale cookies lingered and could confuse
+  subsequent strategies (spa_api, llm) that inherit the browser state.
+- **Agent-browser: strip caller auth on `browser_navigate`** — `browser_navigate`
+  now strips model-pasted `Cookie`/`Authorization`/CSRF headers from tool_args (the
+  browser context owns the session; a hand-pasted header corrupts it).
+- **Agent-browser: tag copilot traffic** — requests originating from the agent-browser
+  now carry a `X-Dast-Source: copilot` header so proxy history distinguishes copilot
+  traffic from user/scan traffic.
+- **activate_login_profile: always re-login fresh** — when a profile has credentials
+  AND a browser, activation always drives a fresh credential login instead of reusing the
+  saved session (saved cookies go stale across sessions and the session probe can be
+  fooled by SPA apps that always serve a 200 shell).
+
 ### Fixed (offensive round pre-flight)
 - `diff_responses` advertised to MCP clients always failed with "needs the
   in-process store"; store-less contexts now fetch both entries from the

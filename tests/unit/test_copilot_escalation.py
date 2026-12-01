@@ -60,11 +60,15 @@ def test_suppressed_types_sorted_and_deduped():
 
 
 # ── CopilotService.escalate_block ────────────────────────────────────────────────
+class _FakeStore:
+    active_browser = None
+
+
 class _FakeCtx:
     def __init__(self) -> None:
         self.proxy_port = 8080
         self.dashboard_port = 8088
-        self.store = object()
+        self.store = _FakeStore()
         self.settings = None
         self.broadcast_copilot = AsyncMock()
 

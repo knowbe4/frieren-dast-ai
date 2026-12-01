@@ -603,6 +603,7 @@ class AgentBrowser:
     async def navigate(self, url: str, timeout_ms: int = 20000,
                        wait_selector: Optional[str] = None) -> Dict[str, Any]:
         page = await self._ensure_page()
+        await self.ensure_fresh_cookies()
         if any(kw in url.lower() for kw in ("/login", "/sign_in", "/signin", "/auth/sign")):
             await self.clear_cookies()
         # wait_until="commit" resolves as soon as the final navigation response (after all

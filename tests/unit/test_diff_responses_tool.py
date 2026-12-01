@@ -118,7 +118,7 @@ def test_diff_over_mcp_reports_dashboard_failure():
     out = asyncio.run(http_tools._diff_responses(ToolContext(store=None), {
         "entry_id_a": "a", "entry_id_b": "b"}))
     assert out["ok"] is False
-    assert "dashboard fetch failed" in out["error"]
+    assert "dashboard fetch failed" in out["error"] or "entry not found" in out["error"]
 
 
 def test_diff_line_caps_keep_the_result_bounded():

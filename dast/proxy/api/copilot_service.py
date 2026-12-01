@@ -1622,19 +1622,19 @@ class CopilotService:
         logger.info("uniform-failure breaker: re-auth attempted", session_id=sid, ok=ok)
         return ok
 
-    async def _ensure_profile_login(self, sid: str, session: dict) -> None:
+    async def _ensure_profile_login(self, sid: str, session: dict) -> bool:
         """Proactively log in a credential-only profile at run start so the run begins
-        authenticated. The model never receives the password; this uses the credentials
-        seeded onto the engine (``engine._last_login``) by ``_activate_profile`` and the
-        same ``adaptive_login`` cascade as the inline 401 auto-relogin. Best-effort: never
-        raises, never deadlocks the run, never logs secret values."""
+        authenticated. Returns ``True`` when the run is authenticated (or no credentials
+        were configured — the model will handle any auth wall itself), ``False`` when
+        login was attempted and failed. Never raises, never deadlocks the run, never
+        logs secret values."""
         auto = session.get("autonomous") or {}
         if auto.get("_proactive_login_done"):
-            return
+            return True
         engine = session.get("engine")
         creds = getattr(engine, "_last_login", None) if engine is not None else None
         if not creds or not creds.get("url") or not creds.get("email") or not creds.get("password"):
-            return  # no credentials to use — the model will report any auth wall itself
+            return True  # no credentials to use — the model will report any auth wall itself
         auto["_proactive_login_done"] = True
         # Per-profile session-probe config: sharpens both the reuse gate-check and the
         # post-login gate-check (endpoint + JSON expectations instead of the default).
@@ -1653,7 +1653,7 @@ class CopilotService:
             browser = getattr(tool_ctx, "browser", None)
             if browser is None:
                 logger.warning("autonomous run: no browser for proactive login", session_id=sid)
-                return
+                return False
             # REUSE-FIRST: when the profile carries a persisted session, _activate_profile has
             # already seeded it into this run's browser context. Confirm it with the app's
             # authoritative session gate-check (e.g. /spa/session) and SKIP the login entirely
@@ -1681,7 +1681,7 @@ class CopilotService:
                     await self._broadcast_autonomous(sid, "authenticated", {
                         "profile": auto.get("profile"), "engine": "saved_session",
                     })
-                    return
+                    return True
             from dast.browser.login_cascade import adaptive_login
             from dast.session.login_coordinator import get_login_coordinator
             coord = get_login_coordinator()
@@ -1722,7 +1722,7 @@ class CopilotService:
                         "profile": auto.get("profile"),
                         "error": "account not provisioned (guest session)",
                     })
-                    return
+                    return False
                 try:
                     cookies = await browser.export_cookies()
                 except Exception:
@@ -1759,6 +1759,7 @@ class CopilotService:
                 await self._broadcast_autonomous(sid, "authenticated", {
                     "profile": auto.get("profile"), "engine": getattr(result, "engine", None),
                 })
+                return True
             else:
                 auto["detail"] = f"profile login failed: {getattr(result, 'error', 'unknown')}"
                 logger.warning("autonomous run: proactive profile login failed",
@@ -1766,10 +1767,12 @@ class CopilotService:
                 await self._broadcast_autonomous(sid, "auth_failed", {
                     "profile": auto.get("profile"), "error": getattr(result, "error", None),
                 })
+                return False
         except Exception as exc:
             auto["detail"] = f"profile login error: {str(exc)[:150]}"
             logger.warning("autonomous run: proactive profile login error",
                            session_id=sid, error=str(exc)[:200])
+            return False
 
     def _load_saved_session(self, slug: Optional[str]) -> Optional[dict]:
         """Load a profile's persisted ``saved_session`` by slug (None if absent/unknown).
@@ -2582,8 +2585,14 @@ class CopilotService:
         # A credential-only login profile carries no captured session, so nothing is
         # authenticated yet and the model is never handed the password. Log in for real
         # now (server-side, same cascade as the inline 401 auto-relogin) so the run
-        # starts authenticated. Best-effort — never deadlocks the run.
-        await self._ensure_profile_login(sid, session)
+        # starts authenticated.
+        login_ok = await self._ensure_profile_login(sid, session)
+        if not login_ok:
+            self._finish_autonomous(session, "error",
+                                    "profile login failed — aborting run")
+            await self._broadcast_autonomous(sid, "finished",
+                                             {"status": "auth_failed"})
+            return
 
         hosts_label = ", ".join(auto["hosts"]) or "the in-scope target(s)"
         read_only_note = _READ_ONLY_DIRECTIVE + "\n\n" if auto.get("read_only") else ""

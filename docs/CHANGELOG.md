@@ -6,6 +6,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- **autonomous: abort run on profile login failure** — `_ensure_profile_login` now returns
+  a boolean and the autonomous driver aborts immediately when login fails, instead of
+  running the entire 300-tool-call budget unauthenticated against 401/403 walls.
+- **login journal: `flush_host` utility** — programmatic way to delete a poisoned login
+  journal for a host (previously required manual file deletion).
 - **jwt_tester: test forged tokens through the live browser on origin-gated endpoints** — the JWT
   tester replayed via `httpx`, which can't carry the browser's Origin/Referer, so origin-gated
   endpoints returned an artificial 401 and JWT auth-testing was blind there. The copilot now

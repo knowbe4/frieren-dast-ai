@@ -331,6 +331,13 @@ class SessionStore:
         # (method, host, path). The same endpoint is re-requested constantly
         # (crawler revisits, SPA polling); one finding per rule per endpoint.
         self.passive_fired_endpoints: Dict[str, set] = {}
+        # The live copilot AgentBrowser, published here so plugins (which get only
+        # entry+store in on_entry, never a ToolContext) can reach it to replay a
+        # request through the real authenticated session. Set when a copilot run
+        # builds its ToolContext, cleared (identity-checked) on that session's
+        # teardown. Assumes one active copilot session at a time (the "reuse one
+        # browser" policy); holds the most-recently-activated browser otherwise.
+        self.active_browser = None
 
     def _init_passive_analysers(self) -> None:
         """Instantiate the per-store passive analysers fed from complete_entry()."""

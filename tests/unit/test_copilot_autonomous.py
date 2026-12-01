@@ -1056,3 +1056,28 @@ async def test_consume_outcomes_broadcasts_blockers_without_stopping():
 
 async def _async_none():
     return None
+
+
+# ── Auth-gate: abort run on login failure ────────────────────────────────────
+@pytest.mark.asyncio
+async def test_driver_aborts_when_profile_login_fails():
+    """When _ensure_profile_login returns False the driver must abort immediately
+    with status auth_failed — no tool-call turns should run."""
+    service = CopilotService(_FakeCtx())
+    sid = service.run_autonomous("obj", focus_hosts=["h"])
+    session = service.get(sid)
+
+    send = AsyncMock(side_effect=[_Reply("should not run")])
+    session["engine"].send = send
+
+    # Patch _ensure_profile_login to simulate a login failure.
+    async def _login_fails(sid, session):
+        session.get("autonomous", {})["detail"] = "profile login failed: test"
+        return False
+
+    service._ensure_profile_login = _login_fails
+    await session["_task"]
+
+    assert session["autonomous"]["status"] == "error"
+    assert "login failed" in session["autonomous"]["detail"]
+    assert send.await_count == 0  # no turns ran

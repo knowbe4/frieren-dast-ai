@@ -196,3 +196,22 @@ def last_winning_strategy(host_or_url: str) -> Optional[str]:
         if rec.get("outcome") == "success" and rec.get("strategy"):
             return str(rec["strategy"])
     return None
+
+
+def flush_host(host_or_url: str) -> bool:
+    """Delete the journal file for a host, returning True when a file was removed.
+    Use when a journal is poisoned (wrong endpoint learned) and the 7-day TTL is
+    too slow. The next login re-learns from scratch."""
+    host = _normalise_host(host_or_url)
+    if not host:
+        return False
+    key = _key(host_or_url)
+    path = _path_for(key)
+    try:
+        if path.is_file():
+            path.unlink()
+            logger.info("login journal flushed", host=key)
+            return True
+    except OSError as exc:
+        logger.warning("could not flush login journal", host=key, error=str(exc))
+    return False

@@ -116,6 +116,36 @@ def coverage_block(store: Any, hosts: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
+def graphql_sweep_block(store: Any) -> str:
+    """Workflow guidance for graphql_sweep — emitted when any introspected
+    endpoint still has untested operations. "" otherwise. Never raises."""
+    try:
+        schemas = getattr(store, "graphql_schemas", None) or {}
+        tested_ops = getattr(store, "graphql_tested_ops", None) or {}
+        for url, schema in schemas.items():
+            if not isinstance(schema, dict) or not schema.get("introspected", True):
+                continue
+            queries = schema.get("queries") or {}
+            mutations = schema.get("mutations") or {}
+            total = len(queries) + len(mutations)
+            if total == 0:
+                continue
+            tested = tested_ops.get(url) or set()
+            if len(tested) < total:
+                return (
+                    "GraphQL sweep workflow:\n"
+                    "- After introspecting a GraphQL endpoint, always run graphql_sweep "
+                    "before hand-picking individual operations.\n"
+                    "- graphql_sweep is resumable — call it again if operations_remaining > 0.\n"
+                    "- Focus deeper testing (sqli_probe, idor checks) on flagged operations "
+                    "(those that returned data)."
+                )
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("graphql sweep block unavailable", error=str(exc))
+        return ""
+
+
 def guidance_blocks(store: Any, hosts: Sequence[str]) -> str:
     """All guidance blocks joined — the one call the interactive turn makes.
     "" when no block has anything to say (prompt stays byte-identical)."""
@@ -123,5 +153,6 @@ def guidance_blocks(store: Any, hosts: Sequence[str]) -> str:
         leads_block(store, hosts),
         router_block(store, hosts),
         coverage_block(store, hosts),
+        graphql_sweep_block(store),
     ) if b]
     return "\n\n".join(parts)

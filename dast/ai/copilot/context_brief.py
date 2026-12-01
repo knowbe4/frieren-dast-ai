@@ -178,6 +178,48 @@ def _token_inventory_block(store: Any, host: str) -> str:
     return "\n".join(lines)
 
 
+def _graphql_coverage_block(store: Any) -> str:
+    """Coverage gap note for introspected GraphQL endpoints with untested
+    operations. Nudges the copilot toward ``graphql_sweep`` before it hand-picks
+    individual operations. Returns "" when nothing is introspected or everything
+    is already tested. Never raises."""
+    try:
+        schemas = getattr(store, "graphql_schemas", None) or {}
+        tested_ops = getattr(store, "graphql_tested_ops", None) or {}
+        lines: List[str] = []
+        for url, schema in schemas.items():
+            if not isinstance(schema, dict) or not schema.get("introspected", True):
+                continue
+            queries = schema.get("queries") or {}
+            mutations = schema.get("mutations") or {}
+            total = len(queries) + len(mutations)
+            if total == 0:
+                continue
+            tested = tested_ops.get(url) or set()
+            tested_q = sum(1 for q in queries if f"query:{q}" in tested)
+            tested_m = sum(1 for m in mutations if f"mutation:{m}" in tested)
+            remaining = total - tested_q - tested_m
+            if remaining <= 0:
+                continue
+            untested_q = len(queries) - tested_q
+            untested_m = len(mutations) - tested_m
+            parts = []
+            if untested_q:
+                parts.append(f"{untested_q} queries")
+            if untested_m:
+                parts.append(f"{untested_m} mutations")
+            lines.append(
+                f"- {url}: {remaining} untested operations ({', '.join(parts)}). "
+                "Call graphql_sweep to cover them before testing individual operations."
+            )
+        if not lines:
+            return ""
+        return "GraphQL coverage gap:\n" + "\n".join(lines)
+    except Exception as exc:
+        logger.warning("context brief: graphql coverage block failed", error=str(exc))
+        return ""
+
+
 def build_context_brief(
     store: Any,
     hosts: Sequence[str],
@@ -233,6 +275,11 @@ def build_context_brief(
     # Credentials observed in traffic (redacted) — the multi-token landscape per host.
     token_blocks = [b for b in (_token_inventory_block(store, host) for host in ordered) if b]
     blocks.extend(token_blocks)
+
+    # GraphQL coverage gaps — nudge toward graphql_sweep when untested ops remain.
+    gql_block = _graphql_coverage_block(store)
+    if gql_block:
+        blocks.append(gql_block)
 
     if not blocks:
         return ""

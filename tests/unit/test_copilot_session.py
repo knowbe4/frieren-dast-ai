@@ -1738,3 +1738,69 @@ def test_summarize_result_small_body_gets_wide_window():
     big = "B" * (_OBSERVATION_BODY_CHARS + 3000)
     out = _summarize_result({"ok": True, "status": 200, "body": big})
     assert big[:_OBSERVATION_BODY_CHARS] in out  # large body → old preview cap
+
+
+# ── _scope_gate: truncation-placeholder URL is self-correctable, not a pause ──
+
+def _recording_human():
+    """wait_for_human stub that records whether it was invoked (and denies)."""
+    calls: List[Dict[str, Any]] = []
+
+    async def wait_for_human(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        calls.append({"kind": kind, "payload": payload})
+        return {"decision": "deny"} if kind == "approve" else {"cookies": {}}
+
+    return calls, wait_for_human
+
+
+async def _noop_observe(result: Dict[str, Any], _label: str) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_scope_gate_truncation_placeholder_url_corrects_without_pause():
+    """A `<UNKNOWN>` placeholder URL (model ran out of output budget mid-call) must
+    return a corrective observation and NEVER raise an operator approve-pause."""
+    session = CopilotSession("s-trunc", focus_hosts=["app.example.test"])
+    calls, human = _recording_human()
+
+    denial = await session._scope_gate(
+        "browser_fetch",
+        {"url": "https://<UNKNOWN>/graphql", "method": "POST"},
+        _FakeCtx(in_scope=False), set(), {}, human, _noop_observe,
+    )
+
+    assert denial is not None and "truncation" in denial.lower()
+    assert calls == []  # no operator pause for a self-inflicted truncation
+
+
+@pytest.mark.asyncio
+async def test_scope_gate_real_out_of_scope_host_still_pauses():
+    """A genuine out-of-scope host still reaches the operator approve-pause (unchanged)."""
+    session = CopilotSession("s-oos", focus_hosts=["app.example.test"])
+    calls, human = _recording_human()
+
+    denial = await session._scope_gate(
+        "send_request",
+        {"url": "https://evil.example.org/x", "method": "GET"},
+        _FakeCtx(in_scope=False), set(), {}, human, _noop_observe,
+    )
+
+    assert denial is not None  # denied (human stub returns deny)
+    assert len(calls) == 1 and calls[0]["kind"] == "approve"
+
+
+@pytest.mark.asyncio
+async def test_scope_gate_in_scope_host_passes():
+    """An in-scope, in-focus host passes the gate (returns None, no pause)."""
+    session = CopilotSession("s-ok", focus_hosts=["app.example.test"])
+    calls, human = _recording_human()
+
+    denial = await session._scope_gate(
+        "browser_fetch",
+        {"url": "https://app.example.test/graphql", "method": "POST"},
+        _FakeCtx(in_scope=True), set(), {}, human, _noop_observe,
+    )
+
+    assert denial is None
+    assert calls == []

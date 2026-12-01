@@ -2485,6 +2485,22 @@ class CopilotSession:
         # legitimate upload. This is NARROW — every other tool stays fully scope-gated.
         if tool_name == "upload_to_presigned_url":
             return None
+        # A placeholder/truncation URL (e.g. `https://<UNKNOWN>/graphql`) means the model
+        # ran out of output budget and stubbed its own arguments — NOT a real out-of-scope
+        # host. Returning a corrective observation lets it re-issue cleanly; pausing the
+        # operator here (as a bogus "out of scope" approval) dead-ends the autonomous run.
+        # Unlike record_finding we do NOT backfill a real URL: a live navigate/fetch/send
+        # must hit the URL the model intended, not a defaulted one.
+        for candidate in _candidate_urls(tool_args):
+            if _is_placeholder_url(candidate):
+                return (
+                    "Your tool call's URL was a truncation placeholder "
+                    f"({candidate!r}) — your arguments were cut off before the real URL was "
+                    "written. Re-issue the call with the COMPLETE absolute https URL. To avoid "
+                    "truncation: do NOT paste Cookie/Authorization/CSRF headers (auth is injected "
+                    "automatically) and move large GraphQL bodies into `variables` instead of "
+                    "inlining them."
+                )
         temp_allowed: List[str] = []
         for candidate in _candidate_urls(tool_args):
             host = (urlparse(candidate).hostname or "").lower()

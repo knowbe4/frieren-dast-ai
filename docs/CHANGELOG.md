@@ -6,6 +6,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- **browser: `browser_navigate` now carries fresh session cookies** — `navigate()` was missing
+  the `ensure_fresh_cookies()` call that `browser_fetch` already had, so the Playwright context
+  used stale (or cleared) cookies after login. The copilot could fetch authenticated data via
+  `browser_fetch`/`send_request` but `browser_navigate` and `crawl` landed on `/app/login`.
+  Adding the same jar-resync that `browser_fetch` uses fixes browser-driven SPA exploration.
 - **autonomous: abort run on profile login failure** — `_ensure_profile_login` now returns
   a boolean and the autonomous driver aborts immediately when login fails, instead of
   running the entire 300-tool-call budget unauthenticated against 401/403 walls.

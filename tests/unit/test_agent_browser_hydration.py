@@ -98,7 +98,12 @@ def _browser_with_page(page) -> AgentBrowser:
     async def _ensure():
         return page
 
+    async def _noop():
+        pass
+
     b._ensure_page = _ensure            # instance attr shadows the method (no self passed)
+    b.ensure_fresh_cookies = _noop       # jar resync is tested separately
+    b.clear_cookies = _noop
     return b
 
 

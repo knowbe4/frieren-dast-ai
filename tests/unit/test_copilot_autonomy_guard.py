@@ -98,12 +98,13 @@ async def test_noprogress_warning_appears_before_hard_block():
 
 @pytest.mark.asyncio
 async def test_noprogress_hard_block_fires_after_warning():
-    """After the warning, if the model issues one more identical call, the turn is killed."""
+    """After the warning, the first loop trip gives a one-shot auto-pivot nudge; if the model
+    keeps issuing the same call, the watchdog then hard-stops the turn."""
     same_result = {"ok": True, "status": 200, "body": "same"}
     run_tool = AsyncMock(return_value=same_result)
 
-    # _MAX_NOPROGRESS_REPEATS + 2 calls (4): warning on call 3, kill on call 4
-    n = _MAX_NOPROGRESS_REPEATS + 2
+    # Enough repeats to pass the one-shot pivot nudge (first trip) and reach the post-nudge kill.
+    n = _MAX_NOPROGRESS_REPEATS * 3 + 2
     steps = [
         _send_step("https://in.scope/api", headers={"X-Req": str(i)})
         for i in range(n)
@@ -113,6 +114,8 @@ async def test_noprogress_hard_block_fires_after_warning():
 
     assert reply.blocked_reason == "stuck_loop"
     assert "Stopped:" in reply.message
+    # The pivot nudge fired once before the kill.
+    assert any("PIVOT NOW" in o for o in obs)
 
 
 @pytest.mark.asyncio

@@ -189,7 +189,7 @@ async def _send(session, ctx, steps, run_tool):
 async def test_stuck_loop_kill_salvages_pending_finding():
     # 3 identical-outcome probes trip the no-progress watchdog on the 4th
     # decision; the wrap-up then records the finding the model had proven.
-    steps = [_same_probe(i) for i in range(4)] + [_RECORD_DECISION, _DONE_DECISION]
+    steps = [_same_probe(i) for i in range(9)] + [_RECORD_DECISION, _DONE_DECISION]
     run_tool = AsyncMock(side_effect=lambda _ctx, name, _args:
                          {"ok": True, "status": 200, "text": "A"} if name == "send_request"
                          else _record_result())
@@ -212,7 +212,7 @@ async def test_stuck_loop_kill_salvages_pending_finding():
 
 @pytest.mark.asyncio
 async def test_stuck_loop_kill_with_nothing_pending_keeps_message_clean():
-    steps = [_same_probe(i) for i in range(4)] + [_DONE_DECISION]
+    steps = [_same_probe(i) for i in range(9)] + [_DONE_DECISION]
     run_tool = AsyncMock(return_value={"ok": True, "status": 200, "text": "A"})
     reply, _ = await _send(CopilotSession("s-clean"), _jar_ctx(), steps, run_tool)
     assert reply.blocked_reason == "stuck_loop"
@@ -251,7 +251,7 @@ async def test_llm_error_ending_does_not_wrap_up():
 async def test_wrapup_record_out_of_scope_host_is_refused_not_executed():
     # Focus hosts are set, so the wrap-up closure's silent scope check refuses a
     # fabricated host WITHOUT an operator pause — and the tool never runs.
-    steps = [_same_probe(i) for i in range(4)] + [
+    steps = [_same_probe(i) for i in range(9)] + [
         {"action": "call_tool", "thought": "salvage", "tool_name": "record_finding",
          "tool_args": {**_RECORD_ARGS, "url": "https://evil.com/search?q=1"}},
         _DONE_DECISION,
@@ -275,8 +275,8 @@ async def test_wrapup_duplicate_record_is_deduped():
     # wrap-up: the session dedup key is shared.
     live_record = {"action": "call_tool", "thought": "record now",
                    "tool_name": "record_finding", "tool_args": dict(_RECORD_ARGS)}
-    steps = [live_record, _same_probe(0), _same_probe(1), _same_probe(2), _same_probe(3),
-             dict(_RECORD_DECISION), _DONE_DECISION]
+    steps = [live_record] + [_same_probe(i) for i in range(9)] + [
+        dict(_RECORD_DECISION), _DONE_DECISION]
     run_tool = AsyncMock(side_effect=lambda _ctx, name, _args:
                          {"ok": True, "status": 200, "text": "A"} if name == "send_request"
                          else _record_result())

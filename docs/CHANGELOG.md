@@ -29,6 +29,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   re-issue with the complete absolute URL (and to keep large bodies in `variables` / drop pasted
   auth headers). Live navigate/fetch/send URLs are not silently backfilled — the model must re-issue
   the URL it intended.
+- **copilot: loop watchdog now auto-pivots once before killing a turn** — when a normalized tool
+  call looped with no progress (or hit the repeat cap), the watchdog immediately forced a
+  `stuck_loop` turn-kill, which repeatedly ended autonomous runs the agent could have salvaged.
+  The first trip for a given intent now records a strong corrective "PIVOT NOW — change
+  tool/endpoint/approach" observation and lets the turn continue (counters reset); only a persistent
+  loop that trips again (already nudged) is hard-stopped. The absolute repeat cap still terminates
+  genuine runaways. (`CopilotSession` loop watchdog + new `_pivot_nudged` state.)
 
 ### Added (sub-agents & mission loop round 5-C)
 - **AttackSubagent — the XBOW pattern** (5-C-1) — candidates the scan could not

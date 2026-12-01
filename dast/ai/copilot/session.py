@@ -1037,6 +1037,10 @@ class CopilotSession:
         # kill decision reads the no-progress streak, not the raw repeat count.
         self._sig_outcomes: Dict[str, str] = {}
         self._sig_noprogress: Dict[str, int] = {}
+        # Normalized signatures already given a one-shot auto-pivot nudge this run. The loop
+        # watchdog nudges the model to change approach ONCE before killing the turn, so it can
+        # recover autonomy instead of hard-stopping on the first no-progress trip.
+        self._pivot_nudged: set[str] = set()
         # Cross-endpoint watchdog: how many times we had to STRIP a model-pasted session
         # header (Cookie/CSRF). The per-call watchdog misses this when it happens on
         # different URLs, so count it URL-independently and break the run once it is clear
@@ -1095,6 +1099,7 @@ class CopilotSession:
         self._repeat_sigs.clear()
         self._sig_outcomes.clear()
         self._sig_noprogress.clear()
+        self._pivot_nudged.clear()
         logger.info("copilot dedup reset", session_id=self.session_id, reason=reason)
 
     def _auth_flip(self, host: str, endpoint: str, status: Any) -> bool:
@@ -1945,17 +1950,41 @@ class CopilotSession:
                                     f"{_noprogress + 1} times with no progress"
                                     if _noprogress >= _MAX_NOPROGRESS_REPEATS
                                     else f"was issued {_repeats} times")
-                        self._repeat_sigs[_norm_sig] = 0  # don't instantly re-trip on resume
+                        # Auto-pivot: the FIRST time an intent loops, nudge the model to change
+                        # approach and let the turn continue — the agent can often recover if told
+                        # clearly. Reset the counters so the nudge gets a clean cycle. Only if the
+                        # SAME intent loops AGAIN (already nudged) do we hard-stop the turn. The
+                        # absolute _MAX_NORMALIZED_REPEATS cap still terminates genuine runaways,
+                        # just one pivot opportunity later.
+                        self._repeat_sigs[_norm_sig] = 0
                         self._sig_noprogress[_norm_sig] = 0
+                        if _norm_sig not in self._pivot_nudged:
+                            self._pivot_nudged.add(_norm_sig)
+                            logger.info("copilot watchdog: auto-pivot nudge (looping intent)",
+                                        session_id=self.session_id, tool=tool_name,
+                                        no_progress=_noprogress, repeats=_repeats)
+                            reply = await _record_tool_failure(
+                                entry,
+                                f"You are LOOPING: the same request ({tool_name} "
+                                f"{str(tool_args.get('method', '')).upper()} "
+                                f"{tool_args.get('url', '')}) {reason_n}. Repeating it will not "
+                                "help. PIVOT NOW — change the APPROACH: a different tool, a "
+                                "different endpoint/parameter, or read prior observations for what "
+                                "to try next. Do NOT paste Cookie/Authorization/CSRF headers (the "
+                                "tool injects auth). If there is genuinely nothing else to try, "
+                                "reply to conclude.")
+                            if reply is not None:
+                                return reply
+                            continue
                         logger.warning("copilot watchdog: killing looping turn",
                                        session_id=self.session_id, tool=tool_name,
                                        no_progress=_noprogress, repeats=_repeats)
                         return await _finalize_forced(
                             f"Stopped: the same request ({tool_name} "
                             f"{str(tool_args.get('method', '')).upper()} "
-                            f"{tool_args.get('url', '')}) {reason_n}. The tool "
-                            "manages the session — do NOT paste Cookie or X-CSRF-Token headers. "
-                            "Change the endpoint, parameter, or tool, or conclude.",
+                            f"{tool_args.get('url', '')}) {reason_n} even after a pivot nudge. "
+                            "The tool manages the session — do NOT paste Cookie or X-CSRF-Token "
+                            "headers. Change the endpoint, parameter, or tool, or conclude.",
                             blocked_reason="stuck_loop",
                         )
 

@@ -219,18 +219,14 @@ async def test_login_profile_with_credentials_fails_without_browser(monkeypatch)
 # ── Bug 2: self-heal relogin when the reused saved session is stale/guest ─────
 
 @pytest.mark.asyncio
-async def test_activate_relogins_when_saved_session_probes_unauthenticated(monkeypatch):
+async def test_activate_relogins_when_saved_session_present(monkeypatch):
+    # When a profile has BOTH a saved session AND credentials, the activation always
+    # re-logs in fresh (saved cookies are usually stale across sessions).
     import dast.profiles.store as store_mod
-    import dast.session.account_state as acct_mod
 
     profile = _profile(saved_session={"cookies": [{"name": "old", "value": "x",
                                                     "domain": "app.x"}]})
     monkeypatch.setattr(store_mod, "load_profile", lambda slug: profile)
-
-    # The reused saved session probes as unauthenticated -> self-heal fresh relogin.
-    async def _fake_authed(browser, url, probe):
-        return False
-    monkeypatch.setattr(acct_mod, "session_is_authenticated", _fake_authed)
 
     called = {"fresh": False}
 
@@ -248,32 +244,32 @@ async def test_activate_relogins_when_saved_session_probes_unauthenticated(monke
 
     assert called["fresh"] is True
     assert result.get("relogin") is True
-    assert browser.resynced == 1  # the jar was pulled into the context before probing
 
 
 @pytest.mark.asyncio
-async def test_activate_keeps_valid_saved_session(monkeypatch):
+async def test_activate_always_relogins_fresh_when_creds_and_browser_present(monkeypatch):
+    # Even when the saved session is still valid, the activation path prefers a fresh
+    # credential login (saved cookies go stale across sessions and the probe can be fooled
+    # by SPA apps that always return 200).
     import dast.profiles.store as store_mod
-    import dast.session.account_state as acct_mod
 
     profile = _profile(saved_session={"cookies": [{"name": "sid", "value": "live",
                                                     "domain": "app.x"}]})
     monkeypatch.setattr(store_mod, "load_profile", lambda slug: profile)
 
-    async def _fake_authed(browser, url, probe):
-        return True  # still valid -> fast path, no relogin
-    monkeypatch.setattr(acct_mod, "session_is_authenticated", _fake_authed)
+    called = {"fresh": False}
 
-    def _boom(*a, **k):
-        raise AssertionError("must not relogin when the saved session is still valid")
-    monkeypatch.setattr(session_tools, "_login_profile_with_credentials", _boom)
+    async def _fake_relogin(ctx, store, prof):
+        called["fresh"] = True
+        return {"ok": True, "slug": prof.slug, "logged_in": True}
+    monkeypatch.setattr(session_tools, "_login_profile_with_credentials", _fake_relogin)
 
     store = _FakeStore()
     ctx = SimpleNamespace(browser=_FakeBrowser(), _session=_FakeEngine(),
                           is_in_scope=lambda u: True, store=store)
     result = await session_tools._activate_login_profile(ctx, {"slug": profile.slug})
     assert result["ok"] is True
-    assert store.imported is not None  # reused the saved cookies
+    assert called["fresh"] is True
 
 
 # ── Bug 2: fresh=true forces a fresh login and clears the stale saved session ─

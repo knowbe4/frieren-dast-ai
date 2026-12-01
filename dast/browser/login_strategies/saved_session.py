@@ -15,6 +15,7 @@ a fresh login if a reused session turns out to be dead.
 
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import urlparse
 
 from dast.browser.login_strategies.base import LoginContext, LoginResult
@@ -28,6 +29,14 @@ def _saved_cookies(ctx: LoginContext) -> list:
     state = ctx.saved_session or {}
     cookies = state.get("cookies") if isinstance(state, dict) else None
     return cookies if isinstance(cookies, list) and cookies else []
+
+
+async def _clear_stale_cookies(browser: Any) -> None:
+    """Remove stale cookies we seeded so subsequent strategies start with a clean context."""
+    try:
+        await browser.clear_cookies()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class SavedSessionStrategy:
@@ -70,6 +79,7 @@ class SavedSessionStrategy:
             resp = {"ok": False}
 
         if not resp.get("ok") or resp.get("status") is None:
+            await _clear_stale_cookies(ctx.browser)
             return LoginResult(ok=False, engine="saved_session", url=ctx.url,
                                error="saved-session probe failed", reachable=False)
 
@@ -78,6 +88,7 @@ class SavedSessionStrategy:
         if wall:
             logger.info("saved_session: stored session is stale, falling through to login",
                         url=probe_url, status=resp.get("status"))
+            await _clear_stale_cookies(ctx.browser)
             return LoginResult(ok=False, engine="saved_session", url=ctx.url,
                                error="saved session expired", reachable=False)
         # NOTE: reachable=False on every fall-through above is deliberate — it tells the

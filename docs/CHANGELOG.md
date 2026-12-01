@@ -5,6 +5,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **jwt_tester: test forged tokens through the live browser on origin-gated endpoints** — the JWT
+  tester replayed via `httpx`, which can't carry the browser's Origin/Referer, so origin-gated
+  endpoints returned an artificial 401 and JWT auth-testing was blind there. The copilot now
+  publishes its live `AgentBrowser` on `SessionStore.active_browser` (cleared identity-checked on
+  teardown) so the session-agnostic plugin can reach it; `browser_fetch` gained a `no_attach` mode
+  (send the caller's exact headers, no auth strip/injection, routed in-page for Origin/Referer) so a
+  FORGED token is what's actually tested; and `jwt_tester` falls back to the browser when an
+  Authorization-header JWT baselines 401/403, using a no-Bearer oracle to rule out cookie-auth
+  endpoints before trusting a result.
+
 ### Added (sub-agents & mission loop round 5-C)
 - **AttackSubagent — the XBOW pattern** (5-C-1) — candidates the scan could not
   fully confirm (`needs_review`, unconfirmed agent findings) used to sit in the

@@ -458,10 +458,12 @@ async def test_deterministic_probe_same_outcome_still_trips_watchdog():
     run_tool = AsyncMock(return_value={"ok": True, "status": 200, "recovered": ""})
     probe = _probe_step()
     reply, obs = await _drive_probe(
-        session, [dict(probe) for _ in range(5)] + [_REPLY], run_tool)
+        session, [dict(probe) for _ in range(9)] + [_REPLY], run_tool)
     assert reply.blocked_reason == "stuck_loop"
-    # 3 identical same-outcome calls execute, the 4th trips the no-progress watchdog.
-    assert run_tool.await_count == 3
+    # 3 same-outcome calls execute, the 4th trips the watchdog -> one-shot pivot nudge (no run,
+    # counters reset); 2 more execute, the next trip (already nudged) hard-stops. So 5 runs total.
+    assert run_tool.await_count == 5
+    assert any("PIVOT NOW" in o for o in obs)
 
 
 @pytest.mark.asyncio

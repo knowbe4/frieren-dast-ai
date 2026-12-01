@@ -1003,11 +1003,13 @@ async def test_watchdog_kills_turn_repeating_same_normalized_call():
     async def fake_run_tool(_ctx, _name, args):
         return {"ok": True, "status": 200}
 
+    # Enough repeats to pass the one-shot auto-pivot nudge (first trip) and reach the
+    # post-nudge hard stop (second trip) — the watchdog still terminates a persistent loop.
     steps = [
         {"action": "call_tool", "thought": "p", "tool_name": "send_request",
          "tool_args": {"url": "https://in.scope/x", "method": "POST", "body": "b",
                        "headers": {"Cookie": f"session=STALE{i}"}}}
-        for i in range(4)
+        for i in range(9)
     ] + [{"action": "reply", "thought": "d", "message": "ok"}]
 
     with patch("dast.tools.all_tools", return_value=_TOOLS), \
@@ -1017,6 +1019,8 @@ async def test_watchdog_kills_turn_repeating_same_normalized_call():
 
     assert reply.blocked_reason == "stuck_loop"
     assert "cookie" in reply.message.lower()
+    # The one-shot pivot nudge fired before the kill.
+    assert any("PIVOT NOW" in str(t.get("observation", "")) for t in reply.transcript)
 
 
 @pytest.mark.asyncio
@@ -1804,3 +1808,33 @@ async def test_scope_gate_in_scope_host_passes():
 
     assert denial is None
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_repeat_guard_auto_pivots_once_before_killing():
+    """A looping normalized call gets ONE corrective auto-pivot nudge (turn continues)
+    before the watchdog hard-stops it — instead of killing on the first no-progress trip.
+    A persistent loop afterwards still ends as stuck_loop (guard intact)."""
+    session = CopilotSession("s-pivot")
+    events, on_event = _collector()
+    # Stable outcome every call -> builds the no-progress streak. sqli_probe is a
+    # deterministic-probe tool, exempt from exact-dedup, so identical calls reach the
+    # normalized loop watchdog instead of being suppressed.
+    run_tool = AsyncMock(return_value={"ok": True, "status": 200, "body": "same-every-time"})
+    tools = _TOOLS + [_FakeTool("sqli_probe", tags=["active"])]
+
+    loop_step = {"action": "call_tool", "thought": "probe", "tool_name": "sqli_probe",
+                 "tool_args": {"url": "https://app.example.test/graphql"}}
+    steps = [dict(loop_step) for _ in range(14)]
+
+    with patch("dast.tools.all_tools", return_value=tools), \
+         patch("dast.tools.run_tool", new=run_tool), \
+         patch("dast.ai.copilot.session._llm_step", new=AsyncMock(side_effect=steps)):
+        reply = await session.send("loop it", _FakeCtx(in_scope=True),
+                                   on_event=on_event, wait_for_human=_deny_human())
+
+    # The first trip nudged (did not immediately kill): a pivot observation was recorded.
+    nudged = any("PIVOT NOW" in str(t.get("observation", "")) for t in reply.transcript)
+    assert nudged, "expected a one-shot auto-pivot nudge before the kill"
+    # The persistent loop still terminates the turn via the watchdog.
+    assert reply.blocked_reason == "stuck_loop"

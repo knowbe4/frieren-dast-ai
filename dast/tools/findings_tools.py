@@ -51,12 +51,34 @@ _ROW_EXTRA_FIELDS = ("retest_state",)
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
+def semantic_finding_key(f: dict) -> tuple:
+    """Identity used to collapse duplicate findings across entries/sessions.
+
+    Different copilot sessions record the SAME concrete vulnerability with
+    differently-worded titles (and sometimes different severities), so an exact
+    title match leaves near-duplicates uncollapsed. When BOTH ``cwe`` and
+    ``parameter`` are present they pin the finding precisely enough to ignore
+    title wording: ``(host, attack_type, cwe, parameter)``. Otherwise fall back
+    to the exact title ``(title, host, attack_type)`` so two genuinely different
+    findings are never merged. Conservative by design — under-merge over over-merge.
+
+    ``/api/overview`` imports this so the dashboard and the tool agree on counts.
+    """
+    host = f.get("host", "")
+    attack_type = f.get("attack_type", "")
+    cwe = (f.get("cwe") or "").strip().upper()
+    param = (f.get("parameter") or "").strip().lower()
+    if cwe and param:
+        return (host, attack_type, cwe, param)
+    return (f.get("title", ""), host, attack_type)
+
+
 def _dedup_key(row: dict) -> tuple:
-    return (row.get("title", ""), row.get("host", ""), row.get("attack_type", ""))
+    return semantic_finding_key(row)
 
 
 def _dedup_rows(rows: List[dict]) -> List[dict]:
-    """Collapse rows that share (title, host, attack_type) into one per group.
+    """Collapse rows sharing a ``semantic_finding_key`` into one per group.
 
     Keeps the best representative: confirmed beats unconfirmed, then higher
     severity wins. Matches the same identity ``/api/overview`` uses so the

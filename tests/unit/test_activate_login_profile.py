@@ -147,8 +147,14 @@ async def test_login_profile_with_credentials_seeds_browser_context(monkeypatch)
     # The agent-browser context was explicitly seeded with the freshly exported cookies.
     assert browser.seeded == [{"name": "sid", "value": "s", "domain": "app.x",
                                "sameSite": "Lax"}]
-    # ...and the jar/named session were also populated (parity with send_request).
-    assert store.imported is not None
+    # The ISOLATED named session jar was written...
+    assert store.named is not None and store.named[0] == profile.slug
+    # ...but NOT the shared global jar (import_playwright_cookies): that is last-writer-wins
+    # and corrupts other profiles on a profile switch. Auth flows through the named jar,
+    # scoped by engine.session_name, instead.
+    assert store.imported is None
+    assert engine.session_name == profile.slug
+    assert engine._session_cookies.get("sid") == "s"
     assert engine._last_login["url"] == "https://app.x/login"
 
 

@@ -302,10 +302,15 @@ async def _login_profile_with_credentials(ctx: ToolContext, store: Any, profile:
         full = []
     try:
         if full:
+            # Save into the per-name isolated jar ONLY — do NOT write the shared global jar
+            # (import_playwright_cookies), which is last-writer-wins by (domain, name) and
+            # corrupts another profile's cookies when the copilot switches profiles on the same
+            # domain. Mirrors the autonomous path (copilot_service._activate_profile). The engine
+            # and the browser context are seeded from `full` below, so requests still authenticate.
             store.save_named_session_from_playwright(
                 name=profile.slug, role=profile.session_role,
                 playwright_cookies=full, auth_headers={})
-            imported = store.import_playwright_cookies(full)
+            imported = len(full)
             # Persist onto the profile so a later activate reuses this session instead of
             # re-driving the login (flips session_set true). Best-effort.
             try:
@@ -419,10 +424,12 @@ async def _activate_login_profile(ctx: ToolContext, args: Dict[str, Any]) -> Dic
         # credential-only profile by slug alone, with no password and no pre-capture.
         return await _login_profile_with_credentials(ctx, store, profile)
     try:
+        # Per-name isolated jar only — never the shared global jar (last-writer-wins,
+        # corrupts other profiles on a profile switch). The engine/browser are seeded below.
         store.save_named_session_from_playwright(
             name=profile.slug, role=profile.session_role,
             playwright_cookies=cookies, auth_headers=state.get("_auth_headers") or {})
-        imported = store.import_playwright_cookies(cookies)
+        imported = len(cookies)
     except Exception as exc:
         return {"ok": False, "error": f"activate failed: {str(exc)[:160]}"}
     logger.info("activate_login_profile: activated", slug=slug, cookies_imported=imported)
@@ -447,6 +454,22 @@ async def _activate_login_profile(ctx: ToolContext, args: Dict[str, Any]) -> Dic
         return await _login_profile_with_credentials(ctx, store, profile)
 
     engine = getattr(ctx, "_session", None) or getattr(ctx, "session", None)
+    # This path reuses a saved session WITHOUT a fresh re-login (no creds or no browser). Since
+    # we no longer write the shared global jar, scope auth to the named jar via session_name and
+    # seed the engine/browser from the saved cookies so the first request authenticates.
+    simple = {c["name"]: c.get("value", "") for c in cookies if c.get("name")}
+    if engine is not None:
+        if hasattr(engine, "session_name"):
+            engine.session_name = profile.slug
+        sc = getattr(engine, "_session_cookies", None)
+        if simple and isinstance(sc, dict):
+            sc.update(simple)
+    if browser is not None and cookies:
+        try:
+            await browser.seed_saved_session(cookies)
+        except Exception as exc:
+            logger.debug("activate_login_profile: browser seed (saved-session path) skipped",
+                         slug=slug, error=str(exc)[:120])
     if engine is not None:
         # Arm the expiry auto-relogin: a saved session goes stale, and without these the
         # copilot has nothing to re-authenticate with (mirrors the autonomous activation).

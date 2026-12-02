@@ -2012,7 +2012,8 @@ async def test_activate_login_profile_logs_in_from_credentials(monkeypatch):
     result = await _activate_login_profile(ctx, {"slug": "tenant_a"})
     assert result["ok"] is True and result["logged_in"] is True
     assert result["cookies_imported"] == 1
-    assert store.saved and store.imported            # session persisted
+    assert store.saved and not store.imported         # named jar only, NOT the shared global jar
+    assert ctx._session._session_cookies.get("sess") == "abc"     # engine seeded per-session
     assert ctx._session._last_login["email"] == "u@example.com"   # relogin creds seeded
     assert ctx._session.session_name == "tenant_a"
 

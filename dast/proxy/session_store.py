@@ -1124,6 +1124,25 @@ class SessionStore:
         except Exception as exc:
             logger.debug("Failed to reset host reachability after store clear", error=str(exc))
 
+    def reset_cookies(self, named: Optional[str] = None) -> dict:
+        """Clear the in-memory cookie jar(s) without a full process restart.
+
+        Recovers from a corrupted shared jar (e.g. a copilot profile switch that leaked
+        cookies across profiles). Clears the shared global jar always; when ``named`` is
+        given, also drops that one named session, else leaves named sessions intact.
+        Returns counts of what was cleared. History and findings are untouched.
+        """
+        with self._lock:
+            hosts_cleared = len([h for h, jar in self._cookies.items() if jar])
+            self._cookies = {}
+            named_cleared = []
+            if named:
+                if self.named_sessions.pop(named, None) is not None:
+                    named_cleared.append(named)
+        logger.info("session store cookie jar reset", hosts_cleared=hosts_cleared,
+                    named_cleared=named_cleared)
+        return {"ok": True, "hosts_cleared": hosts_cleared, "named_cleared": named_cleared}
+
     def load_from_session_data(
         self,
         entries_data: list,

@@ -3,6 +3,7 @@ Session state routes — re-auth breaker observability + recovery.
 
   GET  /api/session/state          breaker state (gave_up, failures, cooldown, ...)
   POST /api/session/reauth/reset   re-arm automatic re-auth after a manual login
+  POST /api/session/cookies/reset  clear the in-memory cookie jar (recover a corrupted jar)
 
 The SessionRefreshWorker used to be a run() local with an unrecoverable breaker:
 after 3 failed re-auths the worker went permanently silent while its log message
@@ -67,5 +68,18 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             )
         reset_refresh_breaker(ctx, "dashboard manual reset")
         return {"reset": True, "state": worker.state_snapshot()}
+
+    @router.post("/api/session/cookies/reset")
+    async def cookies_reset(body: dict | None = None):
+        """Clear the in-memory cookie jar without a full process restart.
+
+        Recovers from a corrupted shared jar (e.g. a copilot profile switch that
+        leaked cookies across profiles). Pass {"named": "<slug>"} to also drop one
+        named session. History and findings are untouched."""
+        store = getattr(ctx, "store", None)
+        if store is None:
+            return JSONResponse({"error": "no session store"}, status_code=404)
+        named = (body or {}).get("named") if isinstance(body, dict) else None
+        return store.reset_cookies(named=named)
 
     return router

@@ -347,6 +347,32 @@ class TestCookieJar:
         by_name = {c["name"]: c["value"] for c in store.get_crawl_cookies()}
         assert by_name["auth"] == "fresh", "an explicit named login must win over the passive jar"
 
+    def test_reset_cookies_clears_shared_jar_keeps_named(self):
+        store = _make_store()
+        eid = store.new_entry("GET", "https://example.com/", {}, None)
+        store.complete_entry(eid, 200, {"set-cookie": "session=abc123"}, b"", 10.0)
+        store.save_named_session_from_playwright(
+            "user_a", "member",
+            [{"name": "auth", "value": "tok", "domain": "example.com", "path": "/"}],
+        )
+        out = store.reset_cookies()
+        assert out["ok"] is True and out["hosts_cleared"] == 1
+        # Shared jar is gone...
+        assert store.get_cookies_for_host("example.com") == []
+        # ...but the named session survives (reset without a name keeps named jars).
+        assert "user_a" in store.named_sessions
+        assert out["named_cleared"] == []
+
+    def test_reset_cookies_named_drops_that_session(self):
+        store = _make_store()
+        store.save_named_session_from_playwright(
+            "user_a", "member",
+            [{"name": "auth", "value": "tok", "domain": "example.com", "path": "/"}],
+        )
+        out = store.reset_cookies(named="user_a")
+        assert out["named_cleared"] == ["user_a"]
+        assert "user_a" not in store.named_sessions
+
 
 # ── ProxyEntry.from_dict round-trip ───────────────────────────────────────
 

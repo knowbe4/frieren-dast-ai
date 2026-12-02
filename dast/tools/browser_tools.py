@@ -230,6 +230,11 @@ _FETCH_SCHEMA = {
         "no_attach": {"type": "boolean", "description": "Send the caller's EXACT headers — do "
                       "not strip caller auth or inject the session's cookie/CSRF/Bearer. For "
                       "auth-testing (e.g. forged-token probes). Routed in-page for Origin/Referer."},
+        "no_csrf": {"type": "boolean", "description": "Keep cookie auth but strip the auto-injected "
+                    "CSRF headers (X-CSRF-Token, X-XSRF-Token, X-Requested-With). Simulates a "
+                    "cross-origin request that carries cookies but cannot read/set the CSRF token. "
+                    "For testing whether CSRF protection relies solely on SameSite cookies or also "
+                    "requires a matching token."},
     },
     "required": ["url"],
 }
@@ -285,6 +290,7 @@ async def _fetch(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     # session's real token would make the test meaningless. Always routed in-page below so
     # the browser still supplies Origin/Referer for origin-gated endpoints.
     no_attach = bool(args.get("no_attach"))
+    no_csrf = bool(args.get("no_csrf"))
 
     # Drop any caller-pasted auth (Cookie/Authorization/X-CSRF-Token/X-XSRF-Token): the
     # browser session owns the jar + CSRF, and a stale hand-pasted value overrides it and
@@ -348,6 +354,11 @@ async def _fetch(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
         if _res.attached_bearer:
             logger.debug("browser_fetch: attached captured Bearer",
                          host=urlparse(url).hostname)
+
+    if no_csrf and not no_attach:
+        for k in [k for k in list(fetch_headers)
+                  if k.lower() in ("x-csrf-token", "x-xsrf-token", "x-requested-with")]:
+            del fetch_headers[k]
 
     # Two transports:
     #  - page.request.fetch (APIRequestContext): carries the context jar but does NOT run in

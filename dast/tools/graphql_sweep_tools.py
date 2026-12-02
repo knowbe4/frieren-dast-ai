@@ -80,6 +80,12 @@ _SWEEP_SCHEMA: Dict[str, Any] = {
             "description": "Max untested operations to probe in this call (default 250, cap 1000). "
                            "Untested ops carry over — call again to cover the remainder.",
         },
+        "reset": {
+            "type": "boolean",
+            "description": "Clear the tested-ops ledger for this endpoint before sweeping. "
+                           "Use when re-testing the same operations under a different account/profile "
+                           "(e.g. BFLA comparison: sweep as admin, reset, sweep as user).",
+        },
     },
     "required": ["url"],
 }
@@ -292,6 +298,9 @@ async def _graphql_sweep(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
         max_operations = _DEFAULT_MAX_OPS
     max_operations = max(1, min(max_operations, _HARD_MAX_OPS))
 
+    if args.get("reset"):
+        store.graphql_tested_ops.pop(url, None)
+        logger.info("graphql_sweep: reset tested-ops ledger", url=url)
     tested: set = store.graphql_tested_ops.setdefault(url, set())
 
     total_ops = 0

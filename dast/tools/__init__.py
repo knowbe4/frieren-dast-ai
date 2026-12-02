@@ -20,6 +20,8 @@ from dast.tools import attack_tools as _attack_tools  # noqa: F401
 from dast.tools import authz_diff_tools as _authz_diff_tools  # noqa: F401
 from dast.tools import browser_tools as _browser_tools  # noqa: F401
 from dast.tools import chain_tools as _chain_tools  # noqa: F401
+from dast.tools import graphql_mutation_probe_tools as _graphql_mutation_probe_tools  # noqa: F401
+from dast.tools import race_condition_probe_tools as _race_condition_probe_tools  # noqa: F401
 from dast.tools import code_tools as _code_tools  # noqa: F401
 from dast.tools import copilot_tools as _copilot_tools  # noqa: F401
 from dast.tools import coverage_tools as _coverage_tools  # noqa: F401

@@ -48,6 +48,60 @@ _FINDING_FIELDS = (
 # sees evidence_entry_ids/browser flags even though those stay out of the row.
 _ROW_EXTRA_FIELDS = ("retest_state",)
 
+_SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def semantic_finding_key(f: dict) -> tuple:
+    """Identity used to collapse duplicate findings across entries/sessions.
+
+    Different copilot sessions record the SAME concrete vulnerability with
+    differently-worded titles (and sometimes different severities), so an exact
+    title match leaves near-duplicates uncollapsed. When BOTH ``cwe`` and
+    ``parameter`` are present they pin the finding precisely enough to ignore
+    title wording: ``(host, attack_type, cwe, parameter)``. Otherwise fall back
+    to the exact title ``(title, host, attack_type)`` so two genuinely different
+    findings are never merged. Conservative by design — under-merge over over-merge.
+
+    ``/api/overview`` imports this so the dashboard and the tool agree on counts.
+    """
+    host = f.get("host", "")
+    attack_type = f.get("attack_type", "")
+    cwe = (f.get("cwe") or "").strip().upper()
+    param = (f.get("parameter") or "").strip().lower()
+    if cwe and param:
+        return (host, attack_type, cwe, param)
+    return (f.get("title", ""), host, attack_type)
+
+
+def _dedup_key(row: dict) -> tuple:
+    return semantic_finding_key(row)
+
+
+def _dedup_rows(rows: List[dict]) -> List[dict]:
+    """Collapse rows sharing a ``semantic_finding_key`` into one per group.
+
+    Keeps the best representative: confirmed beats unconfirmed, then higher
+    severity wins. Matches the same identity ``/api/overview`` uses so the
+    tool and dashboard agree on finding count.
+    """
+    best: Dict[tuple, dict] = {}
+    for row in rows:
+        key = _dedup_key(row)
+        existing = best.get(key)
+        if existing is None:
+            best[key] = row
+            continue
+        e_confirmed = bool(existing.get("confirmed"))
+        r_confirmed = bool(row.get("confirmed"))
+        if r_confirmed and not e_confirmed:
+            best[key] = row
+        elif r_confirmed == e_confirmed:
+            e_sev = _SEV_RANK.get(str(existing.get("severity", "info")).lower(), 4)
+            r_sev = _SEV_RANK.get(str(row.get("severity", "info")).lower(), 4)
+            if r_sev < e_sev:
+                best[key] = row
+    return list(best.values())
+
 
 def flatten_findings(entry_dicts: List[dict], include_poc: bool = False) -> List[dict]:
     """Flatten a list of ``ProxyEntry.to_dict()`` dicts into per-finding rows.
@@ -56,6 +110,9 @@ def flatten_findings(entry_dicts: List[dict], include_poc: bool = False) -> List
     (``entry_id``, ``url``, ``host``, ``path``, ``method``, ``status``, ``source``,
     ``scan_result``) — mirroring how ``/api/overview`` joins findings to entries.
     Dismissed findings are kept but flagged; callers filter if they wish.
+
+    Cross-entry duplicates (same title + host + attack_type) are collapsed: the
+    confirmed / highest-severity representative is kept, matching ``/api/overview``.
 
     ``include_poc`` (5-B-5, pentest-report path only) additionally computes the
     reproducible ``poc_curl`` from the finding's stored raw request — the big
@@ -84,15 +141,13 @@ def flatten_findings(entry_dicts: List[dict], include_poc: bool = False) -> List
             for key in _ROW_EXTRA_FIELDS:
                 row[key] = finding.get(key)
             if include_poc:
-                # The finding dict itself has no entry-level url/method — merge
-                # them in so the curl carries the absolute URL.
                 row["poc_curl"] = build_poc_curl({
                     **finding,
                     "url": entry.get("url", ""),
                     "request_method": finding.get("request_method") or entry.get("method", "GET"),
                 })
             rows.append(row)
-    return rows
+    return _dedup_rows(rows)
 
 
 def _filter_and_limit(rows: List[dict], host: str, severity: str, limit: int) -> List[dict]:

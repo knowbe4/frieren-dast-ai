@@ -756,9 +756,9 @@ _TOOL_PHASES: Dict[str, set] = {
              "get_transport_capability", "record_transport_capability"},
     "scan": {"run_scan", "scan_surface", "dispatch_agents", "sqli_probe", "xss_probe",
              "idor_probe", "run_multiuser_idor", "authz_differential_probe",
-             "prototype_pollution_probe", "web_cache_deception_probe",
+             "prototype_pollution_probe", "web_cache_deception_probe", "race_condition_probe",
              "graphql_introspect", "graphql_type_info", "graphql_find_sensitive",
-             "graphql_fuzz", "graphql_sweep", "graphql_scope_probe"},
+             "graphql_fuzz", "graphql_sweep", "graphql_scope_probe", "graphql_mutation_probe"},
     "escalate": {"send_request", "test_unauth", "diff_responses", "extract_response",
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
                  "match_replace", "browser_fill", "browser_click", "browser_fetch",
@@ -944,6 +944,35 @@ def _decision_looks_refused(decision: Dict[str, Any]) -> bool:
     return bool(text) and any(m in text for m in _REFUSAL_MARKERS)
 
 
+_KEEPALIVE_INTERVAL_S = 120.0
+
+
+async def _session_keepalive(tool_ctx: Any, focus_hosts: List[str]) -> None:
+    """Ping the target periodically to prevent session timeout during LLM thinking.
+
+    Runs as an async task alongside _llm_step.  Cancelled by the caller once the
+    LLM returns.  Uses browser_fetch (the browser's real cookie jar) because on
+    origin-gated SPAs the proxy jar may not carry the right cookies.
+    """
+    from dast.tools.base import run_tool
+
+    if not focus_hosts or getattr(tool_ctx, "browser", None) is None:
+        return
+    host = focus_hosts[0]
+    url = f"https://{host}/"
+    while True:
+        await asyncio.sleep(_KEEPALIVE_INTERVAL_S)
+        try:
+            await run_tool(tool_ctx, "browser_fetch", {
+                "url": url, "method": "GET",
+            })
+            logger.debug("session keepalive ping", host=host)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("session keepalive ping failed", host=host, error=str(exc))
+
+
 async def _llm_step(system: str, user: str,
                     model_override: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """One schema-forced step decision. Returns None on LLM failure. ``model_override`` forces a
@@ -974,6 +1003,24 @@ async def _llm_step(system: str, user: str,
     except Exception as exc:
         logger.warning("Copilot: step LLM call failed", error=str(exc))
         return None
+
+
+async def _llm_step_with_keepalive(
+    system: str, user: str,
+    tool_ctx: Any, focus_hosts: List[str],
+    model_override: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Wrap _llm_step with a keepalive pinger that prevents session timeout
+    on targets with short sliding-window sessions (e.g. 5-minute console)."""
+    keepalive = asyncio.create_task(_session_keepalive(tool_ctx, focus_hosts))
+    try:
+        return await _llm_step(system, user, model_override=model_override)
+    finally:
+        keepalive.cancel()
+        try:
+            await keepalive
+        except asyncio.CancelledError:
+            pass
 
 
 async def _repair_tool_args(
@@ -1705,8 +1752,9 @@ class CopilotSession:
                 decision = None
                 content_blocked = False
                 try:
-                    decision = await _llm_step(
+                    decision = await _llm_step_with_keepalive(
                         _system_prompt(), user,
+                        tool_ctx, self._focus_hosts,
                         model_override=self._copilot_model_override or None,
                     )
                 except bedrock_client.AiContentBlockedError:
@@ -1734,8 +1782,11 @@ class CopilotSession:
                                    "downgrade model", session_id=self.session_id,
                                    model=self._downgrade_model)
                     try:
-                        decision = await _llm_step(_system_prompt(), user,
-                                                   model_override=self._downgrade_model)
+                        decision = await _llm_step_with_keepalive(
+                            _system_prompt(), user,
+                            tool_ctx, self._focus_hosts,
+                            model_override=self._downgrade_model,
+                        )
                         content_blocked = False
                     except bedrock_client.AiContentBlockedError:
                         content_blocked = True

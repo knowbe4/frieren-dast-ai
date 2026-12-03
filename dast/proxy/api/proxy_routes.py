@@ -183,19 +183,24 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         all_entries = [e for e in store.all_entries() if e.source != "out-of-scope"]
         all_findings = [f for e in all_entries for f in e.findings if not f.get("dismissed")]
 
-        _seen: set = set()
-        _recent_deduped = []
+        from dast.tools.findings_tools import semantic_finding_key
+        _sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+        # Collapse duplicate findings by semantic key, keeping the best representative
+        # (confirmed beats unconfirmed, then higher severity) — same rule as
+        # findings_tools._dedup_rows so the dashboard count/severity match the tool.
+        _best: dict = {}
         for e in all_entries:
             for f in e.findings:
                 if not f.get("title"):
                     continue
                 if f.get("dismissed"):
                     continue
-                key = (f.get("title", ""), e.host, f.get("attack_type", ""))
-                if key in _seen:
-                    continue
-                _seen.add(key)
-                _recent_deduped.append({
+                key = semantic_finding_key({
+                    "title": f.get("title", ""), "host": e.host,
+                    "attack_type": f.get("attack_type", ""),
+                    "cwe": f.get("cwe", ""), "parameter": f.get("parameter", ""),
+                })
+                row = {
                     "title":        f.get("title", ""),
                     "severity":     f.get("severity", "info"),
                     "cwe":          f.get("cwe", ""),
@@ -204,14 +209,27 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     "entry_id":     e.id,
                     "validated_by": f.get("validated_by") or [],
                     "validated_at": f.get("validated_at"),
-                })
+                    "_confirmed":   bool(f.get("confirmed")),
+                }
+                prev = _best.get(key)
+                if prev is None:
+                    _best[key] = row
+                    continue
+                if row["_confirmed"] and not prev["_confirmed"]:
+                    _best[key] = row
+                elif row["_confirmed"] == prev["_confirmed"]:
+                    if (_sev_rank.get(row["severity"], 4)
+                            < _sev_rank.get(prev["severity"], 4)):
+                        _best[key] = row
+        _recent_deduped = list(_best.values())
+        for _r in _recent_deduped:
+            _r.pop("_confirmed", None)
 
         sev_counts: dict = {}
         for f in _recent_deduped:
             sev = f.get("severity", "info")
             sev_counts[sev] = sev_counts.get(sev, 0) + 1
 
-        _sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
         recent = sorted(_recent_deduped, key=lambda x: _sev_rank.get(x["severity"], 5))[:20]
 
         # Active scan detection methods — findings produced by agent probing, not passive rules.

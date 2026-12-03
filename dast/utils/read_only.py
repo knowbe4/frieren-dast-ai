@@ -36,6 +36,7 @@ BLOCKED_TOOLS = frozenset({
     "content_discovery",
     "validate_chain",
     "graphql_fuzz",
+    "graphql_mutation_probe",
 })
 
 _ACTION_LABEL = re.compile(

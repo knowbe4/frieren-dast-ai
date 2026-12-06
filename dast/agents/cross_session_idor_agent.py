@@ -15,7 +15,10 @@ swaps the entire auth context.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional
+import json
+import re
+from typing import TYPE_CHECKING, Dict, List, Optional, Set
+from urllib.parse import urlparse
 
 import httpx
 
@@ -33,6 +36,169 @@ if TYPE_CHECKING:
     from dast.proxy.session_store import NamedSession
 
 logger = get_logger(__name__)
+
+_AUTH_KEYS = frozenset({"authorization", "x-auth-token", "x-api-key", "cookie", "x-csrf-token"})
+_CREDENTIAL_COMPARE_KEYS = frozenset({"authorization", "x-auth-token", "x-api-key", "cookie"})
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+_HEX_ID_RE = re.compile(r"^[0-9a-f]{8,}$", re.IGNORECASE)
+_VERSION_SEG_RE = re.compile(r"^v\d+$", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+
+_ID_PARAM_RE = re.compile(
+    r"(?:^|_)(?:id|uid|uuid|user_?id|account_?id|order_?id|basket_?id|"
+    r"invoice_?id|doc_?id|record_?id|item_?id|file_?id|owner_?id|customer_?id)$",
+    re.IGNORECASE,
+)
+
+# JSON keys that identify an object or its owner.
+_ID_JSON_KEYS = frozenset({
+    "id", "_id", "uid", "uuid", "order_id", "orderid", "basket_id", "basketid",
+    "invoice_id", "invoiceid", "record_id", "recordid", "item_id", "itemid",
+    "doc_id", "docid", "file_id", "fileid",
+})
+_OWNER_PII_JSON_KEYS = frozenset({
+    "user_id", "userid", "owner", "owner_id", "ownerid", "account_id", "accountid",
+    "customer_id", "customerid", "email", "e_mail", "username", "user_name",
+    "phone", "mobile", "address", "street", "ssn", "cpf", "iban",
+    "credit_card", "card_number", "api_key", "apikey", "full_name", "fullname",
+})
+_TRIVIAL_SCALARS = frozenset({"", "null", "none", "true", "false", "0", "n/a", "undefined"})
+
+
+def _credentials_differ(headers_a: Dict[str, str], headers_b: Dict[str, str]) -> bool:
+    """True when the two request header maps carry distinct authentication material."""
+    def _norm(hdrs: Dict[str, str]) -> Dict[str, str]:
+        return {
+            k.lower(): str(v).strip()
+            for k, v in (hdrs or {}).items()
+            if k.lower() in _CREDENTIAL_COMPARE_KEYS and str(v).strip()
+        }
+    return _norm(headers_a) != _norm(headers_b)
+
+
+def _extract_resource_ids(target: "CheckTarget") -> Set[str]:
+    """Extract explicit object identifiers referenced by the request URL/params.
+
+    Distinguishes object-addressed endpoints (``/api/orders/42``,
+    ``?basketId=7``) from self-scoped endpoints (``/api/me``) where Session B
+    legitimately receives its own profile.
+    """
+    ids: Set[str] = set()
+    path = urlparse(target.url).path or ""
+    for seg in path.split("/"):
+        seg = seg.strip()
+        if not seg or _VERSION_SEG_RE.match(seg):
+            continue
+        if seg.isdigit() or _UUID_RE.match(seg) or _HEX_ID_RE.match(seg):
+            ids.add(seg.lower())
+    for p in (target.params or []):
+        name = str(p.get("name", "") or "")
+        val = str(p.get("value", "") or "").strip()
+        if not val or val.lower() in _TRIVIAL_SCALARS:
+            continue
+        if _ID_PARAM_RE.search(name) or _UUID_RE.match(val):
+            ids.add(val.lower())
+    return ids
+
+
+def _extract_json_identity_fields(body_text: str) -> Optional[Dict[str, Set[str]]]:
+    """Parse JSON and collect non-trivial ID and owner/PII scalar values.
+
+    Returns ``None`` when ``body_text`` is not valid JSON.
+    """
+    if not body_text or len(body_text) > 131_072:
+        return None
+    try:
+        parsed = json.loads(body_text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, (dict, list)):
+        return None
+
+    collected: Dict[str, Set[str]] = {}
+    visited = 0
+
+    def _walk(node, depth: int) -> None:
+        nonlocal visited
+        if depth > 6 or visited >= 500:
+            return
+        visited += 1
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).strip().lower()
+                if isinstance(v, (dict, list)):
+                    _walk(v, depth + 1)
+                    continue
+                if isinstance(v, bool) or v is None:
+                    continue
+                sval = str(v).strip()
+                sval_l = sval.lower()
+                if sval_l in _TRIVIAL_SCALARS or len(sval) > 120:
+                    continue
+                if kl in _ID_JSON_KEYS or kl in _OWNER_PII_JSON_KEYS:
+                    collected.setdefault(kl, set()).add(sval_l)
+                if _EMAIL_RE.match(sval):
+                    collected.setdefault("__email__", set()).add(sval_l)
+        elif isinstance(node, list):
+            for item in node[:50]:
+                _walk(item, depth + 1)
+
+    _walk(parsed, 0)
+    return collected
+
+
+def _deterministic_idor_proof(
+    baseline_text: str,
+    probe_text: str,
+    resource_ids: Set[str],
+) -> Optional[str]:
+    """Deterministic proof that Session B received Session A's private JSON object.
+
+    Requires:
+      1. Explicit resource ID(s) in the request (rules out ``/api/me``),
+      2. Both responses parse as JSON,
+      3. Session B's response contains the SAME requested resource ID value as
+         Session A's response, AND
+      4. At least one additional owner/PII field (email, username, user_id,
+         account_id, phone, address, etc.) matches identically across both
+         responses — proving the same owner's record was leaked rather than
+         Session B's own data or a generic static status payload.
+    """
+    if not resource_ids:
+        return None
+    fields_a = _extract_json_identity_fields(baseline_text)
+    fields_b = _extract_json_identity_fields(probe_text)
+    if not fields_a or not fields_b:
+        return None
+
+    shared_by_key: Dict[str, Set[str]] = {}
+    for key in set(fields_a) & set(fields_b):
+        common = fields_a[key] & fields_b[key]
+        if common:
+            shared_by_key[key] = common
+    if not shared_by_key:
+        return None
+
+    all_shared_values = {v for vals in shared_by_key.values() for v in vals}
+    matched_resource_ids = sorted(resource_ids & all_shared_values)
+    if not matched_resource_ids:
+        return None
+
+    matched_owner_keys = sorted(
+        k for k in shared_by_key
+        if k in _OWNER_PII_JSON_KEYS or k == "__email__"
+    )
+    if not matched_owner_keys:
+        return None
+
+    return (
+        f"requested resource ID(s) {matched_resource_ids[:3]} and identical "
+        f"owner/PII field(s) {matched_owner_keys[:5]} were returned to both sessions"
+    )
+
 
 _SYSTEM_CROSS_SESSION = """\
 You are a web application security analyst reviewing a potential horizontal privilege escalation (IDOR).
@@ -65,12 +231,15 @@ async def _llm_evaluate(
     probe_text: str,
     baseline_status: int,
     probe_status: int,
+    unauth_status: Optional[int] = None,
 ) -> tuple[bool, str]:
     try:
+        unauth_line = f"Unauthenticated control status: {unauth_status}\n" if unauth_status is not None else ""
         user = (
             f"URL: {_sanitize_for_prompt(url, 200)}\n"
             f"Session A (owner): {session_a_name}\n"
-            f"Session B (attacker): {session_b_name}\n\n"
+            f"Session B (attacker): {session_b_name}\n"
+            f"{unauth_line}\n"
             f"--- Baseline response (Session A, status {baseline_status}) ---\n"
             f"{wrap_untrusted(baseline_text, 'target_response', 800)}\n"
             f"--- Probe response (Session B, status {probe_status}) ---\n"
@@ -102,7 +271,6 @@ def _build_session_headers(
     """Replace auth headers and cookie header with the named session's credentials."""
     # Drop the owner/attacker CSRF token too: a stale token from the original request
     # would 403 the replayed probe, so we refresh it from THIS identity's own cookies below.
-    _AUTH_KEYS = {"authorization", "x-auth-token", "x-api-key", "cookie", "x-csrf-token"}
     headers = {k: v for k, v in original_headers.items() if k.lower() not in _AUTH_KEYS}
     headers.update(session.auth_headers)
     if session.cookies:
@@ -123,7 +291,7 @@ def _build_session_headers(
 
 def _responses_similar(baseline_status: int, baseline_len: int,
                         probe_status: int, probe_len: int) -> bool:
-    """Quick structural pre-filter before the LLM call."""
+    """Quick structural pre-filter before the deterministic/LLM oracle."""
     if probe_status not in (200, 201, 206):
         return False
     if baseline_len == 0:
@@ -137,8 +305,9 @@ class CrossSessionIdorAgent(VulnAgent):
     attack_type = "cross_session_idor"
     description = (
         "Detects horizontal privilege escalation by replaying requests from Session A "
-        "using Session B credentials. Requires two named sessions saved in the Browse tab. "
-        "Catches IDOR, BOLA, and cross-user data leakage that single-session testing cannot find."
+        "using Session B credentials. Uses a deterministic auth-boundary + JSON "
+        "ownership oracle first (works without AI) and falls back to LLM evaluation "
+        "on ambiguous responses."
     )
 
     async def run(
@@ -152,13 +321,14 @@ class CrossSessionIdorAgent(VulnAgent):
             return []
 
         # Only test requests that are likely to return user-specific data
-        if target.method not in ("GET", "POST", "PUT", "PATCH"):
+        method = (target.method or "GET").upper()
+        if method not in ("GET", "POST", "PUT", "PATCH"):
             return []
 
         # Baseline: send with original headers (Session A's context)
         from dast.scanners.active_checks import _send
         baseline_resp = await _send(
-            client, target.method, target.url, target.headers, target.body
+            client, method, target.url, target.headers, target.body
         )
         if baseline_resp is None or baseline_resp.status_code not in (200, 201, 206):
             return []
@@ -167,10 +337,42 @@ class CrossSessionIdorAgent(VulnAgent):
         baseline_text = baseline_resp.text
         baseline_len = len(baseline_resp.content)
 
+        # Unauthenticated control on safe reads (GET): if the endpoint serves
+        # the exact same response with no credentials at all, it is a public
+        # resource — NOT a cross-session IDOR. Conversely, 401/403 proves an
+        # authentication boundary exists.
+        unauth_status: Optional[int] = None
+        unauth_denied = False
+        if method == "GET":
+            stripped_headers = {
+                k: v for k, v in (target.headers or {}).items()
+                if k.lower() not in _AUTH_KEYS
+            }
+            unauth_resp = await _send(client, "GET", target.url, stripped_headers, None)
+            if unauth_resp is not None:
+                unauth_status = unauth_resp.status_code
+                if unauth_resp.status_code in (401, 403):
+                    unauth_denied = True
+                elif _responses_similar(
+                    baseline_status, baseline_len,
+                    unauth_resp.status_code, len(unauth_resp.content),
+                ):
+                    return []
+
+        resource_ids = _extract_resource_ids(target)
+
         # Identify which named session matches the current request headers (Session A)
         def _is_owner_session(session: "NamedSession") -> bool:
+            target_hdrs_l = {k.lower(): v for k, v in (target.headers or {}).items()}
             for k, v in session.auth_headers.items():
-                if target.headers.get(k) == v:
+                if target_hdrs_l.get(k.lower()) == v:
+                    return True
+            if session.cookies:
+                cookie_hdr = target_hdrs_l.get("cookie", "")
+                if cookie_hdr and any(
+                    f"{name}={c['value']}" in cookie_hdr
+                    for name, c in session.cookies.items()
+                ):
                     return True
             return False
 
@@ -181,8 +383,11 @@ class CrossSessionIdorAgent(VulnAgent):
 
         for other_session in others:
             probe_headers = _build_session_headers(target.headers, other_session)
+            if not _credentials_differ(target.headers, probe_headers):
+                continue
+
             probe_resp = await _send(
-                client, target.method, target.url, probe_headers, target.body
+                client, method, target.url, probe_headers, target.body
             )
             if probe_resp is None:
                 continue
@@ -191,6 +396,46 @@ class CrossSessionIdorAgent(VulnAgent):
                                        probe_resp.status_code, len(probe_resp.content)):
                 continue
 
+            baseline_req_text, baseline_resp_text = _fmt_http_pair(baseline_resp)
+            probe_req_text, probe_resp_text = _fmt_http_pair(probe_resp)
+
+            # Deterministic-first proof (safe GET + unauth 401/403 + explicit
+            # resource ID + identical owner/PII JSON fields across sessions).
+            det_proof = (
+                _deterministic_idor_proof(baseline_text, probe_resp.text, resource_ids)
+                if (method == "GET" and unauth_denied)
+                else None
+            )
+            if det_proof:
+                findings.append(AgentFinding(
+                    title=f"Horizontal Privilege Escalation (IDOR) — {method} {target.url}",
+                    severity="high",
+                    cwe="CWE-639",
+                    attack_type="cross_session_idor",
+                    evidence=(
+                        f"Deterministic cross-session IDOR on {method} {target.url}:\n"
+                        f"  1. Session '{owner.name}' (owner) → HTTP {baseline_status}\n"
+                        f"  2. Unauthenticated control → HTTP {unauth_status} (auth enforced)\n"
+                        f"  3. Session '{other_session.name}' (alternate user) → HTTP {probe_resp.status_code}: "
+                        f"{det_proof}."
+                    ),
+                    payload=f"(session swap: {owner.name} → {other_session.name})",
+                    parameter="session",
+                    url=target.url,
+                    request_method=method,
+                    confirmed=True,
+                    bypass_validation=True,
+                    reasoning=det_proof,
+                    raw_request=baseline_req_text,
+                    raw_response=baseline_resp_text,
+                    probe_request=probe_req_text,
+                    probe_response=probe_resp_text,
+                ))
+                continue
+
+            # Ambiguous case (HTML body, write method, or non-PII JSON): fall
+            # back to LLM evaluation (gated by purpose_gate "idor_cross_session"
+            # and routed through Red-Team Closed-Question Judge).
             confirmed, reasoning = await _llm_evaluate(
                 url=target.url,
                 session_a_name=owner.name,
@@ -199,15 +444,13 @@ class CrossSessionIdorAgent(VulnAgent):
                 probe_text=probe_resp.text,
                 baseline_status=baseline_status,
                 probe_status=probe_resp.status_code,
+                unauth_status=unauth_status,
             )
             if not confirmed:
                 continue
 
-            baseline_req_text, baseline_resp_text = _fmt_http_pair(baseline_resp)
-            probe_req_text, probe_resp_text = _fmt_http_pair(probe_resp)
-
             findings.append(AgentFinding(
-                title=f"Horizontal Privilege Escalation (IDOR) — {target.method} {target.url}",
+                title=f"Horizontal Privilege Escalation (IDOR) — {method} {target.url}",
                 severity="high",
                 cwe="CWE-639",
                 attack_type="cross_session_idor",
@@ -218,7 +461,7 @@ class CrossSessionIdorAgent(VulnAgent):
                 payload=f"(session swap: {owner.name} → {other_session.name})",
                 parameter="session",
                 url=target.url,
-                request_method=target.method,
+                request_method=method,
                 bypass_validation=False,
                 reasoning=reasoning,
                 raw_request=baseline_req_text,

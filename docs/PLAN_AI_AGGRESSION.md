@@ -283,13 +283,65 @@ Implementados seguindo o princípio **determinístico primeiro / o código decid
 | **VAmPI** | `final_vampi` | **1** | **0** | **0** | 0 | **100%** | **100%** | 69s |
 | **Total** | — | **10** | **0** | **0** | **0** | **100%** | **100%** | — |
 
-### Próximos passos
+### Otimizações iniciais do Ciclo 2 já commitadas (`2ae698d`)
 
-- Organizar as alterações no working tree + `d2e2139` em commits temáticos
-  atômicos na branch `feat/ai-aggression-deterministic` antes de abrir PR.
-- Para qualquer nova frente de melhoria (ex.: expansão de ground truth, novos
-  oráculos determinísticos ou otimização de tempo de scan no DVWA), gerar um
-  plano dedicado antes de editar código e validar no mesmo gate de regressão.
-- Medir o loop com LLM real (incluindo o Closed-Question Judge) quando houver
-  credenciais configuradas.
+7. **Mutator short-circuit + SSRF batch OOB polling + estabilidade de oráculo de status:**
+   - `dast/ai/mutator.py`: checa `purpose_gate.is_enabled("mutator")` antes de montar
+     prompt/ler `vuln_knowledge`/despachar thread (eliminou 133 avisos desperdiçados por
+     rodada no DVWA).
+   - `dast/agents/ssrf_agent.py`: gating do mutator restrito a respostas bloqueadas por WAF,
+     short-circuit ao confirmar `bypass_validation=True` e espera OOB consolidada (um único
+     `asyncio.sleep(1.5)` por parâmetro em vez de um sleep por payload).
+   - `dast/agents/sqli_agent.py`: quando `direction[0] == "status"` (ex.: `200` vs `404`),
+     a estabilidade é validada pelo status nas 3 passadas (primária, invertida e independente
+     `2=2`/`2=3`), evitando descarte por banners transitórios de sessão no corpo HTML.
+   - Verificação: **3.339 testes unitários** passando (`19.29s`), `ruff check .` limpo.
+
+### Backlog detalhado — O que falta ser feito (guia executável)
+
+Para continuar sem risco de regressão (sempre validar com `pytest` + `ruff` + gate ao vivo
+`DVWA 6/6, Juice Shop 3/3, VAmPI 1/1, 0 FP`):
+
+1. **Frente A — Validação ao vivo de IDOR multi-conta + descoberta passiva JS:**
+   - `dast/proxy/api/browser_routes.py`: adicionar `POST /api/named-sessions` recebendo
+     `{name, role, cookies, auth_headers}` para registrar `NamedSession` via HTTP sem browser.
+   - `tests/live/vuln_bench.py`: suportar bloco opcional `secondary_auth` (autentica conta B e
+     registra em `POST /api/named-sessions`) e `passive_assets` + `expect_discovered_routes`
+     (requisita bundle JS pelo proxy e confere rotas em `/api/ai/suggestions`).
+   - Criar `tests/live/ground_truth/juiceshop_pillars.yaml` (mantendo `juiceshop.yaml`
+     original intocado como gate `3/3`) testando IDOR multi-conta em `/rest/basket/1` e
+     extração passiva de rotas de `/main.js`.
+2. **Frente B (continuação) — Reduzir tempo do DVWA (`771s → < 300s`):**
+   - Medição nos logs de `frente_b_dvwa` mostrou que o teto de ~150s por endpoint no DVWA
+     sob `qemu-binfmt` vem principalmente de ~400 requests/endpoint enviados por múltiplos
+     agentes em paralelo sobre parâmetros secundários (`user-agent`, `security` cookie) —
+     incluindo `cmdi_agent`, `nosql_agent` e `xss_agent` (OOB/blind) — além de dezenas de
+     `302 Found` causados por fuzzing de cookies de controle.
+   - Próximo passo recomendado: (a) isolar/limitar fuzzing de cookies que devolvem `302`
+     repetidos (sessão/controle) via detecção dinâmica no `probe_common` ou `check_target_adapter`;
+     (b) revisar budget/concorrência por agente secundário quando o endpoint já teve finding
+     determinístico ou quando o parâmetro não mostra sinal no canary.
+3. **Frente C — Novos oráculos determinísticos (`bypass_validation=True`):**
+   - **Mass Assignment (`dast/agents/business_logic_agent.py`):** adicionar
+     `_deterministic_mass_assignment_proof()` antes de `_llm_evaluate` para métodos mutadores
+     (`POST`/`PUT`/`PATCH`) com resposta JSON 2xx onde um campo privilegiado/workflow mudou de
+     valor real (`baseline_val != probe_val`, ex.: `role: "user" -> "admin"`,
+     `is_admin: false -> true`) sem chaves de erro de validação; manter fallback para
+     `_llm_evaluate` nos casos ambíguos.
+   - **SSTI (`dast/agents/ssti_agent.py`):** exigir confirmação com uma segunda expressão
+     aritmética independente no mesmo delimitador (ex.: `8887*8893 -> 79032091` +
+     `9109*9127 -> 83137843`) e verificar que o resultado/erro de engine não existia no
+     baseline antes de confirmar.
+   - **JWT (`dast/agents/jwt_agent.py`):** após o precheck `unauth`, enviar 1 controle
+     negativo com assinatura corrompida; se aceito, reportar precisamente
+     `JWT Signature Not Verified` (`CWE-347`, `bypass_validation=True`) em vez de atribuir ao
+     primeiro `weak_secret`/`alg:none`.
+4. **Avaliação com LLM real (com credenciais configuradas):**
+   - Medir o Closed-Question Judge (`red_team.py`) e o loop completo planner + validator com
+     LLM real sobre o mesmo conjunto de benchmarks ao vivo e comparar recall/precisão/custo vs
+     modo `--deterministic`.
+5. **Limpeza de histórico antes de PR:**
+   - Opcionalmente reorganizar o commit histórico `d2e2139` ("updates") antes de abrir PR para
+     `develop`. Os novos commits pós-`d2e2139` (`66d5e61`, `24a3519`, `e74dfa9`, `2c666cd`,
+     `2ae698d`) já estão separados de forma atômica.
 

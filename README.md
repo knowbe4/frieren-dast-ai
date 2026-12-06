@@ -63,8 +63,8 @@ flowchart TD
 |---|---|
 | **MITM Proxy** (:8080) | Terminates TLS per host; every browser/tool request flows through it |
 | **Session Store** | In-memory requests/responses + cookie jar — the single source both engines read |
-| **Passive Scanner** | 91 YAML rules fire on each response (headers, cookies, CORS, secrets, errors) with no extra traffic |
-| **Coordinator → Vuln Agents** | The LLM picks which of the 38 agents to run per endpoint, runs them in parallel, then validates the output |
+| **Passive Scanner** | 91 YAML rules fire on each response (headers, cookies, CORS, secrets, errors) + passive JS route & `.js.map` source-map extractor (`js_route_extractor.py`) with no extra traffic |
+| **Coordinator → Vuln Agents** | Deterministic-first pipeline (canaries, boolean/time/OOB/browser/multi-account IDOR oracles + Anti-Self-Targeting Guard) combined with optional LLM planning and a fail-closed **Closed-Question Judge** (`purpose_gate.py` lets you disable scan LLM calls cleanly for deterministic mode) |
 | **AI Copilot** | Interactive or autonomous AI loop — reads app knowledge, plans with the LLM, and drives a real (Playwright) browser plus the tools to confirm issues by hand |
 | **Tool layer + AI Gateway** | 68 shared tools (send_request, sqli_probe, login profiles, …) and a multi-provider LLM gateway, shared by the copilot, the agents, and the MCP server |
 | **Dashboard** (:8088) | FastAPI + WebSocket UI: live findings, request history, the copilot panel, runtime config |

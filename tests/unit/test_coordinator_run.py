@@ -916,5 +916,40 @@ async def test_baseline_error_signature_becomes_dispatch_signal():
                                   budget_seconds=5.0)
 
     assert "sqli" in captured["signal"]
+    assert "sqli: no signal" not in captured["summary"]
     assert "already contains" in captured["summary"]
     assert "baseline error alone is not a finding" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_baseline_template_error_signature_becomes_ssti_dispatch_signal():
+    """A template-engine error already in the baseline must generate an ssti
+    dispatch signal (not rely on the arithmetic canary product 79032091)."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    target = _target(params=[{"name": "name", "location": "query", "value": "alice"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="jinja2.exceptions.TemplateSyntaxError: unexpected end of template")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "ssti" in captured["signal"]
+    assert "ssti: no signal" not in captured["summary"]
+    assert "ssti" in captured["summary"]

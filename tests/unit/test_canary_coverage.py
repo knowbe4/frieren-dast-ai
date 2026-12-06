@@ -148,6 +148,21 @@ async def test_open_redirect_canary_accepts_meta_refresh():
     assert hit is True
 
 
+@pytest.mark.asyncio
+async def test_open_redirect_canary_ignores_plain_body_reflection():
+    """Echoing the canary URL inside JSON/HTML prose is NOT a redirect signal."""
+    body = '{"to": "https://dast-redirect-canary.invalid/probe"}'
+
+    async def fake_send(*a, **k):
+        return _Resp(200, text=body)
+
+    with patch("dast.scanners.active_checks._send", new=fake_send):
+        hit = await _run_canary_probe(
+            None, _target([_redirect_param()]), _redirect_param(), "open_redirect", "")
+
+    assert hit is False
+
+
 def test_open_redirect_canary_only_targets_redirect_shaped_params():
     assert _canary_applies_to_param("open_redirect", {"name": "next", "value": "/home"}) is True
     assert _canary_applies_to_param("open_redirect", {"name": "q", "value": "https://x.test"}) is True

@@ -565,6 +565,36 @@ _SIGNAL_PATTERNS: Dict[str, _re.Pattern] = {
 }
 
 
+# Patterns for interpreter errors already present in the ORIGINAL baseline
+# response (Fase 5a). Separate from _SIGNAL_PATTERNS because e.g. SSTI's canary
+# signal is the arithmetic product "79032091", whereas a baseline SSTI hint is a
+# template-engine error (Jinja2/Twig/Freemarker/Velocity).
+_BASELINE_ERROR_PATTERNS: Dict[str, _re.Pattern] = {
+    "sqli": _re.compile(
+        r"sql syntax|syntax error|you have an error in your sql|"
+        r"warning:\s*\w*_?(mysqli?|pg|oci)|ora-\d{5}|sqlite3?\.|psycopg2?\.|"
+        r"pdoexception|unclosed quotation|microsoft ole db provider for sql|odbc sql",
+        _re.I,
+    ),
+    "ssti": _re.compile(
+        r"template.*(syntax|error)|jinja2|twig|freemarker|velocity|mako\.exceptions|thymeleaf",
+        _re.I,
+    ),
+    "nosql": _SIGNAL_PATTERNS["nosql"],
+    "xxe": _SIGNAL_PATTERNS["xxe"],
+}
+
+# Redirect sinks in an HTTP 200 body (meta-refresh or JS location assignment)
+# targeting our non-resolving open-redirect canary host. Plain reflection of the
+# canary URL in JSON or prose must NOT count as an open-redirect signal.
+_OPEN_REDIRECT_BODY_RE = _re.compile(
+    r"(?:http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*url\s*=|"
+    r"location(?:\.href|\.replace|\.assign)?\s*[=(]\s*['\"])"
+    r"[^'\"<>]{0,40}dast-redirect-canary\.invalid",
+    _re.I,
+)
+
+
 def _strip_payload_echo(response_text: str, payload: str) -> str:
     """Remove verbatim / URL-encoded / HTML-escaped echoes of the canary payload.
 
@@ -683,16 +713,15 @@ async def _run_canary_probe(
             return False
         if attack_type == "open_redirect":
             # The signal is a redirect to our non-resolving canary host, read
-            # from the Location header (or a meta-refresh body). A baseline
-            # redirect to the same canary is impossible: the canary host is
-            # ours and appears nowhere in the original request.
-            from dast.ai.canaries import OPEN_REDIRECT_CANARY_HOST, is_redirect_to_canary
+            # from the Location header (or a meta-refresh / JS location body).
+            # Plain reflection in JSON/HTML prose is NOT a redirect signal.
+            from dast.ai.canaries import is_redirect_to_canary
 
             if resp.status_code in (301, 302, 303, 307, 308):
                 return is_redirect_to_canary(resp.headers.get("location", ""))
             if resp.status_code == 200:
                 try:
-                    return OPEN_REDIRECT_CANARY_HOST in resp.text[:4000]
+                    return bool(_OPEN_REDIRECT_BODY_RE.search(resp.text[:4000]))
                 except Exception:  # noqa: BLE001 — unreadable body is no signal
                     return False
             return False
@@ -726,10 +755,14 @@ async def _run_boolean_sqli_canary(
         return None if resp is None else _extract_attrs(resp, "dastboolcanary")
 
     try:
-        baseline = await _attrs(str(param.get("value", "") or "1"))
+        clean_val = str(param.get("value", "") or "1")
+        baseline = await _attrs(clean_val)
         if baseline is None:
             return False
-        for prefix in _BOOLEAN_CANARY_PREFIXES:
+        prefixes = list(_BOOLEAN_CANARY_PREFIXES)
+        if clean_val and not clean_val.startswith(("'", '"')):
+            prefixes = [f"{clean_val}'"] + prefixes
+        for prefix in prefixes:
             true_a = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[0][0])
             false_a = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[0][1])
             if true_a is None or false_a is None:
@@ -1466,18 +1499,22 @@ class Coordinator:
                 # response is the strongest possible injection hint: the page
                 # is talking to an interpreter right now. It is deliberately
                 # NOT a finding (the error is not ours), but it must reach the
-                # planner as a dispatch signal — the old canary gate treated
+                # planner as a dispatch signal (and promote the class into
+                # candidate_types even when a param-name heuristic like `name`
+                # or `template` did not list it) — the old canary gate treated
                 # "pattern present in baseline" as "no signal" and let the
                 # planner skip the injection agents on exactly the endpoint
                 # most likely to be injectable. Confirmation stays protected by
                 # the agents' baseline attribution.
                 baseline_error_types = [
                     at for at in ("sqli", "ssti", "nosql", "xxe")
-                    if at in candidate_types
-                    and (pattern := _SIGNAL_PATTERNS.get(at)) is not None
+                    if (pattern := _BASELINE_ERROR_PATTERNS.get(at)) is not None
                     and canary_baseline_text
                     and pattern.search(canary_baseline_text)
                 ]
+                for at in baseline_error_types:
+                    if at not in candidate_types:
+                        candidate_types.append(at)
                 canary_tasks = [
                     _run_canary_probe(client, target, param, at, canary_baseline_text)
                     for param, at in canary_combos
@@ -1534,6 +1571,18 @@ class Coordinator:
                             logger.info("Blind canary signal", attack_type=at,
                                         parameter=param.get("name"))
 
+        # Fold baseline interpreter errors into signal_map BEFORE formatting
+        # canary_summary so the summary never contradicts itself ("no signal"
+        # followed by "baseline already contains error"). Dispatch hint only —
+        # never a finding by itself.
+        if baseline_error_types:
+            for at in baseline_error_types:
+                if "(baseline error)" not in signal_map.setdefault(at, []):
+                    signal_map[at].append("(baseline error)")
+            logger.info("Baseline response carries an interpreter error — treating as "
+                        "injection dispatch signal", url=target.url,
+                        attack_types=baseline_error_types)
+
         # Always include non-injectable types (no canary) — they're always worth running
         # if the param classification says they're relevant.
         no_canary_types = [t for t in candidate_types if t not in _CANARY_PAYLOADS]
@@ -1551,19 +1600,12 @@ class Coordinator:
         canary_summary = "\n".join(signal_lines) if signal_lines else "(no canary probes sent)"
 
         if baseline_error_types:
-            # Dispatch hint only — never a finding by itself.
-            for at in baseline_error_types:
-                if "(baseline error)" not in signal_map.setdefault(at, []):
-                    signal_map[at].append("(baseline error)")
             canary_summary += (
                 "\n\nThe ORIGINAL response already contains "
                 f"{', '.join(baseline_error_types)} error signature(s): the "
                 "endpoint is probably injectable. Agents must attribute the "
                 "error to their own probe — a baseline error alone is not a finding."
             )
-            logger.info("Baseline response carries an interpreter error — treating as "
-                        "injection dispatch signal", url=target.url,
-                        attack_types=baseline_error_types)
 
         # ── Probe-diff pass (opt-in) ──────────────────────────────────────────
         # Deeper than the single-payload canary: send break/repair PAIRS per
@@ -1855,42 +1897,29 @@ class Coordinator:
                 non_deterministic = [f for f in findings if not f.bypass_validation]
 
                 if non_deterministic:
-                    if not use_llm_validator:
-                        # Operator disabled the LLM validator. These findings have
-                        # no deterministic proof, so they must not be confirmed —
-                        # but dropping them silently would turn a deliberate
-                        # "no AI calls" choice into extra false negatives. Hold
-                        # every one for human review instead.
-                        for finding in non_deterministic:
-                            finding.ai_validated = False
-                            finding.needs_review = True
+                    validation_results = await asyncio.gather(
+                        *(
+                            cls._validate(
+                                finding, target, model_id=model_id,
+                                confidence_threshold=confidence_threshold,
+                                llm_enabled=use_llm_validator,
+                            )
+                            for finding in non_deterministic
+                        ),
+                        return_exceptions=True,
+                    )
+                    for finding, result in zip(non_deterministic, validation_results):
+                        if isinstance(result, BaseException):
+                            logger.warning("Validation error — finding NOT confirmed",
+                                           title=finding.title, error=str(result))
+                            continue
+                        if result:
+                            confirmed.append(finding)
+                        elif getattr(finding, "needs_review", False):
+                            # Validator could not run (AI disabled/offline/errored)
+                            # and pattern confidence cleared the threshold — hold
+                            # for human review without auto-confirming.
                             review.append(finding)
-                        logger.info(
-                            "LLM validator disabled — non-deterministic findings held for review",
-                            url=target.url, count=len(non_deterministic),
-                        )
-                    else:
-                        validation_results = await asyncio.gather(
-                            *(
-                                cls._validate(
-                                    finding, target, model_id=model_id,
-                                    confidence_threshold=confidence_threshold,
-                                )
-                                for finding in non_deterministic
-                            ),
-                            return_exceptions=True,
-                        )
-                        for finding, result in zip(non_deterministic, validation_results):
-                            if isinstance(result, BaseException):
-                                logger.warning("Validation error — finding NOT confirmed",
-                                               title=finding.title, error=str(result))
-                                continue
-                            if result:
-                                confirmed.append(finding)
-                            elif getattr(finding, "needs_review", False):
-                                # Validator could not run (AI offline/errored) but the
-                                # finding is plausible — hold it for human review.
-                                review.append(finding)
                 confirmed.extend(deterministic)
 
                 # Publish the running confirmed + held-for-review set after every
@@ -2139,17 +2168,11 @@ class Coordinator:
             deterministic = [f for f in findings if f.bypass_validation]
             non_deterministic = [f for f in findings if not f.bypass_validation]
             for finding in non_deterministic:
-                if not use_llm_validator:
-                    # No deterministic proof and the validator is disabled:
-                    # hold for human review instead of confirming or dropping.
-                    finding.ai_validated = False
-                    finding.needs_review = True
-                    review.append(finding)
-                    continue
                 try:
                     ok = await cls._validate(
                         finding, target, model_id=model_id,
                         confidence_threshold=confidence_threshold,
+                        llm_enabled=use_llm_validator,
                     )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Replan validation error — not confirmed",
@@ -2668,6 +2691,7 @@ class Coordinator:
         target: "CheckTarget",
         model_id: Optional[str] = None,
         confidence_threshold: float = 0.5,
+        llm_enabled: bool = True,
     ) -> bool:
         from dast.ai import red_team
         confirmed, confidence, reasoning = await red_team.validate(
@@ -2676,6 +2700,7 @@ class Coordinator:
             model_id=model_id,
             confidence_threshold=confidence_threshold,
             app_profile_hint=getattr(target, "app_profile_hint", "") or "",
+            llm_enabled=llm_enabled,
         )
         # Log the verdict — especially rejections. Without this, a real finding
         # the agent raised but the validator dropped ("raw=N confirmed=0") is a

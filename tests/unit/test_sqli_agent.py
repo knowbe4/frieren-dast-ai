@@ -366,6 +366,8 @@ async def test_boolean_blind_detected_when_false_differs_and_true_anchors():
         "__clean__": (200, "item list: A" + "x" * 100),
         "' AND 1=1-- -": (200, "item list: A" + "x" * 100),     # anchored to baseline
         "' AND 1=2-- -": (200, "no results"),                    # differential
+        "' AND 2=2-- -": (200, "item list: A" + "x" * 100),     # independent tautology
+        "' AND 2=3-- -": (200, "no results"),                    # independent contradiction
         "1 AND 1=1-- -": (200, "item list: A" + "x" * 100),
         "1 AND 1=2-- -": (200, "no results"),
     }
@@ -380,8 +382,9 @@ async def test_boolean_blind_detected_when_false_differs_and_true_anchors():
     assert findings[0].confirmed is True
     assert findings[0].bypass_validation is True
     assert findings[0].parameter == "id"
-    # The relation must have been reproduced (both pairs sent twice).
+    # The relation must have been reproduced (both pairs sent twice) plus independent condition.
     assert calls.count("' AND 1=2-- -") == 2
+    assert calls.count("' AND 2=3-- -") == 1
 
 
 @pytest.mark.asyncio
@@ -501,5 +504,97 @@ async def test_boolean_blind_ignores_reflection_only_pages():
     with patch("dast.agents.sqli_agent._send",
                side_effect=_boolean_fake(pages, calls)):
         findings = await SqliAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_preserves_clean_value_prefix_for_quoted_id_queries():
+    """DVWA sqli_blind shape: WHERE user_id = '$id' returns 200 for
+    `1' AND 1=1-- -` and 404 for `1' AND 1=2-- -`, while bare `' AND 1=1-- -`
+    returns 404 on both branches because user_id='' matches no row."""
+    pages = {
+        "__clean__": (200, "<html><body>User ID exists in the database.</body></html>"),
+        "1' AND 1=1-- -": (200, "<html><body>User ID exists in the database.</body></html>"),
+        "1' AND 1=2-- -": (404, "<html><body>User ID is MISSING from the database.</body></html>"),
+        "1' AND 2=2-- -": (200, "<html><body>User ID exists in the database.</body></html>"),
+        "1' AND 2=3-- -": (404, "<html><body>User ID is MISSING from the database.</body></html>"),
+        "' AND 1=1-- -": (404, "<html><body>User ID is MISSING from the database.</body></html>"),
+        "' AND 1=2-- -": (404, "<html><body>User ID is MISSING from the database.</body></html>"),
+    }
+    calls = []
+    target = _target()  # id=1
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].attack_type == "sqli"
+    assert findings[0].bypass_validation is True
+    assert "1' AND 1=2-- -" in findings[0].payload
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_anchored_rejects_session_flash_via_order_inversion():
+    """Regression for DVWA /vulnerabilities/xss_r/ FP: a concurrent probe can
+    push a one-shot flash banner into the shared PHP session that lands on
+    every second response (false_1 and a same-order false_2). Inverting the
+    reproduction order (false_2 immediately after false_1) breaks the phase
+    coincidence and prevents a false positive."""
+    clean_html = "<html><body><p>Hello</p></body></html>"
+    flash_html = (
+        "<html><body><p>Hello</p>"
+        "<div class='body_padded'><div class='message'>CSRF token is incorrect</div></div>"
+        "</body></html>"
+    )
+    seq = {"n": 0}
+
+    async def flaky_flash_send(client, method, url, headers, body, payload=None, timeout=None):
+        from urllib.parse import parse_qs, urlparse
+        injected = (parse_qs(urlparse(url).query).get("id") or [""])[0]
+        m = MagicMock()
+        m.status_code = 200
+        # Only on the prefixed boolean pair, simulate a periodic flash banner
+        # that lands on call #2 and #4 (which would align with false_1 and a
+        # naive same-order false_2, but NOT with an inverted false_2 on call #3).
+        if injected in ("1' AND 1=1-- -", "1' AND 1=2-- -"):
+            seq["n"] += 1
+            text = flash_html if seq["n"] in (2, 4) else clean_html
+        else:
+            text = clean_html
+        m.text = text
+        m.content = text.encode()
+        m.elapsed = timedelta(seconds=0.01)
+        return m
+
+    with patch("dast.agents.sqli_agent._send", side_effect=flaky_flash_send):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_anchored_rejects_coincidental_diff_without_independent_condition():
+    """Even if both sends of the first pair (1=1 / 1=2) exhibit a coincidental
+    differential, failing to reproduce on an independent tautology/contradiction
+    (2=2 / 2=3) proves the endpoint is not evaluating SQL boolean expressions."""
+    clean_html = "<html><body><p>Hello</p></body></html>"
+    flash_html = (
+        "<html><body><p>Hello</p>"
+        "<div class='body_padded'><div class='message'>Session alert banner here</div></div>"
+        "</body></html>"
+    )
+    pages = {
+        "__clean__": (200, clean_html),
+        "1' AND 1=1-- -": (200, clean_html),
+        "1' AND 1=2-- -": (200, flash_html),
+        # Independent condition renders identically -> not a real boolean oracle.
+        "1' AND 2=2-- -": (200, clean_html),
+        "1' AND 2=3-- -": (200, clean_html),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
 
     assert findings == []

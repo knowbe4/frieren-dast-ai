@@ -207,6 +207,11 @@ class XssAgent(VulnAgent):
             )
             if finding:
                 findings.append(finding)
+                # Short-circuit once browser execution is deterministically proven
+                # (matches SqliAgent/NosqlAgent/SstiAgent) so secondary cookie/header
+                # params cannot burn the scan budget and cancel the confirmed finding.
+                if finding.bypass_validation:
+                    return findings
 
         return findings
 

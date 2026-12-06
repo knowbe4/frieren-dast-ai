@@ -119,6 +119,27 @@ def _boolean_relation_text(direction: tuple) -> str:
     return kind
 
 
+def _derive_alt_boolean_pair(
+    true_payload: str, false_payload: str,
+) -> Optional[tuple[str, str]]:
+    """Derive a syntactically identical independent tautology/contradiction pair
+    (e.g. ``1=1``/``1=2`` -> ``2=2``/``2=3``) so anchored confirmation proves the
+    server evaluates boolean logic rather than reacting to a specific string or
+    transient session flash."""
+    substitutions = (
+        ("1=1", "1=2", "2=2", "2=3"),
+        ("'x'='x'", "'x'='y'", "'y'='y'", "'y'='z'"),
+        ("'1'='1'", "'1'='2'", "'2'='2'", "'2'='3'"),
+    )
+    for t_old, f_old, t_new, f_new in substitutions:
+        if t_old in true_payload and f_old in false_payload:
+            return (
+                true_payload.replace(t_old, t_new, 1),
+                false_payload.replace(f_old, f_new, 1),
+            )
+    return None
+
+
 class SqliAgent(VulnAgent):
     name = "SQLi Agent"
     attack_type = "sqli"
@@ -266,7 +287,23 @@ class SqliAgent(VulnAgent):
             )
 
         # ── 1. Anchored yaml pairs (historical semantics) ────────────────────
-        for true_payload, false_payload in pairs:
+        # For quote-prefixed pairs (`' AND 1=1-- -`), also try preserving the
+        # captured clean_value (`1' AND 1=1-- -`): queries like
+        # `WHERE user_id = '$id'` return 404/empty when the leading value is
+        # stripped (`'' AND 1=1`), so both branches look identical without it.
+        anchored_pairs: List[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for t, f in pairs:
+            if (t, f) not in seen_pairs:
+                seen_pairs.add((t, f))
+                anchored_pairs.append((t, f))
+            if clean_value and t.startswith(("'", '"')) and not clean_value.startswith(("'", '"')):
+                prefixed = (f"{clean_value}{t}", f"{clean_value}{f}")
+                if prefixed not in seen_pairs:
+                    seen_pairs.add(prefixed)
+                    anchored_pairs.append(prefixed)
+
+        for true_payload, false_payload in anchored_pairs:
             true_resp = await _send(true_payload)
             false_resp = await _send(false_payload)
             if true_resp is None or false_resp is None:
@@ -283,28 +320,52 @@ class SqliAgent(VulnAgent):
             if direction is None:
                 continue
 
-            # Reproduce: the exact relation must hold on a fresh send pair.
-            true_resp2 = await _send(true_payload)
+            # Reproduce in INVERTED order (false immediately after false, then true):
+            # sending false back-to-back breaks periodic-phase / one-shot session
+            # flash collisions (e.g. a concurrent probe pushing a flash message
+            # that lands on the second request of each pair).
             false_resp2 = await _send(false_payload)
+            true_resp2 = await _send(true_payload)
             if true_resp2 is None or false_resp2 is None:
                 continue
-            if _boolean_content_diffs(true_attrs,
-                                      _extract_attrs(true_resp2, true_payload)):
-                continue  # the "true" page itself is unstable — no anchor
-            if _boolean_content_diffs(false_attrs,
-                                      _extract_attrs(false_resp2, false_payload)):
-                continue  # the "false" page is unstable — differential is churn
-            if _boolean_oracle_direction(
-                    _extract_attrs(true_resp2, true_payload),
-                    _extract_attrs(false_resp2, false_payload)) != direction:
+            if _blocked(true_resp2) or _blocked(false_resp2):
                 continue
+            true_attrs2 = _extract_attrs(true_resp2, true_payload)
+            false_attrs2 = _extract_attrs(false_resp2, false_payload)
+            if _boolean_content_diffs(true_attrs, true_attrs2):
+                continue  # the "true" page itself is unstable — no anchor
+            if _boolean_content_diffs(false_attrs, false_attrs2):
+                continue  # the "false" page is unstable — differential is churn
+            if _boolean_oracle_direction(true_attrs2, false_attrs2) != direction:
+                continue
+
+            # Independent condition in the same syntactic context (e.g. 2=2 vs 2=3):
+            # proves the backend actually evaluates boolean logic rather than
+            # suffering two coincidental response jitters on the same pair.
+            alt_pair = _derive_alt_boolean_pair(true_payload, false_payload)
+            if alt_pair is not None:
+                alt_true, alt_false = alt_pair
+                alt_true_resp = await _send(alt_true)
+                alt_false_resp = await _send(alt_false)
+                if alt_true_resp is None or alt_false_resp is None:
+                    continue
+                if _blocked(alt_true_resp) or _blocked(alt_false_resp):
+                    continue
+                alt_true_attrs = _extract_attrs(alt_true_resp, alt_true)
+                alt_false_attrs = _extract_attrs(alt_false_resp, alt_false)
+                if _boolean_oracle_direction(alt_true_attrs, alt_false_attrs) != direction:
+                    continue
+                if _boolean_content_diffs(true_attrs2, alt_true_attrs):
+                    continue
+                if _boolean_content_diffs(false_attrs2, alt_false_attrs):
+                    continue
 
             return _make_finding(
                 true_payload, false_payload,
                 f"'{true_payload}' returned the clean baseline page while "
                 f"'{false_payload}' changed the response "
                 f"({_boolean_relation_text(direction)}), and the relation "
-                f"reproduced on a second send.",
+                f"reproduced on an inverted send and independent condition.",
                 false_resp2,
             )
 
@@ -332,10 +393,12 @@ class SqliAgent(VulnAgent):
             if direction is None:
                 continue
 
-            # Reproduce the primary pair.
-            true_resp2 = await _send(true_payload)
+            # Reproduce the primary pair in inverted order (false then true).
             false_resp2 = await _send(false_payload)
+            true_resp2 = await _send(true_payload)
             if true_resp2 is None or false_resp2 is None:
+                continue
+            if _blocked(true_resp2) or _blocked(false_resp2):
                 continue
             true_attrs2 = _extract_attrs(true_resp2, true_payload)
             false_attrs2 = _extract_attrs(false_resp2, false_payload)

@@ -97,6 +97,12 @@ class FileReadAgent(VulnAgent):
             finding = await self._probe_param(target, client, param, match_re, match_patterns)
             if finding:
                 findings.append(finding)
+                # Short-circuit once a deterministic file read is proven (matches
+                # SqliAgent/NosqlAgent/SstiAgent): continuing to spray secondary
+                # cookie/header params risks losing the confirmed finding to the
+                # per-endpoint scan budget timeout.
+                if finding.bypass_validation:
+                    return findings
 
         return findings
 

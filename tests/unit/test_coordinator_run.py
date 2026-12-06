@@ -129,7 +129,8 @@ async def test_run_preserves_findings_confirmed_before_timeout():
 
     async def _fake_inner(target, client, collaborator, use_llm_planner,
                           model_id, confidence_threshold, session_intelligence,
-                          probe_diff, collected, replan=False, outcome_sink=None):
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
         # Simulate: validation finalised one confirmed finding into the shared
         # collector, then the run stalls (e.g. slow write-back) and times out.
         collected.append(kept)
@@ -814,7 +815,8 @@ async def test_run_outcome_timeout_marks_budget_blocker():
 
     async def _slow_inner(target, client, collaborator, use_llm_planner,
                           model_id, confidence_threshold, session_intelligence,
-                          probe_diff, collected, replan=False, outcome_sink=None):
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
         collected.append(kept)
         await asyncio.sleep(10)
         return collected

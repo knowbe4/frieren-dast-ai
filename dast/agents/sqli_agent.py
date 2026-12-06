@@ -254,13 +254,25 @@ class SqliAgent(VulnAgent):
         baseline_raw_request = ""
         baseline_raw_response = ""
         baseline_body_len: Optional[int] = None
+        baseline_text: Optional[str] = None
         try:
             baseline_resp = await self._send_probe(target, client, param, param.get("value", "1"))
             if baseline_resp is not None:
                 baseline_raw_request, baseline_raw_response = _fmt_http_pair(baseline_resp)
                 baseline_body_len = len(baseline_resp.text)
+                baseline_text = baseline_resp.text
         except Exception as exc:
             logger.debug("failed to capture SQLi baseline request/response", error=str(exc))
+
+        # A SQL-error signature is only evidence about THIS parameter when the
+        # unmodified request does not already produce it. A page that fails on a
+        # different parameter (e.g. ``sort=bogus_col``) carries the same signature
+        # for every value of ``id`` — confirming ``id`` on it is a false positive.
+        # ``None`` means the baseline could not be fetched: the signatures are
+        # specific, so the historical confirmation is kept.
+        baseline_has_error = (
+            bool(error_re.search(baseline_text)) if baseline_text is not None else None
+        )
 
         for iteration, payload in enumerate(payloads_to_try):
             if payload in tried:
@@ -273,6 +285,25 @@ class SqliAgent(VulnAgent):
 
             m = error_re.search(resp.text)
             if m:
+                # When the baseline ALREADY errors, the signature is not
+                # attributable to the payload by itself (the error may come from
+                # another parameter or from a request captured mid-exploitation).
+                # The differential control is the quote-escaped twin: if doubling
+                # the payload's quotes repairs the syntax, the unescaped payload's
+                # quoting is what broke the query — that is the injection proof.
+                # A control that still errors (or cannot be sent) proves nothing.
+                if baseline_has_error:
+                    escaped = payload.replace("'", "''").replace('"', '""')
+                    if escaped == payload:
+                        continue
+                    try:
+                        control_resp = await self._send_probe(target, client, param, escaped)
+                    except Exception as exc:
+                        logger.debug("SQLi error-based escape control failed", error=str(exc))
+                        continue
+                    if control_resp is None or error_re.search(control_resp.text):
+                        continue
+
                 # If this payload landed after an earlier block, it is a proven
                 # bypass — record it so later endpoints of this host try it first.
                 if block_seen:

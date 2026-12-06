@@ -156,6 +156,14 @@ class DashboardContext:
         from dast.ai import response_cache as _rc
         _rc.set_enabled(bool(self._scan_cfg.get("ai_response_cache", False)))
 
+        # Translate the feature toggles into the LLM purpose gate and the
+        # passive-scanner switch, so a disabled feature is inert from startup
+        # (not only after the first /api/scan-config save).
+        from dast.ai import purpose_gate as _pg
+        _pg.configure_from_scan_config(self._scan_cfg)
+        from dast.plugins import passive_scanner as _ps
+        _ps.set_passive_enabled(bool(self._scan_cfg.get("passive_enabled", True)))
+
         # Noise governor (3-G): start from the env/config default profile (off
         # unless the operator set one); runtime switches go through scan-config.
         from dast.scanners import noise_governor as _ng

@@ -1502,6 +1502,8 @@ async def run_active_checks(
     budget_ceiling: Optional[float] = None,
     replan: bool = False,
     return_outcome: bool = False,
+    use_llm_planner: bool = True,
+    use_llm_validator: bool = True,
 ):
     """
     Run all active checks against a single endpoint via the Coordinator.
@@ -1543,4 +1545,6 @@ async def run_active_checks(
                 budget_ceiling=budget_ceiling,
                 replan=replan,
                 return_outcome=return_outcome,
+                use_llm_planner=use_llm_planner,
+                use_llm_validator=use_llm_validator,
             )

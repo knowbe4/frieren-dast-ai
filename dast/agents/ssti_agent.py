@@ -37,22 +37,25 @@ logger = get_logger(__name__)
 # Engine-specific probes — introspection payloads that confirm execution
 # without needing arithmetic (WAF-friendly)
 _INTROSPECTION_PROBES = [
-    # Jinja2 — access class hierarchy
+    # Jinja2 — access class hierarchy. Whole-word matching: "posts"/"those"
+    # contain "os" and ordinary prose must never confirm code execution.
     {"payload": "{{cycler.__init__.__globals__.keys()|list}}", "engine": "jinja2",
-     "detect": re.compile(r"(os|sys|builtins|subprocess|_thread)", re.I)},
+     "detect": re.compile(r"\b(os|sys|builtins|subprocess|_thread)\b", re.I)},
     {"payload": "{{''.__class__.__mro__}}", "engine": "jinja2",
      "detect": re.compile(r"<class '(str|object)'>", re.I)},
     # Twig — env reflection
     {"payload": "{{_self.env.getExtension('Twig\\\\Extension\\\\CoreExtension')}}", "engine": "twig",
      "detect": re.compile(r"Twig.*Extension|CoreExtension", re.I)},
-    # Freemarker — built-in reflection
+    # Freemarker — built-in reflection. The version detector is bounded so a
+    # generic "12.2.1"/"2.1.0.5" in the page is not mistaken for the engine
+    # version; the class detector never matches the ordinary word "runtime".
     {"payload": "${.version}", "engine": "freemarker",
-     "detect": re.compile(r"2\.\d+\.\d+", re.I)},
+     "detect": re.compile(r"(?<![\d.])2\.\d+\.\d+(?![\d.])", re.I)},
     {"payload": "<#assign classloader=object.class.forName('java.lang.Runtime')>${classloader}", "engine": "freemarker",
-     "detect": re.compile(r"class java\.lang|Runtime", re.I)},
+     "detect": re.compile(r"java\.lang\.Runtime|ProcessBuilder", re.I)},
     # EL (Java) — class access
     {"payload": "${T(java.lang.System).getProperty('os.name')}", "engine": "el",
-     "detect": re.compile(r"(Linux|Windows|Mac OS)", re.I)},
+     "detect": re.compile(r"\b(Linux|Windows|Mac OS)\b", re.I)},
     # Pebble — Java access
     {"payload": "{% set cmd = 'id' %}{% set runtime = beans.get('runtime') %}{{runtime}}", "engine": "pebble",
      "detect": re.compile(r"java\.lang\.Runtime|ProcessBuilder", re.I)},
@@ -161,12 +164,29 @@ class SstiAgent(VulnAgent):
                     findings.append(finding)
                     return findings
 
-            # Phase 3: Introspection probes (no math — bypasses WAF)
+            # Phase 3: Introspection probes (no math — bypasses WAF).
+            # The introspection detectors are deliberately broad, so the
+            # differential against the unmodified page IS the evidence: fetch
+            # the baseline once per parameter, lazily, only when at least one
+            # introspection probe will actually run.
+            baseline_body: Optional[str] = None
+            baseline_fetched = False
             for probe in _INTROSPECTION_PROBES:
                 if known_engines and probe["engine"] not in known_engines:
                     continue
+                if not baseline_fetched:
+                    baseline_fetched = True
+                    try:
+                        baseline_resp = await probe_common.send_probe(
+                            target, client, param, str(param.get("value", "")), send=_send,
+                        )
+                    except Exception as exc:
+                        logger.debug("SSTI introspection baseline failed", error=str(exc))
+                        baseline_resp = None
+                    baseline_body = baseline_resp.text[:8000] if baseline_resp is not None else None
                 finding = await self._introspection_probe(
-                    target, client, param, probe["payload"], probe["engine"], probe["detect"]
+                    target, client, param, probe["payload"], probe["engine"],
+                    probe["detect"], baseline_body,
                 )
                 if finding:
                     findings.append(finding)
@@ -257,8 +277,13 @@ class SstiAgent(VulnAgent):
     async def _introspection_probe(
         self, target: "CheckTarget", client: "httpx.AsyncClient",
         param: dict, payload: str, engine: str, detect_re: re.Pattern,
+        baseline_body: Optional[str],
     ) -> Optional[AgentFinding]:
         param_name = param.get("name", "")
+        # No baseline means no differential: the introspection regexes are too
+        # broad to confirm a critical finding on a match alone.
+        if baseline_body is None:
+            return None
         resp = await probe_common.send_probe(
             target, client, param, payload, send=_send, forward_payload=True)
         if not resp:
@@ -270,6 +295,10 @@ class SstiAgent(VulnAgent):
 
         match = detect_re.search(body)
         if not match:
+            return None
+        # A marker the clean page already contains is not attributable to the
+        # payload (ordinary prose, a footer naming the OS, a version string).
+        if detect_re.search(baseline_body):
             return None
 
         raw_req, raw_resp = _fmt_http_pair(resp)

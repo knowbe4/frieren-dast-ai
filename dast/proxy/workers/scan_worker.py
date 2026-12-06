@@ -184,6 +184,18 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 qs.finish(entry_id, 0, "skipped", "URL is out of scope — configure scope in Proxy → Settings")
                 return
 
+            # The dashboard's "Active scanning" switch is an operator-level kill
+            # switch: off means no active probes at all (plugins, mining, agents).
+            # It was persisted but never read, so disabling it did nothing.
+            if runner._engine_config.get("active_enabled", True) is False:
+                logger.info("Scan skipped — active scanning disabled", url=entry.url)
+                log_event("scan-worker", "info",
+                          f"Active scanning disabled — {entry.method} {entry.url}",
+                          url=entry.url, source="agent")
+                runner._store.add_finding(entry_id, {}, "safe")
+                qs.finish(entry_id, 0, "skipped", "Active scanning is disabled in Scan Settings")
+                return
+
             # Active plugins (deterministic, no AI) run on every in-scope scan,
             # with AI mode on or off — they confirm with deterministic evidence.
             # Endpoints without injectable params still qualify (e.g. header
@@ -310,6 +322,8 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     taint_store=runner._store.taint_store,
                     budget_ceiling=budget_ceiling,
                     return_outcome=True,
+                    use_llm_planner=bool(runner._engine_config.get("llm_planner", True)),
+                    use_llm_validator=bool(runner._engine_config.get("llm_validator", True)),
                 )
                 findings = outcome.findings
             except asyncio.CancelledError:

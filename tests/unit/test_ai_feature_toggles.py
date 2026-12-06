@@ -1,0 +1,328 @@
+"""
+Regression tests for the AI feature switches (dashboard Scan Settings).
+
+These flags were persisted by the UI but never consumed: turning the LLM
+planner/validator or the passive scanner off still issued provider calls (or
+kept probing), which on a machine without credentials only burned time in the
+provider-health cooldown. The tests pin the contract:
+
+  * a disabled purpose is rejected inside ``_invoke_raw`` before any provider
+    work (so every caller degrades to its deterministic path);
+  * ``llm_planner=False`` skips ``_plan`` and dispatches the full candidate
+    set, not only canary-signalled types;
+  * ``llm_validator=False`` never confirms non-deterministic findings and never
+    calls the red-team validator (they are held for review instead);
+  * ``passive_enabled=False`` evaluates no passive rule at all;
+  * ``passive_ai=False`` keeps passive findings but skips the AI validation;
+  * ``active_enabled=False`` is honoured by the scan worker gate;
+  * ``run_active_checks`` forwards both LLM switches to ``Coordinator.run``.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from dast.ai import bedrock_client, purpose_gate
+from dast.ai.agent_base import AgentFinding, VulnAgent
+from dast.ai.coordinator import Coordinator
+from dast.scanners.active_checks import CheckTarget
+
+
+@pytest.fixture(autouse=True)
+def _reset_purpose_gate():
+    purpose_gate.reset()
+    yield
+    purpose_gate.reset()
+
+
+def _target(url="https://example.com/api", method="GET", params=None, body=None):
+    return CheckTarget(
+        method=method,
+        url=url,
+        headers={"content-type": "application/json"},
+        body=body,
+        params=params or [{"name": "id", "location": "query", "value": "1"}],
+    )
+
+
+def _finding(**kw):
+    defaults = dict(
+        title="Reflected XSS",
+        severity="high",
+        cwe="CWE-79",
+        attack_type="xss",
+        evidence="payload reflected",
+        payload="<script>",
+        parameter="id",
+        url="https://example.com/api",
+        request_method="GET",
+        bypass_validation=False,
+        reasoning="",
+    )
+    defaults.update(kw)
+    return AgentFinding(**defaults)
+
+
+def _resp(status=200, text="{}", content_type="application/json"):
+    m = MagicMock()
+    m.status_code = status
+    m.text = text
+    m.headers = {"content-type": content_type}
+    return m
+
+
+class _Registry:
+    """Swap Coordinator._registry for the duration of a test."""
+
+    def __enter__(self):
+        self._original = dict(Coordinator._registry)
+        Coordinator._registry.clear()
+        return self
+
+    def __exit__(self, *exc):
+        Coordinator._registry.clear()
+        Coordinator._registry.update(self._original)
+
+
+# ── purpose gate ───────────────────────────────────────────────────────────
+
+def test_planner_switch_disables_planner_and_baseline_classifier():
+    disabled = purpose_gate.configure_from_scan_config({"llm_planner": False})
+
+    assert "planner" in disabled
+    assert "baseline_classifier" in disabled
+    assert "validator" not in disabled
+    assert purpose_gate.is_enabled("validator")
+
+
+def test_missing_or_true_flags_keep_purposes_enabled():
+    assert purpose_gate.configure_from_scan_config({}) == set()
+    assert purpose_gate.configure_from_scan_config({"llm_planner": True}) == set()
+    assert purpose_gate.is_enabled("planner")
+
+
+def test_validator_and_passive_ai_flags_disable_only_their_purpose():
+    disabled = purpose_gate.configure_from_scan_config(
+        {"llm_validator": False, "passive_ai": False}
+    )
+    assert disabled == {"validator", "passive_validate"}
+    assert purpose_gate.is_enabled("planner")
+
+
+def test_invoke_raw_rejects_disabled_purpose_before_provider_work(monkeypatch):
+    purpose_gate.configure_from_scan_config({"llm_planner": False})
+
+    def _must_not_be_called():
+        raise AssertionError("provider client touched for a disabled purpose")
+
+    monkeypatch.setattr(bedrock_client, "get_client", _must_not_be_called)
+
+    with pytest.raises(purpose_gate.AiPurposeDisabledError) as exc:
+        bedrock_client._invoke_raw(
+            system="s", user="u", model_id=None, max_tokens=16,
+            temperature=0, cache_system=False, schema=None, purpose="planner",
+        )
+    assert exc.value.purpose == "planner"
+
+
+def test_invoke_raw_still_allows_enabled_purpose(monkeypatch):
+    # Enabled purpose proceeds into model resolution (failed here with a
+    # sentinel); the point is that the purpose gate did not raise.
+    purpose_gate.configure_from_scan_config({"llm_planner": False})
+    monkeypatch.setattr(
+        bedrock_client, "_resolve_model",
+        lambda model_id: (_ for _ in ()).throw(
+            RuntimeError("reached model resolution")),
+    )
+    with pytest.raises(RuntimeError, match="reached model resolution"):
+        bedrock_client._invoke_raw(
+            system="s", user="u", model_id=None, max_tokens=16,
+            temperature=0, cache_system=False, schema=None, purpose="validator",
+        )
+
+
+# ── coordinator planner switch ─────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_no_planner_dispatches_candidate_types_without_canary_signal():
+    class _SqliAgent(VulnAgent):
+        name = "Sqli"
+        attack_type = "sqli"
+        description = ""
+        ran = False
+
+        async def run(self, target, client, collaborator=None):
+            type(self).ran = True
+            return []
+
+    plan_mock = AsyncMock(return_value=(["sqli"], "planner should not run", False))
+    target = _target(
+        url="https://example.com/rest/products/search?q=apple",
+        params=[{"name": "q", "location": "query", "value": "apple"}],
+    )
+    with _Registry():
+        Coordinator.register(_SqliAgent)
+        with patch.object(Coordinator, "_plan", new=plan_mock), \
+             patch("dast.ai.coordinator._run_canary_probe",
+                   new=AsyncMock(return_value=False)), \
+             patch("dast.scanners.active_checks._send",
+                   new=AsyncMock(return_value=_resp(text='{"data":[]}'))):
+            await Coordinator.run(
+                target, MagicMock(), use_llm_planner=False, budget_seconds=5.0,
+            )
+
+    assert _SqliAgent.ran, (
+        "sqli was skipped because its canary did not signal — the no-LLM "
+        "fallback must dispatch every candidate type"
+    )
+    plan_mock.assert_not_called()
+
+
+# ── coordinator validator switch ───────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_validator_disabled_holds_findings_for_review_without_llm_call():
+    finding = _finding(attack_type="_validator_off_test", bypass_validation=False)
+
+    class _HitAgent(VulnAgent):
+        name = "Hit"
+        attack_type = "_validator_off_test"
+        description = ""
+
+        async def run(self, target, client, collaborator=None):
+            return [finding]
+
+    validate_mock = AsyncMock(return_value=(True, 0.9, "should not be called"))
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(
+                return_value=(["_validator_off_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe",
+                   new=AsyncMock(return_value=False)), \
+             patch("dast.scanners.active_checks._send",
+                   new=AsyncMock(return_value=_resp())), \
+             patch("dast.ai.red_team.validate", new=validate_mock):
+            result = await Coordinator.run(
+                _target(), MagicMock(), use_llm_validator=False, budget_seconds=5.0,
+            )
+
+    validate_mock.assert_not_awaited()
+    assert len(result) == 1
+    assert result[0].needs_review is True
+    assert result[0].ai_validated is False
+
+
+# ── passive scanner switches ───────────────────────────────────────────────
+
+def _build_jwt_body() -> bytes:
+    """Build a synthetic JWT response at runtime so secret scanners don't flag a literal token."""
+
+    def _b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    header = _b64(json.dumps({"alg": "HS256"}, separators=(",", ":")).encode())
+    payload = _b64(json.dumps({"email": "test@example.com"}, separators=(",", ":")).encode())
+    signature = _b64(b"testsignaturetestsignature")
+    return json.dumps({"token": f"{header}.{payload}.{signature}"}).encode()
+
+
+_JWT_BODY = _build_jwt_body()
+
+
+def _jwt_entry(store):
+    entry_id = store.new_entry("GET", "https://example.com/api/session", {}, None)
+    store.complete_entry(entry_id, 200, {"content-type": "application/json"},
+                         _JWT_BODY, 5.0)
+    return store.get_entry(entry_id)
+
+
+@pytest.mark.asyncio
+async def test_passive_enabled_false_evaluates_no_rules():
+    from dast.plugins import passive_scanner
+    from dast.plugins.passive_scanner import PassiveScannerPlugin
+    from dast.proxy.session_store import SessionStore
+
+    store = SessionStore()
+    entry = _jwt_entry(store)
+    passive_scanner.set_passive_enabled(False)
+    try:
+        await PassiveScannerPlugin().on_entry(entry, store)
+    finally:
+        passive_scanner.set_passive_enabled(True)
+
+    assert [f for f in entry.findings if f.get("title")] == []
+
+
+@pytest.mark.asyncio
+async def test_passive_enabled_true_still_reports_rules():
+    from dast.plugins.passive_scanner import PassiveScannerPlugin
+    from dast.proxy.session_store import SessionStore
+
+    store = SessionStore()
+    entry = _jwt_entry(store)
+    await PassiveScannerPlugin().on_entry(entry, store)
+
+    assert [f for f in entry.findings if f.get("title")]
+
+
+@pytest.mark.asyncio
+async def test_passive_ai_disabled_skips_validation_but_keeps_finding(monkeypatch):
+    from dast.ai import bedrock_client as bc
+    from dast.plugins.passive_scanner import PassiveScannerPlugin
+    from dast.proxy.session_store import SessionStore
+
+    purpose_gate.configure_from_scan_config({"passive_ai": False})
+    monkeypatch.setattr(bc, "is_ai_available", lambda: True)
+    called = {"n": 0}
+
+    def _spy(*a, **k):
+        called["n"] += 1
+        return {"confirmed": True}
+
+    monkeypatch.setattr(bc, "invoke_json", _spy)
+
+    store = SessionStore()
+    store.ai_mode = True
+    entry = _jwt_entry(store)
+    await PassiveScannerPlugin().on_entry(entry, store)
+
+    assert called["n"] == 0, "passive_ai=False must not call the LLM"
+    findings = [f for f in entry.findings if f.get("title")]
+    assert findings, "disabling passive AI must not hide the deterministic finding"
+    for f in findings:
+        assert f.get("validated_by") == ["passive"]
+
+
+# ── run_active_checks forwards the switches ────────────────────────────────
+
+class _DummyCM:
+    async def __aenter__(self):
+        return MagicMock()
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_run_active_checks_forwards_llm_switches(monkeypatch):
+    from dast.scanners import active_checks as ac
+
+    run_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr(ac, "_client", lambda *a, **k: _DummyCM())
+    monkeypatch.setattr(ac, "is_host_dead", lambda host: False)
+    monkeypatch.setattr(
+        "dast.scanners.collaborator.CollaboratorService", lambda: _DummyCM(),
+    )
+    monkeypatch.setattr(Coordinator, "run", run_mock)
+
+    await ac.run_active_checks(
+        _target(), use_llm_planner=False, use_llm_validator=False,
+    )
+
+    kwargs = run_mock.await_args.kwargs
+    assert kwargs["use_llm_planner"] is False
+    assert kwargs["use_llm_validator"] is False

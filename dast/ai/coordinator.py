@@ -431,6 +431,24 @@ _CANARY_PAYLOADS: Dict[str, str] = {
     "xxe":    '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY xxe "dast">]><x>&xxe;</x>',
 }
 
+
+def _no_llm_fallback_types(signal_attack_types, candidate_types) -> list:
+    """Agent types to dispatch when no LLM planner is available.
+
+    Deterministic-first means the canary is a *hint*, not a gate: a boolean-blind
+    SQLi on a JSON search endpoint (Juice Shop's ``/rest/products/search``) never
+    echoes an error, so the old signal-only fallback skipped the SQLi agent
+    entirely whenever the LLM was offline or disabled. Run every type that is
+    relevant to the endpoint instead. The canary-signalled types go first so the
+    most likely classes start probing immediately; each agent still has to prove
+    its finding, so breadth costs scan time but not precision.
+    """
+    ordered = list(dict.fromkeys([
+        *(signal_attack_types or []),
+        *(candidate_types or []),
+    ]))
+    return ordered
+
 # Prefix of the _baseline_check() abort reason for a 401/403 auth wall
 _AUTH_WALL_REASON_PREFIX = "[auth-wall]"
 
@@ -1016,6 +1034,7 @@ class Coordinator:
         budget_ceiling: Optional[float] = None,
         replan: bool = False,
         return_outcome: bool = False,
+        use_llm_validator: bool = True,
     ) -> "Union[List[AgentFinding], ScanOutcome]":
         # return_outcome=False keeps the historical List[AgentFinding] contract (every existing
         # caller + test); True returns a structured ScanOutcome for the copilot-as-coordinator.
@@ -1049,6 +1068,7 @@ class Coordinator:
                     target, client, collaborator, use_llm_planner,
                     model_id, confidence_threshold, session_intelligence,
                     probe_diff, collected, replan, sink,
+                    use_llm_validator=use_llm_validator,
                 ),
                 timeout=effective_budget,
             )
@@ -1126,6 +1146,7 @@ class Coordinator:
         collected: Optional[List[AgentFinding]] = None,
         replan: bool = False,
         outcome_sink: Optional["_OutcomeSink"] = None,
+        use_llm_validator: bool = True,
     ) -> List[AgentFinding]:
         from urllib.parse import urlparse as _urlparse
         _parsed_url = _urlparse(target.url)
@@ -1441,8 +1462,8 @@ class Coordinator:
                 coverage_summary=coverage_summary,
             )
         else:
-            selected_types = list({*signal_map.keys(), *no_canary_types})
-            plan_reason = "No-LLM mode: canary signals + non-injectable types"
+            selected_types = _no_llm_fallback_types(signal_map.keys(), candidate_types)
+            plan_reason = "No-LLM mode: full candidate dispatch (canary signals first)"
 
         # CSRF is a deterministic protocol property (anti-CSRF token presence,
         # SameSite, Origin/Referer enforcement), not a response-semantics judgment
@@ -1577,27 +1598,42 @@ class Coordinator:
                 non_deterministic = [f for f in findings if not f.bypass_validation]
 
                 if non_deterministic:
-                    validation_results = await asyncio.gather(
-                        *(
-                            cls._validate(
-                                finding, target, model_id=model_id,
-                                confidence_threshold=confidence_threshold,
-                            )
-                            for finding in non_deterministic
-                        ),
-                        return_exceptions=True,
-                    )
-                    for finding, result in zip(non_deterministic, validation_results):
-                        if isinstance(result, BaseException):
-                            logger.warning("Validation error — finding NOT confirmed",
-                                           title=finding.title, error=str(result))
-                            continue
-                        if result:
-                            confirmed.append(finding)
-                        elif getattr(finding, "needs_review", False):
-                            # Validator could not run (AI offline/errored) but the
-                            # finding is plausible — hold it for human review.
+                    if not use_llm_validator:
+                        # Operator disabled the LLM validator. These findings have
+                        # no deterministic proof, so they must not be confirmed —
+                        # but dropping them silently would turn a deliberate
+                        # "no AI calls" choice into extra false negatives. Hold
+                        # every one for human review instead.
+                        for finding in non_deterministic:
+                            finding.ai_validated = False
+                            finding.needs_review = True
                             review.append(finding)
+                        logger.info(
+                            "LLM validator disabled — non-deterministic findings held for review",
+                            url=target.url, count=len(non_deterministic),
+                        )
+                    else:
+                        validation_results = await asyncio.gather(
+                            *(
+                                cls._validate(
+                                    finding, target, model_id=model_id,
+                                    confidence_threshold=confidence_threshold,
+                                )
+                                for finding in non_deterministic
+                            ),
+                            return_exceptions=True,
+                        )
+                        for finding, result in zip(non_deterministic, validation_results):
+                            if isinstance(result, BaseException):
+                                logger.warning("Validation error — finding NOT confirmed",
+                                               title=finding.title, error=str(result))
+                                continue
+                            if result:
+                                confirmed.append(finding)
+                            elif getattr(finding, "needs_review", False):
+                                # Validator could not run (AI offline/errored) but the
+                                # finding is plausible — hold it for human review.
+                                review.append(finding)
                 confirmed.extend(deterministic)
 
                 # Publish the running confirmed + held-for-review set after every
@@ -1780,6 +1816,7 @@ class Coordinator:
                             implied, target, client, collaborator, model_id,
                             confidence_threshold, confirmed_titles, collected,
                             confirmed, review,
+                            use_llm_validator=use_llm_validator,
                         )
                         if extra:
                             _log_event(
@@ -1819,6 +1856,7 @@ class Coordinator:
     async def _run_followup_pass(
         cls, attack_types, target, client, collaborator, model_id,
         confidence_threshold, confirmed_titles, collected, confirmed, review,
+        use_llm_validator: bool = True,
     ) -> List[AgentFinding]:
         """Run a bounded second batch of agents (the replan-implied types) on the
         same target, validate, and fold results into the running confirmed/review/
@@ -1835,6 +1873,13 @@ class Coordinator:
             deterministic = [f for f in findings if f.bypass_validation]
             non_deterministic = [f for f in findings if not f.bypass_validation]
             for finding in non_deterministic:
+                if not use_llm_validator:
+                    # No deterministic proof and the validator is disabled:
+                    # hold for human review instead of confirming or dropping.
+                    finding.ai_validated = False
+                    finding.needs_review = True
+                    review.append(finding)
+                    continue
                 try:
                     ok = await cls._validate(
                         finding, target, model_id=model_id,
@@ -2322,16 +2367,20 @@ class Coordinator:
             if isinstance(selected, list):
                 return [str(t) for t in selected], reason, mine_params
         except Exception as e:
-            logger.warning("Planner LLM failed, falling back to signal-based selection", error=str(e))
-            # Fall back: run agents for signal types + non-injectable types.
-            # Mining is an LLM decision — default it OFF on any planner failure.
-            fallback = list({*(signal_attack_types or []), *[t for t in (candidate_types or []) if t not in _CANARY_PAYLOADS]})
-            return fallback or list(cls._registry.keys()), "LLM failed — signal-based fallback", False
+            logger.warning("Planner LLM failed, falling back to full candidate dispatch", error=str(e))
+            # Fall back to every type that is relevant to this endpoint. The old
+            # signal-only fallback silently dropped injectable classes whose canary
+            # did not echo (e.g. boolean-blind SQLi on a JSON search API), so with
+            # no LLM the engine tested far less than the deterministic probes can.
+            # Agents still have to prove each finding, so breadth costs time, not
+            # precision. Mining stays OFF: it is an LLM decision.
+            fallback = _no_llm_fallback_types(signal_attack_types, candidate_types)
+            return fallback or list(cls._registry.keys()), "LLM failed — full candidate fallback", False
 
         # Reached only if invoke_json succeeded but returned no "agents" key.
-        # Fall back to signal-based selection rather than running every agent.
-        fallback = list({*(signal_attack_types or []), *[t for t in (candidate_types or []) if t not in _CANARY_PAYLOADS]})
-        return fallback, "LLM returned no agent list — signal-based fallback", False
+        # Fall back to the full candidate set rather than a narrow signal subset.
+        fallback = _no_llm_fallback_types(signal_attack_types, candidate_types)
+        return fallback or list(cls._registry.keys()), "LLM returned no agent list — full candidate fallback", False
 
     @classmethod
     async def _validate(

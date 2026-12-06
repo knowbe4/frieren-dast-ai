@@ -283,6 +283,8 @@ Implementados seguindo o princípio **determinístico primeiro / o código decid
 | **VAmPI** | `final_vampi` | **1** | **0** | **0** | 0 | **100%** | **100%** | 69s |
 | **Total** | — | **10** | **0** | **0** | **0** | **100%** | **100%** | — |
 
+> **Handoff executável (GLM / Claude):** veja [`docs/HANDOFF_CYCLE2.md`](HANDOFF_CYCLE2.md) para o resumo consolidado do que já foi feito, o que ficou bloqueado/pendente e o guia passo a passo das Frentes A, B-cont. e C.
+
 ### Otimizações iniciais do Ciclo 2 já commitadas (`2ae698d`)
 
 7. **Mutator short-circuit + SSRF batch OOB polling + estabilidade de oráculo de status:**

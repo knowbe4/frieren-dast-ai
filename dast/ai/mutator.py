@@ -14,7 +14,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import List, Optional
 
-from dast.ai import bedrock_client
+from dast.ai import bedrock_client, purpose_gate
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import MUTATOR_SCHEMA
 from dast.utils.logger import get_logger
@@ -135,6 +135,8 @@ async def next_payload(
     bypass strategy is worth attempting.
     """
     if iteration >= _SAFETY_CEILING:
+        return None
+    if not purpose_gate.is_enabled("mutator"):
         return None
 
     tried_section = ""

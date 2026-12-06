@@ -265,3 +265,33 @@ def test_build_mutator_context_host_intel_exception_is_swallowed():
 def test_build_mutator_context_both_raise_returns_none():
     target = _Target(discovery_context=_RaisingDiscovery(), host_intel=_RaisingHostIntel())
     assert mutator.build_mutator_context(target, "sqli") is None
+
+
+@pytest.mark.asyncio
+async def test_next_payload_short_circuits_when_mutator_purpose_disabled(monkeypatch, caplog):
+    """When llm_planner=False disables the 'mutator' purpose, next_payload must
+    return None immediately without calling bedrock_client or emitting warnings."""
+    from dast.ai import purpose_gate
+
+    called = False
+
+    def _boom(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("invoke_json must not be called when mutator is disabled")
+
+    monkeypatch.setattr(bedrock_client, "invoke_json", _boom)
+    purpose_gate.configure_from_scan_config({"llm_planner": False})
+    try:
+        with caplog.at_level("WARNING"):
+            result = await mutator.next_payload(
+                attack_type="ssrf", original_payload="http://127.0.0.1/",
+                parameter="url", response_status=200, response_snippet="ok",
+                iteration=0,
+            )
+    finally:
+        purpose_gate.reset()
+
+    assert result is None
+    assert called is False
+    assert not any("LLM call failed" in r.message for r in caplog.records)

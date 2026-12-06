@@ -598,3 +598,38 @@ async def test_boolean_blind_anchored_rejects_coincidental_diff_without_independ
         findings = await SqliAgent().run(_target(), MagicMock())
 
     assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_status_oracle_tolerates_transient_body_banner():
+    """A reproducible 200 vs 404 status split across primary, inverted, and
+    independent passes must still confirm even if a transient session flash
+    banner adds ~80 bytes to one of the 200/404 responses."""
+    ok_clean = "<html><body>User exists.</body></html>"
+    ok_banner = (
+        "<html><body>User exists."
+        "<div class='message'>Transient session notice banner text</div>"
+        "</body></html>"
+    )
+    missing_clean = "<html><body>User missing.</body></html>"
+    missing_banner = (
+        "<html><body>User missing."
+        "<div class='message'>Transient session notice banner text</div>"
+        "</body></html>"
+    )
+    pages = {
+        "__clean__": (200, ok_clean),
+        "1' AND 1=1-- -": (200, ok_clean),
+        "1' AND 1=2-- -": (404, missing_clean),
+        "1' AND 2=2-- -": (200, ok_banner),
+        "1' AND 2=3-- -": (404, missing_banner),
+        "' AND 1=1-- -": (404, missing_clean),
+        "' AND 1=2-- -": (404, missing_clean),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].bypass_validation is True

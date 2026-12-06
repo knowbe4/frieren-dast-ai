@@ -332,10 +332,16 @@ class SqliAgent(VulnAgent):
                 continue
             true_attrs2 = _extract_attrs(true_resp2, true_payload)
             false_attrs2 = _extract_attrs(false_resp2, false_payload)
-            if _boolean_content_diffs(true_attrs, true_attrs2):
-                continue  # the "true" page itself is unstable — no anchor
-            if _boolean_content_diffs(false_attrs, false_attrs2):
-                continue  # the "false" page is unstable — differential is churn
+            # When the differential IS a status-code split (e.g. 200 vs 404),
+            # status stability across all passes is the invariant — a concurrent
+            # session flash banner changing body length on one 200 response must
+            # not discard a reproducible 200 vs 404 oracle.
+            is_status_oracle = direction[0] == "status"
+            if not is_status_oracle:
+                if _boolean_content_diffs(true_attrs, true_attrs2):
+                    continue  # the "true" page itself is unstable — no anchor
+                if _boolean_content_diffs(false_attrs, false_attrs2):
+                    continue  # the "false" page is unstable — differential is churn
             if _boolean_oracle_direction(true_attrs2, false_attrs2) != direction:
                 continue
 
@@ -355,10 +361,11 @@ class SqliAgent(VulnAgent):
                 alt_false_attrs = _extract_attrs(alt_false_resp, alt_false)
                 if _boolean_oracle_direction(alt_true_attrs, alt_false_attrs) != direction:
                     continue
-                if _boolean_content_diffs(true_attrs2, alt_true_attrs):
-                    continue
-                if _boolean_content_diffs(false_attrs2, alt_false_attrs):
-                    continue
+                if not is_status_oracle:
+                    if _boolean_content_diffs(true_attrs2, alt_true_attrs):
+                        continue
+                    if _boolean_content_diffs(false_attrs2, alt_false_attrs):
+                        continue
 
             return _make_finding(
                 true_payload, false_payload,

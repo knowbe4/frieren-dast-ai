@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import time
@@ -62,6 +63,7 @@ class BenchReport:
     target: str
     endpoints: List[EndpointResult] = field(default_factory=list)
     false_positives: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
+    held_for_review: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
 
     @property
     def total_tp(self) -> int:
@@ -74,6 +76,10 @@ class BenchReport:
     @property
     def total_fp(self) -> int:
         return len(self.false_positives)
+
+    @property
+    def total_held_for_review(self) -> int:
+        return len(self.held_for_review)
 
     @property
     def recall(self) -> float:
@@ -89,11 +95,19 @@ class BenchReport:
 class ProxyBench:
     """Drives a ground-truth spec through a running proxy and scores findings."""
 
-    def __init__(self, spec: dict, proxy_port: int, dashboard_port: int, scan_timeout: float):
+    def __init__(
+        self,
+        spec: dict,
+        proxy_port: int,
+        dashboard_port: int,
+        scan_timeout: float,
+        deterministic: bool = False,
+    ):
         self.spec = spec
         self.proxy_url = f"http://127.0.0.1:{proxy_port}"
         self.dashboard = f"http://127.0.0.1:{dashboard_port}"
         self.scan_timeout = scan_timeout
+        self.deterministic = deterministic
         self.base_url: str = spec["target"]["base_url"].rstrip("/")
         # Bearer token for authenticated endpoints, populated by _authenticate.
         self._auth_headers: Dict[str, str] = {}
@@ -124,8 +138,22 @@ class ProxyBench:
         # Also disable suggestion auto-scan so the queue holds ONLY the entries
         # we explicitly enqueue.
         httpx.post(f"{self.dashboard}/api/ai/auto-scan", json={"enabled": False}, timeout=10).raise_for_status()
+        if self.deterministic:
+            # Explicitly disable all scan-pipeline LLM toggles via the control
+            # plane so `--deterministic` behaves identically even on hosts with
+            # live provider credentials.
+            httpx.post(
+                f"{self.dashboard}/api/scan-config",
+                json={
+                    "llm_planner": False,
+                    "llm_validator": False,
+                    "passive_ai": False,
+                    "discovery_llm_classify": False,
+                },
+                timeout=10,
+            ).raise_for_status()
         logger.info("Bench: scope configured, ambient auto-scan off",
-                    host=rule["host"], port=rule["port"])
+                    host=rule["host"], port=rule["port"], deterministic=self.deterministic)
 
     # ── target driving (through the proxy) ───────────────────────────────────
 
@@ -304,45 +332,62 @@ class ProxyBench:
 
     # ── scoring ──────────────────────────────────────────────────────────────
 
-    def _collect_confirmed(self) -> Dict[str, Set[str]]:
-        """Map path -> set of confirmed active attack_types on scoped endpoints."""
+    def _collect_findings(self) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+        """Return (confirmed_by_path, review_by_path) for scoped active findings."""
         ignore = set(self.spec.get("ignore_attack_types", []))
         findings = httpx.get(f"{self.dashboard}/api/findings", timeout=10).json()
         scope = self.spec.get("scope", {})
         host_port = f"{scope.get('host', '')}:{scope.get('port', '')}"
-        by_path: Dict[str, Set[str]] = {}
+        confirmed_by_path: Dict[str, Set[str]] = {}
+        review_by_path: Dict[str, Set[str]] = {}
         for f in findings:
             if str(f.get("host", "")) != host_port:
-                continue
-            if not f.get("confirmed"):
                 continue
             attack = str(f.get("attack_type", ""))
             if attack in ignore:
                 continue
-            by_path.setdefault(str(f.get("path", "")), set()).add(attack)
-        return by_path
+            path = str(f.get("path", ""))
+            if f.get("needs_review") and not f.get("confirmed"):
+                review_by_path.setdefault(path, set()).add(attack)
+            elif f.get("confirmed"):
+                confirmed_by_path.setdefault(path, set()).add(attack)
+        return confirmed_by_path, review_by_path
+
+    def _collect_confirmed(self) -> Dict[str, Set[str]]:
+        """Map path -> set of confirmed active attack_types on scoped endpoints."""
+        confirmed_by_path, _ = self._collect_findings()
+        return confirmed_by_path
 
     def score(self) -> BenchReport:
         report = BenchReport(target=self.spec["target"].get("name", self.base_url))
-        confirmed_by_path = self._collect_confirmed()
+        confirmed_by_path, review_by_path = self._collect_findings()
         expected_union: Set[str] = set()
-        expected_paths: Set[str] = set()
+        expected_by_path: Dict[str, Set[str]] = {}
 
         for ep in self.spec.get("endpoints", []):
             expected = set(ep.get("expect", []))
             expected_union |= expected
-            expected_paths.add(ep["path"])
+            expected_by_path.setdefault(ep["path"], set()).update(expected)
             found_here = confirmed_by_path.get(ep["path"], set())
             report.endpoints.append(
                 EndpointResult(path=ep["path"], expected=expected, found=found_here & expected)
             )
 
-        # False positives: any confirmed active finding whose class was not
-        # expected anywhere (on any scoped path we drove or otherwise).
-        for path, attacks in confirmed_by_path.items():
-            for attack in attacks:
-                if attack not in expected_union:
+        # False positives: on explicitly listed endpoints (including safe
+        # negative-control endpoints with `expect: []`), any confirmed attack
+        # class not in that endpoint's `expect` is a false positive. On other
+        # scoped paths, fall back to the spec-wide expected union.
+        for path, attacks in sorted(confirmed_by_path.items()):
+            allowed = expected_by_path[path] if path in expected_by_path else expected_union
+            for attack in sorted(attacks):
+                if attack not in allowed:
                     report.false_positives.append((path, attack))
+
+        # Held-for-review findings are surfaced separately (not scored as TP or
+        # FP) so deterministic runs can be compared directly against LLM runs.
+        for path, attacks in sorted(review_by_path.items()):
+            for attack in sorted(attacks):
+                report.held_for_review.append((path, attack))
         return report
 
     # ── orchestration ─────────────────────────────────────────────────────────
@@ -376,10 +421,47 @@ def _print_report(report: BenchReport) -> None:
             print(f"  [{mark}] {attack:<8} {ep.path}")
     for path, attack in report.false_positives:
         print(f"  [FP!] {attack:<8} {path}")
+    for path, attack in report.held_for_review:
+        print(f"  [REV] {attack:<8} {path}")
     print("-" * 68)
-    print(f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}")
+    print(
+        f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}"
+        f"  REV={report.total_held_for_review}"
+    )
     print(f"  recall={report.recall:.0%}  precision={report.precision:.0%}")
     print("=" * 68 + "\n")
+
+
+def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bool) -> dict:
+    return {
+        "target": report.target,
+        "deterministic": deterministic,
+        "duration_seconds": round(duration_s, 2),
+        "total_tp": report.total_tp,
+        "total_fn": report.total_fn,
+        "total_fp": report.total_fp,
+        "total_held_for_review": report.total_held_for_review,
+        "recall": round(report.recall, 4),
+        "precision": round(report.precision, 4),
+        "endpoints": [
+            {
+                "path": ep.path,
+                "expected": sorted(ep.expected),
+                "found": sorted(ep.found),
+                "true_positives": sorted(ep.true_positives),
+                "false_negatives": sorted(ep.false_negatives),
+            }
+            for ep in report.endpoints
+        ],
+        "false_positives": [
+            {"path": path, "attack_type": attack}
+            for path, attack in report.false_positives
+        ],
+        "held_for_review": [
+            {"path": path, "attack_type": attack}
+            for path, attack in report.held_for_review
+        ],
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -392,6 +474,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "a full multi-agent pass on a slow host can exceed 5 minutes).")
     parser.add_argument("--min-recall", type=float, default=0.0,
                         help="Exit non-zero if recall falls below this threshold.")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Disable llm_planner/llm_validator/passive_ai via /api/scan-config before running.")
+    parser.add_argument("--json-out", type=Path, default=None,
+                        help="Optional path to write a JSON summary report for before/after comparisons.")
     args = parser.parse_args(argv)
 
     spec_path = Path(args.spec)
@@ -407,13 +493,25 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"({exc}).", file=sys.stderr)
         return 2
 
-    bench = ProxyBench(spec, args.proxy_port, args.dashboard_port, args.scan_timeout)
+    bench = ProxyBench(
+        spec, args.proxy_port, args.dashboard_port, args.scan_timeout,
+        deterministic=args.deterministic,
+    )
+    started = time.monotonic()
     try:
         report = bench.run()
     except RuntimeError as exc:
         print(f"BENCH INCOMPLETE: {exc}", file=sys.stderr)
         return 2
+    duration_s = time.monotonic() - started
     _print_report(report)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(_report_to_dict(report, duration_s=duration_s,
+                                       deterministic=args.deterministic), indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     if report.recall < args.min_recall:
         print(f"FAIL: recall {report.recall:.0%} < required {args.min_recall:.0%}", file=sys.stderr)

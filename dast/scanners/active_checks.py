@@ -25,6 +25,7 @@ import asyncio
 import re
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
@@ -38,6 +39,14 @@ if TYPE_CHECKING:
     from dast.discovery.models import DiscoveryContext
 
 logger = get_logger(__name__)
+
+# Agent currently executing in this task's context. ``_send`` increments its
+# ``probe_count`` so the coordinator can tell "this agent actually probed and
+# found nothing" from "this agent self-gated on an inapplicable endpoint and
+# never sent a request". Only the former may be recorded as host-wide
+# ineffectiveness; the latter is no evidence at all (a self-gated open-redirect
+# agent on a JSON search API must not veto open_redirect on /redirect).
+_CURRENT_AGENT: "ContextVar[Optional[object]]" = ContextVar("dast_current_agent", default=None)
 
 
 @dataclass
@@ -93,6 +102,15 @@ class CheckTarget:
     # evaluated on this endpoint (canary-probed candidates + dispatched agents), so the
     # scan worker can persist per-dimension coverage onto the ProxyEntry. Not an input.
     attempted_attack_types: List[str] = None
+    # Proxy listener this scan's traffic flows through. XssAgent needs it to drive
+    # the confirmation browser through the same MITM proxy (and therefore the same
+    # captured session); a hardcoded 8080 breaks every non-default listener.
+    proxy_port: int = 8080
+
+    @property
+    def path(self) -> str:
+        """Request path component of ``url`` (agents log/dedup by endpoint)."""
+        return urlparse(self.url).path or "/"
 
 
 # ── request/response capture ───────────────────────────────────────────────
@@ -757,6 +775,15 @@ async def _send(
     # every further request would just fail and flood the history.
     if is_host_dead(hostname):
         return None
+
+    # Attribute this probe to the agent whose task is running, if any. Used by
+    # the coordinator to decide whether a "no finding" result is real evidence.
+    _agent = _CURRENT_AGENT.get()
+    if _agent is not None:
+        try:
+            _agent.probe_count += 1
+        except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+            pass
 
     # Noise governor (3-G): when a profile is active, take the paced slot BEFORE
     # the scan concurrency controls so a probe parked by pacing (bucket deficit,
@@ -1524,6 +1551,15 @@ async def run_active_checks(
     if is_host_dead(hostname):
         logger.info("Skipping scan — host previously unreachable", host=hostname, url=target.url)
         return ScanOutcome(blockers=["host_dead"]) if return_outcome else []
+
+    # Agents that need the proxy listener (XSS browser confirmation) read it from
+    # the target, so a non-default --proxy-port still confirms through the live
+    # proxy instead of silently failing to connect to :8080.
+    if proxy_url:
+        try:
+            target.proxy_port = urlparse(proxy_url).port or target.proxy_port
+        except ValueError:
+            pass
 
     async with _client(proxy_url, timeout) as client:
         # Seed unique taint markers into every entry point before attacking, so

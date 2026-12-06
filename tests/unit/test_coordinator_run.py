@@ -878,3 +878,43 @@ async def test_targeted_dispatch_invalid_set_falls_through_to_planner():
                                         return_outcome=True)
     plan_mock.assert_called_once()                # fell through to the planner
     assert out.agents_ran == ["sqli"]
+
+
+# ── baseline interpreter error is a dispatch signal, not a finding ─────────
+
+@pytest.mark.asyncio
+async def test_baseline_error_signature_becomes_dispatch_signal():
+    """The original response already showing a database error is the strongest
+    injection hint. The old canary gate treated "pattern present in baseline" as
+    "no signal", so the planner skipped the injection agents on the endpoint most
+    likely to be injectable (A8). It must reach the planner as a signal + note."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    # A non-boolean numeric id classifies as numeric_id → sqli is a candidate
+    # (the value "1" would classify as boolean and only pollute prototype).
+    target = _target(params=[{"name": "id", "location": "query", "value": "12345"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="Warning: mysql_fetch_array(): SQL syntax error")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "sqli" in captured["signal"]
+    assert "already contains" in captured["summary"]
+    assert "baseline error alone is not a finding" in captured["summary"]

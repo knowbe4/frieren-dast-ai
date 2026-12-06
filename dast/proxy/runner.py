@@ -14,7 +14,19 @@ from typing import Optional
 
 import uvicorn
 
-import dast.agents  # noqa: F401 — registers all VulnAgent subclasses with Coordinator
+# Warm httpcore's lazily-imported synchronization shim BEFORE the event loop
+# starts. It is imported on the first response read/close inside the proxy's
+# request path; on a slow network filesystem (the venv lives on a virtiofs
+# share here) that import's stat() calls can block the event loop for many
+# minutes, freezing every scan and connection mid-flight. Paying it at process
+# start keeps the request path free of filesystem imports. Best-effort: the
+# internal module path is an implementation detail of httpcore.
+try:  # pragma: no cover - warm-up only; failure changes nothing functionally
+    import httpcore._synchronization  # noqa: E402,F401
+except Exception:  # noqa: BLE001
+    pass
+
+import dast.agents  # noqa: E402,F401 — registers all VulnAgent subclasses with Coordinator
 from dast.models import ScanConfig
 from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.dashboard_server import build_app

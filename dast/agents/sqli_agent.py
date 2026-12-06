@@ -65,6 +65,60 @@ def _build_error_re() -> re.Pattern:
     return re.compile(pattern, re.IGNORECASE)
 
 
+# ── boolean-oracle helpers ──────────────────────────────────────────────────
+# Comparison attributes that say something about the QUERY RESULT. Reflection
+# is deliberately excluded: the two payloads echo themselves differently, so it
+# can never distinguish a real oracle from a page that just prints the input.
+# Error signatures ARE included — an error on only one branch is still a
+# boolean oracle (and often the only observable one on JSON APIs).
+_BOOLEAN_DIFF_ATTRS = frozenset({"status", "length", "structure", "error_signature"})
+
+# Break-out prefixes for the unanchored oracle, ordered by likelihood: a plain
+# quote first, then the close-paren stacks a query wrapped in ``LIKE '%...%'``
+# needs (Juice Shop's search is ``((name LIKE '%q%' OR description LIKE ...))``,
+# so ``'))`` closes the string and both parens before the injected condition).
+_BOOLEAN_CONTEXT_PREFIXES = ("'", "'))", "')", '"))', '")')
+
+
+def _boolean_content_diffs(a, b) -> List[str]:
+    """Meaningful response differences, ignoring payload reflection."""
+    return [d for d in a.differs_from(b) if d in _BOOLEAN_DIFF_ATTRS]
+
+
+def _boolean_oracle_direction(true_attrs, false_attrs) -> Optional[tuple]:
+    """Describe HOW the true branch differs from the false branch.
+
+    Returning a comparable tuple (rather than "they differ") lets the probe
+    demand the SAME relation on a reproduction send and on an independent
+    tautology; random page churn cannot satisfy that. Direction is not assumed:
+    some apps return a long error page for the false branch, so both orders are
+    accepted.
+    """
+    if true_attrs.status != false_attrs.status:
+        return ("status", true_attrs.status, false_attrs.status)
+    if abs(true_attrs.length - false_attrs.length) >= 32:
+        return ("length", true_attrs.length > false_attrs.length)
+    if true_attrs.structure_hash != false_attrs.structure_hash:
+        return ("structure",)
+    if true_attrs.error_signature != false_attrs.error_signature:
+        return ("error", bool(true_attrs.error_signature),
+                bool(false_attrs.error_signature))
+    return None
+
+
+def _boolean_relation_text(direction: tuple) -> str:
+    kind = direction[0]
+    if kind == "status":
+        return f"HTTP {direction[1]} on true vs HTTP {direction[2]} on false"
+    if kind == "length":
+        return "true branch longer" if direction[1] else "false branch longer"
+    if kind == "structure":
+        return "different page structure"
+    if kind == "error":
+        return "SQL error on only one branch"
+    return kind
+
+
 class SqliAgent(VulnAgent):
     name = "SQLi Agent"
     attack_type = "sqli"
@@ -137,14 +191,26 @@ class SqliAgent(VulnAgent):
     ) -> Optional[AgentFinding]:
         """Boolean differential oracle — the cheap middle blind detector (no sleeps).
 
-        The yaml boolean pairs are tautology/contradiction SQL: both are VALID SQL,
-        so the true-pair response should look like the clean baseline while the
-        false-pair empties or changes the result set. A real injection shows
-        true ≈ baseline (anchored) AND false ≢ true (differential), REPRODUCED on a
-        second send so a non-deterministic page cannot manufacture the signal. The
-        comparison is structural — probe_diff.ResponseAttrs (status / length-noise
-        ≥32B / HTML-skeleton hash) — never byte equality, and reflection deltas are
-        excluded (the two payloads' echoes trivially differ)."""
+        Two paths, both deterministic:
+
+        1. **Anchored** (historical): the yaml tautology/contradiction pairs are
+           valid SQL, so the true branch should render like the clean baseline
+           while the false branch empties or changes the result set. Requires
+           ``true ≈ baseline`` + a structural differential + reproduction.
+        2. **Unanchored** (new): many injectable queries cannot return the clean
+           page for a tautology (Juice Shop's search wraps the term in
+           ``LIKE '%…%'``; the payload must close ``'))`` and the true branch
+           then returns ALL rows, not the ``apple`` subset). The proof becomes:
+           a stable true/false differential, reproduced on a second send, and
+           reproduced again by an independent tautology/contradiction in the same
+           context. The direction of the difference (status/length/structure/
+           error) must match across all three, so page churn cannot fake it.
+
+        Comparison is structural — probe_diff.ResponseAttrs (status / length-
+        noise ≥32B / HTML-skeleton hash / SQL error signature) — never byte
+        equality, and reflection deltas are excluded (the two payloads' echoes
+        trivially differ). WAF/edge block pages are rejected on both branches.
+        """
         from dast.agents.probe_diff import _extract_attrs
 
         entries = get_payloads("sqli", "boolean_based") or []
@@ -154,47 +220,28 @@ class SqliAgent(VulnAgent):
             return None
 
         clean_value = str(param.get("value", "") or "1")
-        try:
-            baseline_resp = await self._send_probe(target, client, param, clean_value)
-        except Exception as exc:
-            logger.debug("SQLi boolean probe: baseline send failed", error=str(exc))
-            return None
+
+        async def _send(value: str):
+            try:
+                return await self._send_probe(target, client, param, value)
+            except Exception as exc:
+                logger.debug("SQLi boolean probe: send failed",
+                             payload=value[:40], error=str(exc))
+                return None
+
+        baseline_resp = await _send(clean_value)
         if baseline_resp is None:
             return None
         baseline_attrs = _extract_attrs(baseline_resp, clean_value)
+        baseline_len = baseline_attrs.length
 
-        for true_payload, false_payload in pairs:
-            true_resp = await self._send_probe(target, client, param, true_payload)
-            false_resp = await self._send_probe(target, client, param, false_payload)
-            if true_resp is None or false_resp is None:
-                continue
-            true_attrs = _extract_attrs(true_resp, true_payload)
-            false_attrs = _extract_attrs(false_resp, false_payload)
+        def _blocked(resp) -> bool:
+            return detect_block(resp.status_code, resp.text,
+                                baseline_len=baseline_len).is_block
 
-            # Anchor: the true-pair page must look exactly like the clean page.
-            if true_attrs.differs_from(baseline_attrs):
-                continue
-            # Differential: only content-level divergence counts (reflection is
-            # excluded — the payloads themselves echo differently).
-            divergent = [d for d in false_attrs.differs_from(true_attrs)
-                         if d in ("status", "length", "structure")]
-            if not divergent:
-                continue
-
-            # Reproduce: the relation must hold again on a fresh send pair.
-            true_resp2 = await self._send_probe(target, client, param, true_payload)
-            false_resp2 = await self._send_probe(target, client, param, false_payload)
-            if true_resp2 is None or false_resp2 is None:
-                continue
-            if true_attrs.differs_from(_extract_attrs(true_resp2, true_payload)):
-                continue  # the "true" page itself is unstable — no anchor
-            divergent2 = [d for d in _extract_attrs(false_resp2, false_payload)
-                          .differs_from(true_attrs)
-                          if d in ("status", "length", "structure")]
-            if not divergent2:
-                continue
-
-            raw_req, raw_resp = _fmt_http_pair(false_resp2)
+        def _make_finding(true_payload: str, false_payload: str,
+                          proof: str, false_resp) -> AgentFinding:
+            raw_req, raw_resp = _fmt_http_pair(false_resp)
             log_event("agent", "finding",
                       f"SQLi boolean-blind confirmed on {target.url} ({param['name']})",
                       url=target.url, finding="Boolean-blind SQLi", source="agent")
@@ -204,11 +251,8 @@ class SqliAgent(VulnAgent):
                 cwe="CWE-89",
                 attack_type="sqli",
                 evidence=(
-                    f"Parameter '{param['name']}' is boolean-injectable: "
-                    f"'{true_payload}' returned a page identical to the clean baseline, "
-                    f"while '{false_payload}' changed {', '.join(divergent)} — and the "
-                    f"relation reproduced on a second send. The response body is a "
-                    f"controllable true/false oracle.\n\n"
+                    f"Parameter '{param['name']}' is boolean-injectable: {proof} "
+                    f"The response body is a controllable true/false oracle.\n\n"
                     f"Request:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
                 ),
                 confirmed=True,
@@ -220,6 +264,113 @@ class SqliAgent(VulnAgent):
                 raw_request=raw_req,
                 raw_response=raw_resp[:2000],
             )
+
+        # ── 1. Anchored yaml pairs (historical semantics) ────────────────────
+        for true_payload, false_payload in pairs:
+            true_resp = await _send(true_payload)
+            false_resp = await _send(false_payload)
+            if true_resp is None or false_resp is None:
+                continue
+            if _blocked(true_resp) or _blocked(false_resp):
+                continue
+            true_attrs = _extract_attrs(true_resp, true_payload)
+            false_attrs = _extract_attrs(false_resp, false_payload)
+
+            # Anchor: the true branch must render the clean page.
+            if _boolean_content_diffs(true_attrs, baseline_attrs):
+                continue
+            direction = _boolean_oracle_direction(true_attrs, false_attrs)
+            if direction is None:
+                continue
+
+            # Reproduce: the exact relation must hold on a fresh send pair.
+            true_resp2 = await _send(true_payload)
+            false_resp2 = await _send(false_payload)
+            if true_resp2 is None or false_resp2 is None:
+                continue
+            if _boolean_content_diffs(true_attrs,
+                                      _extract_attrs(true_resp2, true_payload)):
+                continue  # the "true" page itself is unstable — no anchor
+            if _boolean_content_diffs(false_attrs,
+                                      _extract_attrs(false_resp2, false_payload)):
+                continue  # the "false" page is unstable — differential is churn
+            if _boolean_oracle_direction(
+                    _extract_attrs(true_resp2, true_payload),
+                    _extract_attrs(false_resp2, false_payload)) != direction:
+                continue
+
+            return _make_finding(
+                true_payload, false_payload,
+                f"'{true_payload}' returned the clean baseline page while "
+                f"'{false_payload}' changed the response "
+                f"({_boolean_relation_text(direction)}), and the relation "
+                f"reproduced on a second send.",
+                false_resp2,
+            )
+
+        # ── 2. Unanchored context break-outs + independent tautology ─────────
+        # The true branch is NOT expected to look like the clean page here, so a
+        # second, independent condition pair is required. Both pairs must show
+        # the same direction AND the true branches must render the same class of
+        # page (same for the false branches) — otherwise it is page churn or an
+        # unrelated payload-text effect, not a boolean oracle.
+        for prefix in _BOOLEAN_CONTEXT_PREFIXES:
+            true_payload = f"{prefix} AND 2=2-- -"
+            false_payload = f"{prefix} AND 2=3-- -"
+            alt_true = f"{prefix} AND 3=3-- -"
+            alt_false = f"{prefix} AND 3=4-- -"
+
+            true_resp = await _send(true_payload)
+            false_resp = await _send(false_payload)
+            if true_resp is None or false_resp is None:
+                continue
+            if _blocked(true_resp) or _blocked(false_resp):
+                continue
+            true_attrs = _extract_attrs(true_resp, true_payload)
+            false_attrs = _extract_attrs(false_resp, false_payload)
+            direction = _boolean_oracle_direction(true_attrs, false_attrs)
+            if direction is None:
+                continue
+
+            # Reproduce the primary pair.
+            true_resp2 = await _send(true_payload)
+            false_resp2 = await _send(false_payload)
+            if true_resp2 is None or false_resp2 is None:
+                continue
+            true_attrs2 = _extract_attrs(true_resp2, true_payload)
+            false_attrs2 = _extract_attrs(false_resp2, false_payload)
+            if _boolean_content_diffs(true_attrs, true_attrs2):
+                continue
+            if _boolean_content_diffs(false_attrs, false_attrs2):
+                continue
+            if _boolean_oracle_direction(true_attrs2, false_attrs2) != direction:
+                continue
+
+            # Independent condition in the SAME syntactic context.
+            alt_true_resp = await _send(alt_true)
+            alt_false_resp = await _send(alt_false)
+            if alt_true_resp is None or alt_false_resp is None:
+                continue
+            if _blocked(alt_true_resp) or _blocked(alt_false_resp):
+                continue
+            alt_true_attrs = _extract_attrs(alt_true_resp, alt_true)
+            alt_false_attrs = _extract_attrs(alt_false_resp, alt_false)
+            if _boolean_oracle_direction(alt_true_attrs, alt_false_attrs) != direction:
+                continue
+            if _boolean_content_diffs(true_attrs2, alt_true_attrs):
+                continue  # "true" pages are not even the same class
+            if _boolean_content_diffs(false_attrs2, alt_false_attrs):
+                continue  # "false" pages are not even the same class
+
+            return _make_finding(
+                true_payload, false_payload,
+                f"'{true_payload}' vs '{false_payload}' produced a stable "
+                f"differential ({_boolean_relation_text(direction)}); it "
+                f"reproduced on a second send and the independent pair "
+                f"'{alt_true}' / '{alt_false}' produced the same oracle.",
+                false_resp2,
+            )
+
         return None
 
     async def _probe_error_based(

@@ -50,6 +50,34 @@ def _no_browser(monkeypatch):
     monkeypatch.setattr("dast.agents.xss_agent._browser_confirm", _fake_browser_confirm)
 
 
+# ── JSON GET: no HTML sink, skip the payload spray ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_json_get_skips_payload_spray(monkeypatch):
+    """A GET returning JSON cannot reflect into an HTML sink or store state.
+
+    Only the baseline probe may be sent; spraying every XSS payload there burns
+    the per-endpoint budget (observed on Juice Shop's JSON API) with zero
+    chance of browser execution.
+    """
+    monkeypatch.setattr(
+        "dast.agents.xss_agent.get_filtered_payloads",
+        lambda *a, **k: ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>"],
+    )
+    target = _target(url="https://app.test/rest/search?q=apple")
+    calls = []
+
+    async def fake_send(client, method, url, headers, body):
+        calls.append(url)
+        return _resp(200, '{"products": []}', content_type="application/json")
+
+    with patch("dast.agents.xss_agent._send", side_effect=fake_send):
+        findings = await XssAgent().run(target, MagicMock())
+
+    assert findings == []
+    assert len(calls) == 1  # baseline only — no payload requests
+
+
 # ── positive: reflected, unencoded ──────────────────────────────────────────
 
 @pytest.mark.asyncio

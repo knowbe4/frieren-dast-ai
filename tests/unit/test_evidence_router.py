@@ -110,8 +110,20 @@ def test_implied_followups_from_confirmed_injection():
 
 def test_implied_followups_idor_and_lfi():
     from dast.ai.evidence_router import implied_followups
-    assert implied_followups({"idor"}, {"idor"}) == ["auth_bypass"]
+    # An IDOR is an authorization failure: try the token-less variant and the
+    # function-level (BFLA) sibling.
+    assert implied_followups({"idor"}, {"idor"}) == ["auth_bypass", "bfla"]
     assert implied_followups({"lfi"}, {"lfi"}) == ["ssrf"]
+
+
+def test_implied_followups_token_and_resource_chains():
+    from dast.ai.evidence_router import implied_followups
+    # A weak JWT is an auth problem first: no-token access, then object authz.
+    assert implied_followups({"jwt"}, {"jwt"}) == ["auth_bypass", "idor"]
+    # XXE is a server-side fetch primitive — SSRF is the natural sibling.
+    assert implied_followups({"xxe"}, {"xxe"}) == ["ssrf"]
+    # An auth bypass implies the object/function level is worth checking too.
+    assert implied_followups({"auth_bypass"}, {"auth_bypass"}) == ["idor", "bfla"]
 
 
 def test_implied_followups_none_for_noninjection():

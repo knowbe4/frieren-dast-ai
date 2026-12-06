@@ -16,6 +16,7 @@ Read-only — no scope gate, no outbound request.
 from __future__ import annotations
 
 from typing import Any, Dict, List
+from urllib.parse import urlparse
 
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
@@ -51,6 +52,27 @@ _ROW_EXTRA_FIELDS = ("retest_state",)
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
+def _finding_path(f: dict) -> str:
+    """Endpoint path for finding identity.
+
+    Prefer the explicit ``path`` carried by flattened rows; fall back to the
+    path component of ``url`` for callers that only have the full URL. The
+    query string is deliberately ignored: the same parameter on the same
+    endpoint is one finding, but the same parameter name on a DIFFERENT
+    endpoint (DVWA's ``/sqli/`` vs ``/sqli_blind/``) is not.
+    """
+    path = f.get("path")
+    if path:
+        return str(path)
+    url = f.get("url") or ""
+    if url:
+        try:
+            return urlparse(str(url)).path or "/"
+        except Exception:
+            return ""
+    return ""
+
+
 def semantic_finding_key(f: dict) -> tuple:
     """Identity used to collapse duplicate findings across entries/sessions.
 
@@ -58,19 +80,26 @@ def semantic_finding_key(f: dict) -> tuple:
     differently-worded titles (and sometimes different severities), so an exact
     title match leaves near-duplicates uncollapsed. When BOTH ``cwe`` and
     ``parameter`` are present they pin the finding precisely enough to ignore
-    title wording: ``(host, attack_type, cwe, parameter)``. Otherwise fall back
-    to the exact title ``(title, host, attack_type)`` so two genuinely different
-    findings are never merged. Conservative by design — under-merge over over-merge.
+    title wording: ``(host, path, attack_type, cwe, parameter)``. Otherwise fall
+    back to the exact title ``(title, host, path, attack_type)`` so two genuinely
+    different findings are never merged. Conservative by design — under-merge
+    over over-merge.
+
+    The endpoint path is part of the identity: two distinct endpoints on the
+    same host can expose the same parameter name to the same attack class
+    (``/vulnerabilities/sqli/`` and ``/vulnerabilities/sqli_blind/``) and must
+    both be reported. Omitting it silently collapsed one of them.
 
     ``/api/overview`` imports this so the dashboard and the tool agree on counts.
     """
     host = f.get("host", "")
+    path = _finding_path(f)
     attack_type = f.get("attack_type", "")
     cwe = (f.get("cwe") or "").strip().upper()
     param = (f.get("parameter") or "").strip().lower()
     if cwe and param:
-        return (host, attack_type, cwe, param)
-    return (f.get("title", ""), host, attack_type)
+        return (host, path, attack_type, cwe, param)
+    return (f.get("title", ""), host, path, attack_type)
 
 
 def _dedup_key(row: dict) -> tuple:

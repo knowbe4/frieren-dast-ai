@@ -166,3 +166,25 @@ async def test_body_param_injection_reaches_body_not_query(monkeypatch):
     assert url == "https://app.test/api/report"          # URL untouched
     assert "8887*8893" in (body or "")                    # payload went into the body
     assert "8887*8893" not in url
+
+
+# ── discovery context: structured TechStack, not a flat technologies list ────
+
+@pytest.mark.asyncio
+async def test_structured_discovery_context_does_not_crash(monkeypatch):
+    """Regression: SstiAgent read ``DiscoveryContext.technologies``, which does
+    not exist (the model carries a TechStack). The resulting AttributeError was
+    swallowed by run_safe, so SSTI silently never ran on any discovered host."""
+    from dast.discovery.models import DiscoveryContext, TechStack
+
+    async def fake_send(client, method, url, headers, body, payload=None):
+        return _resp(200, "<p>Hello alice</p>")
+
+    monkeypatch.setattr("dast.agents.ssti_agent._send", fake_send)
+    target = _target(discovery_context=DiscoveryContext(
+        host="example.com",
+        tech_stack=TechStack(framework="Flask", language="Python", template_engine="Jinja2"),
+    ))
+
+    findings = await SstiAgent().run(target, MagicMock())
+    assert findings == []

@@ -95,6 +95,8 @@ class ProxyBench:
         self.dashboard = f"http://127.0.0.1:{dashboard_port}"
         self.scan_timeout = scan_timeout
         self.base_url: str = spec["target"]["base_url"].rstrip("/")
+        # Bearer token for authenticated endpoints, populated by _authenticate.
+        self._auth_headers: Dict[str, str] = {}
 
     # ── dashboard control plane ──────────────────────────────────────────────
 
@@ -110,14 +112,19 @@ class ProxyBench:
         }
         resp = httpx.post(f"{self.dashboard}/api/settings/scope", json={"rule": rule}, timeout=10)
         resp.raise_for_status()
-        # Active scanning + AI-driven agents must be on for the pipeline to run.
-        httpx.post(f"{self.dashboard}/api/mode", json={"ai_mode": True}, timeout=10).raise_for_status()
-        # Disable auto-scan so the queue holds ONLY the entries we explicitly
-        # enqueue. Otherwise the proxy auto-scans all intercepted traffic —
-        # including the probe requests our own scan generates — which floods the
-        # queue, recurses, and makes the targeted drain impossible to track.
+        # Keep ambient AI auto-scan OFF: POST /api/scan marks the entries
+        # ai_queued, which already runs the full agent arsenal even with AI mode
+        # off (see scan_worker run_agents). Ambient mode would also scan the
+        # benchmark's own helper requests (login, review-id lookup, redirect
+        # follows) — not ground-truth endpoints — adding minutes of queue time,
+        # pushing the targeted scans past the drain timeout, and scoring
+        # unrelated passive findings (e.g. the JWT in the auth header) as false
+        # positives. The benchmark measures exactly the endpoints it drives.
+        httpx.post(f"{self.dashboard}/api/mode", json={"ai_mode": False}, timeout=10).raise_for_status()
+        # Also disable suggestion auto-scan so the queue holds ONLY the entries
+        # we explicitly enqueue.
         httpx.post(f"{self.dashboard}/api/ai/auto-scan", json={"enabled": False}, timeout=10).raise_for_status()
-        logger.info("Bench: scope + AI mode configured, auto-scan off",
+        logger.info("Bench: scope configured, ambient auto-scan off",
                     host=rule["host"], port=rule["port"])
 
     # ── target driving (through the proxy) ───────────────────────────────────
@@ -136,10 +143,44 @@ class ProxyBench:
         auth = self.spec["target"].get("auth", {})
         if auth.get("type") == "dvwa":
             self._authenticate_dvwa(client, auth)
+        elif auth.get("type") == "juiceshop":
+            self._authenticate_juiceshop(client, auth)
         elif auth.get("type") in (None, "none"):
             logger.info("Bench: no authentication configured")
         else:
             raise ValueError(f"Unknown auth type: {auth.get('type')!r}")
+
+    def _authenticate_juiceshop(self, client: httpx.Client, auth: dict) -> None:
+        """Log in through the proxy and keep the JWT for authenticated endpoints."""
+        resp = client.post(
+            f"{self.base_url}/rest/user/login",
+            json={
+                "email": auth.get("email", "admin@juice-sh.op"),
+                "password": auth.get("password", "admin123"),
+            },
+        )
+        resp.raise_for_status()
+        token = resp.json()["authentication"]["token"]
+        self._auth_headers = {"authorization": f"Bearer {token}"}
+        logger.info("Bench: Juice Shop authenticated", user=auth.get("email", "admin@juice-sh.op"))
+
+    def _first_review_id(self, client: httpx.Client) -> str:
+        """Resolve a real review _id (seeded MarsDB ids are random per instance)."""
+        resp = client.get(
+            f"{self.base_url}/rest/products/1/reviews",
+            headers=self._auth_headers,
+        )
+        try:
+            return str(resp.json()["data"][0]["_id"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            logger.warning("Bench: could not resolve a review id", error=str(exc))
+            return "missing-review-id"
+
+    def _resolve_body(self, client: httpx.Client, body: dict) -> dict:
+        return {
+            key: (self._first_review_id(client) if value == "$first_review_id" else value)
+            for key, value in body.items()
+        }
 
     def _authenticate_dvwa(self, client: httpx.Client, auth: dict) -> None:
         login_page = client.get(f"{self.base_url}/login.php")
@@ -162,11 +203,18 @@ class ProxyBench:
         for ep in self.spec.get("endpoints", []):
             url = f"{self.base_url}{ep['path']}"
             method = ep.get("method", "GET").upper()
+            headers = dict(self._auth_headers) if ep.get("auth") else {}
             try:
                 if method == "GET":
-                    client.get(url, params=ep.get("query"))
-                elif method == "POST":
-                    client.post(url, params=ep.get("query"), data=ep.get("form"))
+                    client.get(url, params=ep.get("query"), headers=headers)
+                elif method in ("POST", "PUT", "PATCH", "DELETE"):
+                    kwargs = {}
+                    if "json" in ep:
+                        kwargs["json"] = self._resolve_body(client, ep["json"])
+                    elif "form" in ep:
+                        kwargs["data"] = ep["form"]
+                    client.request(method, url, params=ep.get("query"),
+                                   headers=headers, **kwargs)
                 else:
                     logger.warning("Bench: unsupported method, skipping", method=method, path=ep["path"])
                     continue
@@ -223,26 +271,36 @@ class ProxyBench:
         logger.info("Bench: enqueued scan", entry_count=len(ids))
         return ids
 
-    def _wait_for_scan_drain(self, scanned_ids: List[str]) -> None:
+    def _wait_for_scan_drain(self, scanned_ids: List[str]) -> bool:
         # Wait only for the entries WE enqueued to leave the queue — not for the
         # whole queue to drain. A running proxy may have a large pre-existing
         # auto-scan backlog of unrelated traffic; blocking on that would time out
         # even though our targeted scans finished long ago.
         wanted = set(scanned_ids)
         if not wanted:
-            return
+            return True
         deadline = time.monotonic() + self.scan_timeout
+        in_flight: set = set()
         while time.monotonic() < deadline:
             queue = httpx.get(f"{self.dashboard}/api/scan-queue", timeout=10).json()
             in_flight = {item.get("id") for item in queue.get("pending", []) + queue.get("running", [])}
             remaining = wanted & in_flight
             if not remaining:
-                logger.info("Bench: targeted scans complete", scanned=len(wanted))
-                return
+                # A worker finishes the queue item after it has persisted the
+                # findings (add_finding runs before qs.finish). One extra poll
+                # + grace makes the store read deterministic instead of racing
+                # the final add_finding on a heavily loaded host.
+                time.sleep(1)
+                queue = httpx.get(f"{self.dashboard}/api/scan-queue", timeout=10).json()
+                in_flight = {item.get("id") for item in queue.get("pending", []) + queue.get("running", [])}
+                if not (wanted & in_flight):
+                    logger.info("Bench: targeted scans complete", scanned=len(wanted))
+                    return True
             logger.info("Bench: waiting for scan", remaining=len(remaining), total=len(wanted))
             time.sleep(3)
         logger.warning("Bench: scan-drain timeout reached", timeout=self.scan_timeout,
                        still_pending=len(wanted & in_flight))
+        return False
 
     # ── scoring ──────────────────────────────────────────────────────────────
 
@@ -298,7 +356,13 @@ class ProxyBench:
         # Give the proxy a moment to persist intercepted entries.
         time.sleep(1)
         scanned_ids = self._scan_driven_endpoints(pre_existing_ids)
-        self._wait_for_scan_drain(scanned_ids)
+        if not self._wait_for_scan_drain(scanned_ids):
+            # Scoring now would report every still-in-flight endpoint as a false
+            # negative (observed: a real open_redirect landed ~1s after the
+            # timeout). Refuse to publish a misleading recall number.
+            raise RuntimeError(
+                "scan drain timed out with probes still in flight — raise --scan-timeout"
+            )
         return self.score()
 
 
@@ -323,8 +387,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--spec", required=True, help="Path to a ground-truth YAML spec.")
     parser.add_argument("--proxy-port", type=int, default=8080)
     parser.add_argument("--dashboard-port", type=int, default=8088)
-    parser.add_argument("--scan-timeout", type=float, default=300.0,
-                        help="Max seconds to wait for the scan queue to drain.")
+    parser.add_argument("--scan-timeout", type=float, default=900.0,
+                        help="Max seconds to wait for the scan queue to drain (default 900; "
+                             "a full multi-agent pass on a slow host can exceed 5 minutes).")
     parser.add_argument("--min-recall", type=float, default=0.0,
                         help="Exit non-zero if recall falls below this threshold.")
     args = parser.parse_args(argv)
@@ -343,7 +408,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     bench = ProxyBench(spec, args.proxy_port, args.dashboard_port, args.scan_timeout)
-    report = bench.run()
+    try:
+        report = bench.run()
+    except RuntimeError as exc:
+        print(f"BENCH INCOMPLETE: {exc}", file=sys.stderr)
+        return 2
     _print_report(report)
 
     if report.recall < args.min_recall:

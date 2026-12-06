@@ -146,6 +146,15 @@ def _content_type_matches(entry: "ProxyEntry", required: str) -> bool:
 
 # ── condition checks ───────────────────────────────────────────────────────
 
+# Condition keys the engine actually evaluates. Kept next to the matcher so a
+# rule author (or the coverage test) can see the supported vocabulary instead of
+# silently shipping keys the engine ignores.
+CONDITION_KEYS = frozenset({
+    "content_type", "status_codes", "scheme", "method", "one_per_host",
+    "exclude_path_regex", "exclude_content_type_regex",
+})
+
+
 def _conditions_match(
     rule: Dict[str, Any],
     entry: "ProxyEntry",
@@ -160,11 +169,33 @@ def _conditions_match(
     if status_codes and entry.response_status not in status_codes:
         return False
 
+    method_cond = cond.get("method")
+    if method_cond:
+        allowed = method_cond if isinstance(method_cond, (list, tuple, set)) else [method_cond]
+        if str(entry.method or "").upper() not in {str(m).upper() for m in allowed}:
+            return False
+
     scheme_req = cond.get("scheme", "any")
     if scheme_req == "https" and not entry.url.startswith("https"):
         return False
     if scheme_req == "http" and not entry.url.startswith("http://"):
         return False
+
+    # Exclusion filters: endpoints/content types a rule must never flag (login
+    # pages for the missing-auth rule, binary responses for body rules, ...).
+    for key, value in (
+        ("exclude_path_regex", entry.path or ""),
+        ("exclude_content_type_regex", entry.content_type or ""),
+    ):
+        pattern = cond.get(key, "")
+        if not pattern:
+            continue
+        try:
+            if re.search(pattern, value, re.IGNORECASE):
+                return False
+        except re.error:
+            logger.warning("Invalid passive rule exclusion regex", rule_id=rule.get("id"), key=key,
+                           pattern=pattern)
 
     if cond.get("one_per_host"):
         rule_id = rule.get("id", "")
@@ -217,6 +248,46 @@ def _eval_header_absent(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[F
         path=entry.path,
     )
     return (rule["title"], rule["severity"], rule["cwe"], evidence, None, None, rule.get("needs_ai_validation", False), None, rule.get("confirmed", True))
+
+
+def _eval_response_status_regex(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Finding]:
+    """Status-regex match gated on request headers that must be ABSENT.
+
+    Rule shape (auth/unauthenticated_endpoint.yaml): a 2xx response to a request
+    that carried no credential header means the endpoint answered without
+    authentication. ``request_header_absent`` accepts one name or a list; ALL
+    listed headers must be absent for the rule to fire. This deliberately
+    includes Authorization/X-Api-Key as well as Cookie so a Bearer-token API is
+    not reported as unauthenticated just because it has no cookie.
+    """
+    match = rule.get("match", {})
+    pattern_str = match.get("response_status_regex", "")
+    if not pattern_str or entry.response_status is None:
+        return None
+    try:
+        if not re.search(pattern_str, str(entry.response_status)):
+            return None
+    except re.error:
+        return None
+
+    absent = match.get("request_header_absent", [])
+    if isinstance(absent, str):
+        absent = [absent]
+    req_headers = _req_hdrs(entry)
+    for name in absent:
+        name_l = str(name or "").strip().lower()
+        if name_l and req_headers.get(name_l):
+            return None
+
+    evidence = _format_evidence(
+        rule.get("evidence_template", "Endpoint returned a success without authentication"),
+        method=entry.method,
+        path=entry.path,
+        status=entry.response_status,
+        content_type=entry.content_type,
+    )
+    return (rule["title"], rule["severity"], rule["cwe"], evidence, None, None,
+            rule.get("needs_ai_validation", False), None, rule.get("confirmed", True))
 
 
 def _eval_header_present(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Finding]:
@@ -511,6 +582,21 @@ def _eval_clickjacking(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Fi
 
 # ── rule dispatcher ────────────────────────────────────────────────────────
 
+# Every `match:` key the engine understands. Dispatcher selectors plus the
+# auxiliary options read by a specific evaluator. The coverage test compares
+# this against the shipped YAML so a key can never be silently ignored.
+MATCH_KEYS = frozenset({
+    "response_status_regex", "request_header_absent", "request_header_present",
+    "header_absent", "header_present", "header_name", "header_name_any",
+    "header_value_regex", "header_value_not_regex",
+    "also_header_name", "also_header_value", "unless_body_regex",
+    "body_regex", "body_regex_case_sensitive", "body_max_scan_bytes",
+    "also_body_regex", "path_regex",
+    "cookie_flag_absent", "cookie_name_regex",
+    "cors_check", "cors_mode", "csp_frame_ancestors_absent",
+})
+
+
 def _eval_rule(rule: Dict[str, Any], entry: "ProxyEntry") -> List[Finding]:
     match = rule.get("match", {})
     results: List[Finding] = []
@@ -532,6 +618,12 @@ def _eval_rule(rule: Dict[str, Any], entry: "ProxyEntry") -> List[Finding]:
 
     if match.get("request_header_present"):
         r = _eval_cache_auth(rule, entry)
+        if r:
+            results.append(r)
+        return results
+
+    if match.get("response_status_regex"):
+        r = _eval_response_status_regex(rule, entry)
         if r:
             results.append(r)
         return results
@@ -853,17 +945,18 @@ class PassiveScannerPlugin(ProxyPlugin):
 
             validated_by = ["passive"]
 
-            # AI validation is an AI feature — it must stay OFF unless the user has
-            # explicitly enabled AI mode. In manual mode (the default) no AI config
-            # runs at all: the finding is surfaced as plain "Passive", never routed
-            # through an LLM and never stamped "AI validated".
-            if needs_ai and not store.ai_mode:
+            # AI validation is an AI feature — it must stay OFF unless the user
+            # has explicitly enabled AI mode. In manual mode (the default) no AI
+            # config runs at all: the finding is surfaced as plain "Passive",
+            # never routed through an LLM and never stamped "AI validated".
+            ai_mode = bool(getattr(store, "ai_mode", False))
+            if needs_ai and not ai_mode:
                 logger.debug(
                     "Passive AI validation skipped — manual mode (AI disabled)",
                     title=title, rule_id=rule_id,
                 )
 
-            if needs_ai and store.ai_mode:
+            if needs_ai and ai_mode:
                 validate_snippet = redacted_snippet or snippet or evidence or ""
                 if validate_snippet:
                     try:

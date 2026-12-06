@@ -429,7 +429,65 @@ _CANARY_PAYLOADS: Dict[str, str] = {
     "ssti":   "{{8887*8893}}",
     "cmdi":   ";id",
     "xxe":    '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY xxe "dast">]><x>&xxe;</x>',
+    # Detection is a 3xx Location (or meta-refresh) pointing at the canary
+    # host, handled in _run_canary_probe — there is no body pattern to match.
+    "open_redirect": "https://dast-redirect-canary.invalid/probe",
 }
+
+# Params worth an open-redirect canary. Spraying the canary URL into every
+# string param is pure noise: the redirect can only exist where the server
+# treats the value as a location.
+_REDIRECT_CANARY_PARAM_RE = _re.compile(
+    r"return|redirect|next|url|goto|dest(?:ination)?|continue|redir|"
+    r"forward|target|location|to|ref|referrer|callback|back|from|out",
+    _re.IGNORECASE,
+)
+
+
+def _canary_applies_to_param(attack_type: str, param: dict) -> bool:
+    """Whether ``attack_type``'s canary is meaningful on ``param``."""
+    if attack_type != "open_redirect":
+        return True
+    name = str(param.get("name", "") or "")
+    value = str(param.get("value", "") or "")
+    return bool(
+        _REDIRECT_CANARY_PARAM_RE.search(name)
+        or value.startswith(("http://", "https://", "/", "//"))
+    )
+
+
+# Header/cookie/multipart params are usually numerous (User-Agent, Accept,
+# tracking cookies) while a single injection surface is what matters. Cap the
+# number of those canaries per attack type so a request with a dozen headers
+# and cookies cannot multiply the pre-probe pass into hundreds of requests.
+_CANARY_MAX_SECONDARY_PARAMS = 2
+_PRIMARY_CANARY_LOCATIONS = frozenset({"query", "body", "body_graphql", "path"})
+
+
+def _build_canary_combos(candidate_types, params) -> list:
+    """(param, attack_type) pairs for the echo canary pass.
+
+    Primary locations (query/body/path) are all probed. Header/cookie/multipart
+    params are capped per attack type — they are numerous and usually only one
+    carries an injection surface.
+    """
+    combos: list = []
+    for at in candidate_types or []:
+        if at not in _CANARY_PAYLOADS:
+            continue
+        secondary = 0
+        for param in (params or []):
+            if param.get("name", "").lower() in _AUTH_TOKEN_PARAMS:
+                continue
+            if not _canary_applies_to_param(at, param):
+                continue
+            loc = param.get("location", "query")
+            if loc not in _PRIMARY_CANARY_LOCATIONS:
+                if secondary >= _CANARY_MAX_SECONDARY_PARAMS:
+                    continue
+                secondary += 1
+            combos.append((param, at))
+    return combos
 
 
 def _no_llm_fallback_types(signal_attack_types, candidate_types) -> list:
@@ -452,6 +510,21 @@ def _no_llm_fallback_types(signal_attack_types, candidate_types) -> list:
 # Prefix of the _baseline_check() abort reason for a 401/403 auth wall
 _AUTH_WALL_REASON_PREFIX = "[auth-wall]"
 
+
+def _should_record_miss(agent: "VulnAgent") -> bool:
+    """Whether a no-finding agent result is real evidence of ineffectiveness.
+
+    True only when the agent actually probed (``probe_count`` > 0, incremented
+    by active_checks._send for the running agent's task) or recorded an
+    observation. An agent that self-gated — zero requests, zero observations —
+    did not test its class on this endpoint, so its silence must not be fed
+    into host-wide "consistently ineffective" learning.
+    """
+    return bool(
+        int(getattr(agent, "probe_count", 0) or 0) > 0
+        or getattr(agent, "observations", None)
+    )
+
 # ── Blind canary tuning ────────────────────────────────────────────────────────
 # The echo canaries above only fire when the target REPLAYS the payload's error or
 # reflection — by definition, blind variants (SQLi/CMDi time-based, SSRF/XXE
@@ -464,6 +537,15 @@ _BLIND_TIME_MIN_PROBE_MS = 1200.0     # and be a real delay, not jitter
 _BLIND_TIME_PROBE_TIMEOUT_S = 15.0
 _BLIND_OOB_SETTLE_SECONDS = 1.5
 _BLIND_CANARY_MAX_PARAMS = 2          # per attack type, per endpoint
+
+# Boolean SQLi canary: two independent tautology/contradiction pairs per
+# context prefix. ``'`` covers plain quoted contexts, ``'))`` the wrapped
+# ``LIKE '%...%'`` contexts a search box commonly produces.
+_BOOLEAN_CANARY_PREFIXES = ("'", "'))")
+_BOOLEAN_CANARY_PAIRS = (
+    (" AND 1=1-- -", " AND 1=2-- -"),
+    (" AND 2=2-- -", " AND 2=3-- -"),
+)
 
 # Patterns that indicate signal for each attack type in the canary response
 _SIGNAL_PATTERNS: Dict[str, _re.Pattern] = {
@@ -527,10 +609,20 @@ async def _send_canary_payload(
     timeout: "Optional[float]" = None,
 ):
     """Inject ``payload`` into ``param`` at its recorded location and send it.
-    Shared by the echo canary and the blind canary probes. Returns None for
-    locations without an injector (header/cookie — the canary pass is
-    query/body/path-only, matching the historical echo behavior)."""
-    from dast.scanners.active_checks import _inject_body, _inject_path, _inject_query, _send
+    Shared by the echo canary and the blind canary probes. Header, cookie and
+    multipart params use the same injectors the agents use, so injection
+    surfaces outside query/body/path are no longer invisible to the canary
+    pass (a classic second-order SQLi/XSS sink lives in a tracking cookie or
+    User-Agent-like header)."""
+    from dast.scanners.active_checks import (
+        _inject_body,
+        _inject_cookie,
+        _inject_header,
+        _inject_multipart,
+        _inject_path,
+        _inject_query,
+        _send,
+    )
     loc = param.get("location", "query")
     if loc == "query":
         url = _inject_query(target.url, param["name"], payload)
@@ -548,6 +640,22 @@ async def _send_canary_payload(
         # never selected). See check_target_adapter path-segment enumeration.
         url = _inject_path(target.url, param.get("path_index", 0), payload)
         return await _send(client, target.method, url, target.headers, target.body, timeout=timeout)
+    if loc == "header":
+        headers = _inject_header(target.headers or {}, param["name"], payload)
+        return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+    if loc == "cookie":
+        headers = _inject_cookie(target.headers or {}, param["name"], payload)
+        return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+    if loc.startswith("multipart_") and getattr(target, "raw_body", None) is not None:
+        # The adapter records the kind in ``location`` and the part name in
+        # ``name``; ``_inject_multipart`` wants the combined
+        # ``multipart_body:<part>`` form.
+        inject_name = (
+            param["name"] if ":" in param.get("name", "")
+            else f"{loc}:{param.get('name', '')}"
+        )
+        raw = _inject_multipart(target.raw_body, inject_name, payload)
+        return await _send(client, target.method, target.url, target.headers, raw, timeout=timeout)
     return None
 
 
@@ -573,11 +681,82 @@ async def _run_canary_probe(
         resp = await _send_canary_payload(client, target, param, payload)
         if resp is None:
             return False
+        if attack_type == "open_redirect":
+            # The signal is a redirect to our non-resolving canary host, read
+            # from the Location header (or a meta-refresh body). A baseline
+            # redirect to the same canary is impossible: the canary host is
+            # ours and appears nowhere in the original request.
+            from dast.ai.canaries import OPEN_REDIRECT_CANARY_HOST, is_redirect_to_canary
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                return is_redirect_to_canary(resp.headers.get("location", ""))
+            if resp.status_code == 200:
+                try:
+                    return OPEN_REDIRECT_CANARY_HOST in resp.text[:4000]
+                except Exception:  # noqa: BLE001 — unreadable body is no signal
+                    return False
+            return False
         return _has_canary_signal(attack_type, payload, resp.text, baseline_text)
     except Exception as exc:
         logger.debug("Canary probe failed", attack_type=attack_type,
                      parameter=param.get("name"), error=str(exc))
         return False
+
+
+async def _run_boolean_sqli_canary(
+    client: "httpx.AsyncClient",
+    target: "CheckTarget",
+    param: dict,
+) -> bool:
+    """Boolean-differential SQLi canary: tautology/contradiction pairs.
+
+    A single quote canary only fires when the target echoes a database error;
+    boolean-blind SQLi (the common case on JSON APIs) echoes nothing. Two
+    independent tautology/contradiction pairs in the same syntactic context
+    must produce the SAME directional difference, and the tautology branch must
+    resemble the unmodified request more than the contradiction branch. Random
+    page churn cannot satisfy the reproduction requirement. This is a dispatch
+    hint only — the SQLi agent still has to prove the finding.
+    """
+    from dast.agents.probe_diff import _extract_attrs
+    from dast.agents.sqli_agent import _boolean_content_diffs, _boolean_oracle_direction
+
+    async def _attrs(value: str):
+        resp = await _send_canary_payload(client, target, param, value)
+        return None if resp is None else _extract_attrs(resp, "dastboolcanary")
+
+    try:
+        baseline = await _attrs(str(param.get("value", "") or "1"))
+        if baseline is None:
+            return False
+        for prefix in _BOOLEAN_CANARY_PREFIXES:
+            true_a = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[0][0])
+            false_a = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[0][1])
+            if true_a is None or false_a is None:
+                continue
+            direction = _boolean_oracle_direction(true_a, false_a)
+            if direction is None:
+                continue
+            true_diffs = _boolean_content_diffs(baseline, true_a)
+            false_diffs = _boolean_content_diffs(baseline, false_a)
+            if len(true_diffs) > len(false_diffs):
+                continue
+            # Independent reproduction: a second pair must show the same
+            # relation in the same direction. One lucky diff is not an oracle.
+            true_b = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[1][0])
+            false_b = await _attrs(prefix + _BOOLEAN_CANARY_PAIRS[1][1])
+            if true_b is None or false_b is None:
+                continue
+            if _boolean_oracle_direction(true_b, false_b) != direction:
+                continue
+            if len(_boolean_content_diffs(baseline, true_b)) > len(
+                    _boolean_content_diffs(baseline, false_b)):
+                continue
+            return True
+    except Exception as exc:  # noqa: BLE001 — a canary must never raise
+        logger.debug("Boolean SQLi canary failed",
+                     parameter=param.get("name"), error=str(exc))
+    return False
 
 
 async def _run_blind_canary_probe(
@@ -733,6 +912,17 @@ def _select_attack_types_for_params(
         ptype = _classify_param(pname, pval)
         for at in _PARAM_ATTACK_MAP.get(ptype, []):
             candidate_types.add(at)
+
+    # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
+    # A body param named `id` holding an opaque seed string classifies as
+    # numeric_id (or string) — neither maps to nosql — yet that value is exactly
+    # what an Express/Mongo handler feeds into its query filter (Juice Shop's
+    # `PATCH /rest/products/reviews` does `{ _id: req.body.id }`). The location
+    # is the structural signal; the value label is not.
+    if any(
+        p.get("location") == "body" for p in (target.params or [])
+    ):
+        candidate_types.add("nosql")
 
     # State-changing methods are candidates for csrf and business_logic, but
     # the LLM planner decides whether they're worth running based on the actual
@@ -921,6 +1111,22 @@ class Coordinator:
     @classmethod
     def registered_types(cls) -> List[str]:
         return list(cls._registry.keys())
+
+    @classmethod
+    def _instantiate_agent(cls, attack_type: str, target: "CheckTarget") -> "VulnAgent":
+        """Build an agent, injecting the scan's proxy port where the agent needs it.
+
+        Agents that drive a browser through the MITM proxy (XSS confirmation)
+        declare ``accepts_proxy_port``. Passing the live listener's port is what
+        makes browser confirmation work on a non-default ``--proxy-port``;
+        otherwise Playwright dials :8080 and every confirmation fails with
+        ERR_PROXY_CONNECTION_FAILED.
+        """
+        agent_class = cls._registry[attack_type]
+        if getattr(agent_class, "accepts_proxy_port", False):
+            port = int(getattr(target, "proxy_port", 8080) or 8080)
+            return agent_class(proxy_port=port)
+        return agent_class()
 
     # Ceiling used only when budget_seconds is not passed in and the caller gives
     # no budget_ceiling (the operator's "Scan Budget per Endpoint" setting).
@@ -1120,6 +1326,12 @@ class Coordinator:
             titles = [f.title for f in (agent_raw.get(agent.attack_type) or [])
                       if getattr(f, "title", "")]
             obs = list(getattr(agent, "observations", []) or [])
+            probes_sent = int(getattr(agent, "probe_count", 0) or 0)
+            # A self-gated agent sent nothing and observed nothing: it did not
+            # examine its class on this endpoint, so recording "no_issue_found"
+            # would overstate coverage. Leave the ledger entry absent.
+            if not titles and not obs and probes_sent == 0:
+                continue
             blockers = [f"{o.kind}: {str(getattr(o, 'signal', '') or '')[:80]}"
                         for o in obs
                         if getattr(o, "kind", "") in ("waf_block", "rate_limit",
@@ -1127,7 +1339,8 @@ class Coordinator:
             try:
                 coverage_ledger.record_scan_outcome(
                     target.method, _host, _path, _operation, agent.attack_type,
-                    findings=titles, probe_count=len(obs), blockers=blockers)
+                    findings=titles, probe_count=max(len(obs), probes_sent),
+                    blockers=blockers)
             except Exception as exc:  # one bad entry never skips the others
                 logger.warning("Coverage entry skipped", url=target.url,
                                attack_type=agent.attack_type, error=str(exc))
@@ -1244,16 +1457,27 @@ class Coordinator:
         # Run canary probes in parallel for all (attack_type, param) combos
         # that have a canary payload defined.  Collect signal map.
         signal_map: Dict[str, List[str]] = {}   # attack_type → param names with signal
+        baseline_error_types: List[str] = []
         if candidate_types and (target.params or []):
-            canary_combos = [
-                (param, at)
-                for at in candidate_types
-                if at in _CANARY_PAYLOADS
-                for param in (target.params or [])
-                if param.get("name", "").lower() not in _AUTH_TOKEN_PARAMS
-            ]
+            canary_combos = _build_canary_combos(candidate_types, target.params)
             if canary_combos:
                 canary_baseline_text = await cls._fetch_canary_baseline(client, target)
+                # A database/template error already present in the ORIGINAL
+                # response is the strongest possible injection hint: the page
+                # is talking to an interpreter right now. It is deliberately
+                # NOT a finding (the error is not ours), but it must reach the
+                # planner as a dispatch signal — the old canary gate treated
+                # "pattern present in baseline" as "no signal" and let the
+                # planner skip the injection agents on exactly the endpoint
+                # most likely to be injectable. Confirmation stays protected by
+                # the agents' baseline attribution.
+                baseline_error_types = [
+                    at for at in ("sqli", "ssti", "nosql", "xxe")
+                    if at in candidate_types
+                    and (pattern := _SIGNAL_PATTERNS.get(at)) is not None
+                    and canary_baseline_text
+                    and pattern.search(canary_baseline_text)
+                ]
                 canary_tasks = [
                     _run_canary_probe(client, target, param, at, canary_baseline_text)
                     for param, at in canary_combos
@@ -1262,6 +1486,24 @@ class Coordinator:
                 for (param, at), hit in zip(canary_combos, canary_results):
                     if hit is True:
                         signal_map.setdefault(at, []).append(param.get("name", ""))
+
+        # ── Boolean SQLi canary ──────────────────────────────────────────────
+        # The quote canary only fires on an echoed database error; a
+        # boolean-blind endpoint (Juice Shop's JSON search) never echoes one.
+        # One cheap differential pass on the first param gives the planner a
+        # real signal instead of "sqli: no signal" for the most common blind
+        # SQLi shape. The agent still proves the finding.
+        if "sqli" in candidate_types and "sqli" not in signal_map:
+            _bool_param = next(
+                (p for p in (target.params or [])
+                 if p.get("name", "").lower() not in _AUTH_TOKEN_PARAMS),
+                None,
+            )
+            if _bool_param is not None and await _run_boolean_sqli_canary(
+                    client, target, _bool_param):
+                signal_map.setdefault("sqli", []).append(_bool_param.get("name", ""))
+                logger.info("Boolean SQLi canary signal",
+                            parameter=_bool_param.get("name"))
 
         # ── Blind canaries: a signal path for classes the echo canary cannot see ──
         # A blind vuln (SQLi/CMDi time-based, SSRF/XXE out-of-band) produces NO
@@ -1308,6 +1550,21 @@ class Coordinator:
             signal_lines.append(f"  {at}: (no canary — always run if relevant)")
         canary_summary = "\n".join(signal_lines) if signal_lines else "(no canary probes sent)"
 
+        if baseline_error_types:
+            # Dispatch hint only — never a finding by itself.
+            for at in baseline_error_types:
+                if "(baseline error)" not in signal_map.setdefault(at, []):
+                    signal_map[at].append("(baseline error)")
+            canary_summary += (
+                "\n\nThe ORIGINAL response already contains "
+                f"{', '.join(baseline_error_types)} error signature(s): the "
+                "endpoint is probably injectable. Agents must attribute the "
+                "error to their own probe — a baseline error alone is not a finding."
+            )
+            logger.info("Baseline response carries an interpreter error — treating as "
+                        "injection dispatch signal", url=target.url,
+                        attack_types=baseline_error_types)
+
         # ── Probe-diff pass (opt-in) ──────────────────────────────────────────
         # Deeper than the single-payload canary: send break/repair PAIRS per
         # param and diff the responses, then let the LLM read the transformation
@@ -1315,7 +1572,7 @@ class Coordinator:
         # high-prior targeting hint. Degrades to a no-op on any failure.
         if probe_diff and (target.params or []):
             probe_summary = await cls._run_probe_diff_pass(
-                target, client, model_id, signal_map
+                target, client, model_id, signal_map, use_llm_planner=use_llm_planner
             )
             if probe_summary:
                 canary_summary += "\n\nProbe-diff transformation analysis:\n" + probe_summary
@@ -1504,7 +1761,7 @@ class Coordinator:
                 logger.warning("Param-mining pass failed", url=target.url, error=str(exc))
 
         agents = [
-            cls._registry[t]()
+            cls._instantiate_agent(t, target)
             for t in selected_types
             if t in cls._registry
         ]
@@ -1669,13 +1926,22 @@ class Coordinator:
                             auth_headers=target.headers,
                         )
                     if not found:
-                        session_intelligence.record_scan_complete(
-                            host=_host, path=_path,
-                            attack_type=agent.attack_type,
-                            found=False,
-                            operation=_operation,
-                            auth_headers=target.headers,
-                        )
+                        # A self-gated agent (zero probes sent — e.g. the open
+                        # redirect agent on an endpoint with no redirect-carrying
+                        # param) has NOT tested its class here. Recording that as
+                        # a miss lets two irrelevant endpoints mark the class
+                        # "consistently ineffective" host-wide and suppress it on
+                        # the one endpoint where it is the real vulnerability
+                        # (observed: /redirect skipped as safe after two JSON API
+                        # scans in which open_redirect never sent a request).
+                        if _should_record_miss(agent):
+                            session_intelligence.record_scan_complete(
+                                host=_host, path=_path,
+                                attack_type=agent.attack_type,
+                                found=False,
+                                operation=_operation,
+                                auth_headers=target.headers,
+                            )
 
                     # Collect observations the agent recorded during its run
                     for obs in getattr(agent, "observations", []):
@@ -1861,7 +2127,7 @@ class Coordinator:
         """Run a bounded second batch of agents (the replan-implied types) on the
         same target, validate, and fold results into the running confirmed/review/
         collected sets. Returns the newly-confirmed findings."""
-        agents = [cls._registry[t]() for t in attack_types if t in cls._registry]
+        agents = [cls._instantiate_agent(t, target) for t in attack_types if t in cls._registry]
         if not agents:
             return []
         if getattr(target, "host_intel", None) is None:
@@ -2063,18 +2329,26 @@ class Coordinator:
         client: "httpx.AsyncClient",
         model_id: Optional[str],
         signal_map: Dict[str, List[str]],
+        use_llm_planner: bool = True,
     ) -> str:
         """
         Run break/repair probe pairs on each injectable param, classify any
-        divergence via the LLM, and fold the resulting injection-class
-        hypotheses into ``signal_map`` (so agents get dispatched) while
-        returning an LLM-readable summary for the planner prompt.
+        divergence, and fold the resulting injection-class hypotheses into
+        ``signal_map`` (so agents get dispatched) while returning an
+        LLM-readable summary for the planner prompt.
+
+        Classification is deterministic-first: a signature carrying direct
+        evidence (database error, template error, arithmetic evaluation) is
+        mapped by code and never sent to the LLM. Only ambiguous divergences
+        fall back to the LLM classifier, and only when the planner is enabled
+        (``use_llm_planner``) — with AI off the pass still produces actionable
+        signals instead of being a no-op.
 
         Reuses the coordinator's proxy-routed client. Fully defensive — any
         failure yields an empty summary and leaves signal_map untouched.
         """
         from dast.agents.probe_diff import run_probe_pairs
-        from dast.ai.probe_classifier import classify
+        from dast.ai.probe_classifier import classify, classify_deterministic
 
         probe_params = [
             p for p in (target.params or [])
@@ -2096,8 +2370,13 @@ class Coordinator:
             if signature is None or not signature.has_signal:
                 continue
 
-            # classify() makes a blocking LLM call — keep it off the event loop.
-            verdict = await asyncio.to_thread(classify, signature, model_id=model_id)
+            # Deterministic-first: direct evidence in the signature is mapped
+            # by code and never sent to the LLM. Only an ambiguous divergence
+            # needs the classifier — and only when the planner is enabled.
+            verdict = classify_deterministic(signature)
+            if not verdict.has_hypothesis and use_llm_planner:
+                # classify() makes a blocking LLM call — keep it off the event loop.
+                verdict = await asyncio.to_thread(classify, signature, model_id=model_id)
             pname = param.get("name", "")
             if verdict.has_hypothesis:
                 summary_lines.append(

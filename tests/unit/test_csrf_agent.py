@@ -82,6 +82,9 @@ async def test_tokenless_cookie_auth_no_samesite_flags_csrf():
     assert findings[0].attack_type == "csrf"
     assert findings[0].cwe == "CWE-352"
     assert "SameSite" in findings[0].title
+    # Every precondition was proven deterministically, so this must not depend
+    # on the LLM validator (which is unavailable in no-AI mode).
+    assert findings[0].bypass_validation is True
 
 
 # ── Check 4: negative — no cookie (header/bearer auth) is not CSRF ───────────

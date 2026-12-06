@@ -666,3 +666,17 @@ class TestSeedTaintMarkers:
         )
         async with httpx.AsyncClient() as client:
             assert await seed_taint_markers(target, client, None) == 0
+
+
+# ── CheckTarget.path convenience property ───────────────────────────────────
+
+def test_check_target_path_property():
+    """Agents log/dedup by endpoint path; the adapter target exposes it even
+    though only ``url`` is stored."""
+    target = CheckTarget(method="GET", url="https://app.test/a/b?x=1",
+                         headers={}, body=None, params=[])
+    assert target.path == "/a/b"
+
+    root = CheckTarget(method="GET", url="https://app.test",
+                       headers={}, body=None, params=[])
+    assert root.path == "/"

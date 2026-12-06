@@ -12,7 +12,9 @@ rules:
       require authentication.
     match:
       response_status_regex: '^(200|204)$'
-      request_header_absent: cookie
+      # ALL of these must be absent: a Bearer-token/API-key API is authenticated
+      # even when it carries no cookie, and flagging it would be a false positive.
+      request_header_absent: [cookie, authorization, x-api-key]
     conditions:
       one_per_host: true
       exclude_path_regex: '(?i)(login|signin|sign_up|signup|register|health|status|ping|favicon|robots\.txt|sitemap|\.js$|\.css$|\.png$|\.jpg$|\.svg$|\.woff|\.ico$|/assets/|/static/|/public/)'

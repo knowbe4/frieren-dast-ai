@@ -113,7 +113,24 @@ class SstiAgent(VulnAgent):
         known_engines: List[str] = []
         discovery_ctx = target.discovery_context
         if discovery_ctx:
-            tech_lower = " ".join(str(t) for t in (discovery_ctx.technologies or [])).lower()
+            # DiscoveryContext carries a structured TechStack, not a flat
+            # ``technologies`` list. Flatten the fields the engine heuristic
+            # cares about; unknown/empty context simply yields no hint. Also
+            # accept a legacy/flat ``technologies`` sequence so duck-typed
+            # contexts (and older callers) keep working.
+            tech_bits: List[str] = [
+                str(t) for t in (getattr(discovery_ctx, "technologies", None) or [])
+            ]
+            tech_stack = getattr(discovery_ctx, "tech_stack", None)
+            if tech_stack is not None:
+                for attr in ("framework", "language", "server", "template_engine", "cms"):
+                    value = getattr(tech_stack, attr, None)
+                    if value:
+                        tech_bits.append(str(value))
+                for attr in ("database_hints", "orm_hints", "waf_hints"):
+                    tech_bits.extend(str(v) for v in (getattr(tech_stack, attr, None) or []))
+                tech_bits.extend(str(v) for v in (getattr(tech_stack, "extra", None) or {}).values())
+            tech_lower = " ".join(tech_bits).lower()
             if "jinja" in tech_lower or "flask" in tech_lower or "django" in tech_lower:
                 known_engines.append("jinja2")
             if "twig" in tech_lower or "symfony" in tech_lower or "laravel" in tech_lower:

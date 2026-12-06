@@ -423,6 +423,71 @@ async def test_boolean_blind_ignores_unstable_pages():
 
 
 @pytest.mark.asyncio
+async def test_boolean_blind_unanchored_context_breakout_confirms():
+    """Juice Shop-style ``LIKE '%q%'`` context: the tautology does NOT render the
+    clean page (it returns all rows), so the old anchor rejected it. The proof is
+    now a stable differential plus an independent tautology in the same context."""
+    all_rows = "ALL products " + "x" * 200
+    pages = {
+        "__clean__": (200, "apple results " + "a" * 60),
+        "')) AND 2=2-- -": (200, all_rows),
+        "')) AND 2=3-- -": (200, "no results"),
+        "')) AND 3=3-- -": (200, all_rows),
+        "')) AND 3=4-- -": (200, "no results"),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].title == "SQL Injection — Boolean-Based Blind"
+    assert findings[0].bypass_validation is True
+    # Primary pair + reproduction + alternate pair all sent.
+    assert calls.count("')) AND 2=2-- -") == 2
+    assert calls.count("')) AND 3=3-- -") == 1
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_unanchored_rejects_unrelated_second_differential():
+    """A second condition that does not render the same page class proves the
+    first differential was payload-text noise, not a boolean oracle."""
+    pages = {
+        "__clean__": (200, "apple results " + "a" * 60),
+        "')) AND 2=2-- -": (200, "ALL products " + "x" * 200),
+        "')) AND 2=3-- -": (200, "no results"),
+        "')) AND 3=3-- -": (200, "a completely different page " + "y" * 260),
+        "')) AND 3=4-- -": (200, "no results"),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_unanchored_rejects_waf_block_branch():
+    """The false branch being a WAF block page is a block differential, not SQL
+    injection — it must never be confirmed as boolean-blind SQLi."""
+    all_rows = "ALL products " + "x" * 200
+    pages = {
+        "__clean__": (200, "apple results " + "a" * 60),
+        "')) AND 2=2-- -": (200, all_rows),
+        "')) AND 2=3-- -": (403, "Access Denied"),
+        "')) AND 3=3-- -": (200, all_rows),
+        "')) AND 3=4-- -": (403, "Access Denied"),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
 async def test_boolean_blind_ignores_reflection_only_pages():
     """A page that merely echoes input (payloads differ in their echoes) but is
     structurally identical for true/false must NOT be a finding."""

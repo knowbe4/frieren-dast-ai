@@ -164,6 +164,10 @@ async def test_no_planner_dispatches_candidate_types_without_canary_signal():
         url="https://example.com/rest/products/search?q=apple",
         params=[{"name": "q", "location": "query", "value": "apple"}],
     )
+    # The coordinator imports dast.agents lazily (jwt_agent) during dispatch,
+    # which re-registers every real agent — including "sqli". Import the package
+    # first so our stub registered inside _Registry is the one that runs.
+    import dast.agents  # noqa: F401
     with _Registry():
         Coordinator.register(_SqliAgent)
         with patch.object(Coordinator, "_plan", new=plan_mock), \

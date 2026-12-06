@@ -14,7 +14,11 @@ Targets: POST/PUT/PATCH/DELETE requests with form bodies or JSON bodies.
 CSRF on JSON endpoints is real when the server accepts text/plain content-type
 or lacks CORS restrictions.
 
-bypass_validation=False — all findings go through the Red Team validator.
+bypass_validation=True for Check 4 — it fires only when every affirmative
+precondition is proven (ambient cookie auth + no token + no SameSite +
+forged cross-origin request accepted), which is deterministic. Checks 1-3
+still go through the Red Team validator: acceptance alone does not prove
+cross-site exploitability.
 """
 
 from __future__ import annotations
@@ -404,7 +408,7 @@ class CsrfAgent(VulnAgent):
                     parameter="(request)",
                     url=target.url,
                     request_method=target.method,
-                    bypass_validation=False,
+                    bypass_validation=True,
                     raw_request=baseline_req,
                     raw_response=baseline_resp_text,
                     probe_request=probe_req,

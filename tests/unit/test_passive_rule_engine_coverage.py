@@ -16,6 +16,7 @@ from typing import Dict, Optional
 from dast.plugins.passive_scanner import (
     CONDITION_KEYS,
     MATCH_KEYS,
+    PRIMARY_MATCH_KEYS,
     _conditions_match,
     _eval_rule,
     _load_all_rules,
@@ -76,16 +77,29 @@ def test_every_shipped_condition_key_is_supported():
     assert not unknown, f"passive rules use condition keys the engine ignores: {sorted(unknown)}"
 
 
+def test_every_shipped_rule_has_at_least_one_primary_matcher():
+    """Every rule must declare >=1 primary dispatcher key in ``match:`` so it
+    cannot silently become a dead rule using only auxiliary keys."""
+    dead = []
+    for rule in _load_all_rules():
+        match_keys = set((rule.get("match") or {}).keys())
+        if not (match_keys & PRIMARY_MATCH_KEYS):
+            dead.append((rule.get("id", "?"), sorted(match_keys)))
+    assert not dead, f"passive rules with no primary matcher: {dead}"
+
+
 # ── previously-dead keys: behavior ──────────────────────────────────────────
 
 def test_unauthenticated_endpoint_fires_without_credential_headers():
     findings = _run(_entry(), "unauthenticated-endpoint-accessible")
     assert len(findings) == 1
     title, severity, cwe, evidence = findings[0][:4]
+    confirmed = findings[0][8]
     assert title == "Endpoint Accessible Without Authentication"
     assert severity == "medium"
     assert cwe == "CWE-306"
     assert "GET /api/users returned HTTP 200" in evidence
+    assert confirmed is False, "heuristic public-page rule must not auto-confirm without AI"
 
 
 def test_unauthenticated_endpoint_not_reported_for_bearer_token():

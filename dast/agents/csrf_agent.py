@@ -88,6 +88,48 @@ def _find_csrf_headers(target: "CheckTarget") -> List[str]:
     ]
 
 
+# CORS-safelisted ("simple") Content-Types a cross-site HTML <form> can send
+# without triggering a CORS preflight. Non-simple types (e.g. application/json)
+# cannot be forged cross-site unless the server also accepts text/plain.
+_SIMPLE_CONTENT_TYPES = frozenset({
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+})
+
+# Non-ambient auth headers that a browser never attaches automatically on a
+# cross-site request. Must be stripped from Check 4's forged cross-origin probe
+# so a Bearer/API-key endpoint that also happens to carry a tracking/language
+# cookie is not misclassified as cookie-authenticated CSRF.
+_NON_AMBIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
+
+
+def _is_simple_content_type(headers: dict) -> bool:
+    """True when the request has no Content-Type or uses a CORS-safelisted type."""
+    for name, value in (headers or {}).items():
+        if name.lower() == "content-type":
+            media_type = str(value).split(";", 1)[0].strip().lower()
+            return not media_type or media_type in _SIMPLE_CONTENT_TYPES
+    return True
+
+
+def _build_forged_cross_origin_headers(headers: dict) -> dict:
+    """Build headers that faithfully model a cross-site browser <form> POST:
+    strip non-ambient auth headers (Authorization / X-Api-Key), downgrade any
+    non-simple Content-Type (e.g. application/json) to text/plain, and attach
+    forged Origin/Referer."""
+    forged = {
+        k: v for k, v in (headers or {}).items()
+        if k.lower() not in _NON_AMBIENT_AUTH_HEADERS
+    }
+    if not _is_simple_content_type(forged):
+        forged = {k: v for k, v in forged.items() if k.lower() != "content-type"}
+        forged["Content-Type"] = "text/plain"
+    forged["Origin"] = "https://evil.example.com"
+    forged["Referer"] = "https://evil.example.com/attack.html"
+    return forged
+
+
 def _request_carries_cookie_auth(target: "CheckTarget") -> bool:
     """True when the request carries an ambient cookie credential. CSRF is only
     exploitable against cookie-borne authority: a forged cross-site request cannot
@@ -101,11 +143,38 @@ def _request_carries_cookie_auth(target: "CheckTarget") -> bool:
     return bool(shared)
 
 
-def _samesite_protects(resp: "httpx.Response") -> bool:
-    """True when a Set-Cookie in this response marks a cookie SameSite=Strict or
-    Lax — the browser then withholds it on cross-site requests, mitigating CSRF.
-    Best-effort: the session cookie is usually not re-set on a state-changing
-    request, so an unknown SameSite is treated as unprotected (proceed)."""
+_SESSION_COOKIE_RE = re.compile(
+    r"sess|sid|auth|token|jwt|login|account|remember|jsessionid|phpsessid|asp\.net",
+    re.IGNORECASE,
+)
+
+
+def _sent_cookie_names(target: "CheckTarget") -> List[str]:
+    """Extract lowercase cookie names sent in the request's Cookie header."""
+    names: List[str] = []
+    for k, v in (target.headers or {}).items():
+        if k.lower() != "cookie" or not v:
+            continue
+        for part in str(v).split(";"):
+            name = part.split("=", 1)[0].strip().lower()
+            if name:
+                names.append(name)
+    return names
+
+
+def _samesite_protects(resp: "httpx.Response", target: Optional["CheckTarget"] = None) -> bool:
+    """True when either:
+    1. A Set-Cookie in this response marks a cookie SameSite=Strict/Lax, OR
+    2. Earlier Set-Cookie headers captured in ``target.cookie_samesite`` show
+       that the request's session cookie (or every sent cookie with a known
+       SameSite attribute) is SameSite=Strict/Lax.
+
+    Because session cookies are usually set at ``/login`` and not re-emitted on
+    every POST, consulting ``target.cookie_samesite`` avoids false positives on
+    apps that already enforce SameSite at login, while an incidental protected
+    cookie (e.g. ``theme=dark; SameSite=Lax``) cannot mask an unprotected
+    session cookie.
+    """
     try:
         headers = resp.headers
         get_list = getattr(headers, "get_list", None)
@@ -116,9 +185,22 @@ def _samesite_protects(resp: "httpx.Response") -> bool:
             set_cookies = [raw] if raw else []
     except Exception as exc:
         logger.debug("CSRF SameSite parse skipped", error=str(exc))
-        return False
+        set_cookies = []
     for cookie in set_cookies:
         if re.search(r"samesite\s*=\s*(strict|lax)", str(cookie), re.IGNORECASE):
+            return True
+
+    jar_ss = getattr(target, "cookie_samesite", None) if target is not None else None
+    if jar_ss:
+        sent = _sent_cookie_names(target)
+        # If a session-shaped cookie sent on this request is explicitly
+        # SameSite=Strict/Lax, the browser withholds the auth cookie cross-site.
+        for name in sent:
+            if _SESSION_COOKIE_RE.search(name) and jar_ss.get(name) in ("strict", "lax"):
+                return True
+        # Otherwise, if EVERY sent cookie is present in the jar and marked
+        # SameSite=Strict/Lax, no ambient cookie rides cross-site.
+        if sent and all(jar_ss.get(name) in ("strict", "lax") for name in sent):
             return True
     return False
 
@@ -358,33 +440,30 @@ class CsrfAgent(VulnAgent):
 
         # ── Check 4: Tokenless cookie-authenticated state-changing request ──
         # CSRF is exploitable only when a forged cross-site request rides an
-        # ambient cookie credential the browser attaches automatically. So this
-        # fires only when EVERY affirmative precondition holds — never on the mere
-        # fact that a forged Origin header returned 200 (servers do not defend CSRF
-        # by inspecting Origin, so that alone false-positives on protected apps):
+        # ambient cookie credential the browser attaches automatically without a
+        # CORS preflight. So this fires only when EVERY affirmative precondition
+        # holds — never on the mere fact that a forged Origin header returned 200:
+        #   - method is POST (PUT/PATCH/DELETE always require a CORS preflight
+        #     and cannot be sent by an HTML <form>), AND
         #   - no anti-CSRF token in params or headers (checks 1-3 found none), AND
-        #   - the request is authenticated by an ambient cookie (no cookie -> a
-        #     forged request carries no authority -> not exploitable), AND
-        #   - the session cookie is not SameSite=Strict/Lax (else withheld
-        #     cross-site), AND
-        #   - the state-changing request is actually accepted (2xx), AND
-        #   - the server does not validate Origin/Referer. The cross-origin probe
-        #     is used here to RULE OUT Origin/Referer defense (a rejected forged
-        #     Origin proves protection), never as positive evidence.
-        if (not csrf_params and not csrf_headers and not findings
+        #   - the request carries an ambient cookie, AND
+        #   - the session cookie is not SameSite=Strict/Lax, AND
+        #   - the state-changing request is accepted (2xx), AND
+        #   - a faithful cross-site <form> replay (Authorization/X-Api-Key
+        #     stripped, non-simple Content-Type downgraded to text/plain, forged
+        #     Origin/Referer) is STILL accepted.
+        if (target.method == "POST"
+                and not csrf_params and not csrf_headers and not findings
                 and _request_carries_cookie_auth(target)
                 and baseline_status in _SUCCESS_CODES
-                and not _samesite_protects(baseline_resp)):
-            cross_origin_headers = {
-                **target.headers,
-                "Origin": "https://evil.example.com",
-                "Referer": "https://evil.example.com/attack.html",
-            }
+                and not _samesite_protects(baseline_resp, target)):
+            cross_origin_headers = _build_forged_cross_origin_headers(target.headers)
             probe_resp = await _send(
                 client, target.method, target.url, cross_origin_headers, target.body
             )
-            # A forged Origin that is REJECTED (dissimilar/blocked) means the server
-            # enforces Origin/Referer checking -> CSRF-protected -> no finding.
+            # A forged cross-site replay that is REJECTED (401/403/415/dissimilar)
+            # means auth depended on a non-ambient header, strict JSON Content-Type,
+            # or Origin/Referer checking -> CSRF-protected -> no finding.
             if probe_resp is not None and _responses_similar(
                 baseline_status, baseline_len,
                 probe_resp.status_code, len(probe_resp.content),

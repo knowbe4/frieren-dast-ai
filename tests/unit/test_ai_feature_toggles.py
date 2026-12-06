@@ -20,8 +20,10 @@ provider-health cooldown. The tests pin the contract:
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -109,8 +111,51 @@ def test_validator_and_passive_ai_flags_disable_only_their_purpose():
     disabled = purpose_gate.configure_from_scan_config(
         {"llm_validator": False, "passive_ai": False}
     )
-    assert disabled == {"validator", "passive_validate"}
+    assert {"validator", "idor", "idor_cross_session", "bola_verdict", "race_verdict", "response_analyzer"}.issubset(disabled)
+    assert {"passive_validate", "graphql_validate"}.issubset(disabled)
     assert purpose_gate.is_enabled("planner")
+    assert purpose_gate.is_enabled("mutator")
+
+
+def test_planner_switch_also_disables_agent_internal_planning_and_mutation():
+    disabled = purpose_gate.configure_from_scan_config({"llm_planner": False})
+    for p in ("planner", "baseline_classifier", "probe_classifier", "mutator",
+              "payload_gen", "payload_mutation", "bola_hint_probes", "race_gate"):
+        assert p in disabled, f"{p} must be disabled when llm_planner=False"
+    assert purpose_gate.is_enabled("validator")
+    assert purpose_gate.is_enabled("copilot_step")
+
+
+def test_every_llm_purpose_in_codebase_is_classified():
+    """Drift test (Fase 2e): every literal ``purpose="..."`` passed to an LLM
+    caller anywhere under ``dast/`` must be explicitly classified in
+    ``purpose_gate`` (either gated by a scan-config flag or explicitly listed
+    in ``NON_SCAN_PURPOSES``), so a new agent cannot silently leak LLM calls
+    in deterministic mode."""
+    assert purpose_gate.SCAN_PIPELINE_PURPOSES.isdisjoint(purpose_gate.NON_SCAN_PURPOSES)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dast_dir = repo_root / "dast"
+    discovered = set()
+    for py_file in dast_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if (
+                    kw.arg == "purpose"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and kw.value.value
+                ):
+                    discovered.add(kw.value.value)
+
+    unclassified = discovered - purpose_gate.ALL_CLASSIFIED_PURPOSES
+    assert not unclassified, (
+        f"Unclassified LLM purpose(s) in dast/: {sorted(unclassified)}. "
+        "Add each to dast/ai/purpose_gate.py (_FLAG_PURPOSES or NON_SCAN_PURPOSES)."
+    )
 
 
 def test_invoke_raw_rejects_disabled_purpose_before_provider_work(monkeypatch):
@@ -189,8 +234,24 @@ async def test_no_planner_dispatches_candidate_types_without_canary_signal():
 # ── coordinator validator switch ───────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_validator_disabled_holds_findings_for_review_without_llm_call():
-    finding = _finding(attack_type="_validator_off_test", bypass_validation=False)
+async def test_validator_disabled_holds_strong_findings_and_filters_weak_without_llm_call(monkeypatch):
+    strong_finding = _finding(
+        title="SQL Injection (Error-Based)",
+        attack_type="sqli",
+        cwe="CWE-89",
+        raw_response_snippet="You have an error in your SQL syntax near '1'",
+        bypass_validation=False,
+    )
+    weak_finding = _finding(
+        title="Weak Heuristic Signal",
+        attack_type="unknown_future_type",
+        bypass_validation=False,
+    )
+    json_xss_fp = _finding(
+        title="Reflected XSS",
+        attack_type="xss",
+        bypass_validation=False,
+    )
 
     class _HitAgent(VulnAgent):
         name = "Hit"
@@ -198,9 +259,17 @@ async def test_validator_disabled_holds_findings_for_review_without_llm_call():
         description = ""
 
         async def run(self, target, client, collaborator=None):
-            return [finding]
+            return [strong_finding, weak_finding, json_xss_fp]
 
-    validate_mock = AsyncMock(return_value=(True, 0.9, "should not be called"))
+    llm_called = {"n": 0}
+
+    def _must_not_call(*a, **k):
+        llm_called["n"] += 1
+        return {"confirmed": True, "confidence": 0.99}
+
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", _must_not_call)
+
     with _Registry():
         Coordinator.register(_HitAgent)
         with patch.object(Coordinator, "_plan", new=AsyncMock(
@@ -208,16 +277,19 @@ async def test_validator_disabled_holds_findings_for_review_without_llm_call():
              patch("dast.ai.coordinator._run_canary_probe",
                    new=AsyncMock(return_value=False)), \
              patch("dast.scanners.active_checks._send",
-                   new=AsyncMock(return_value=_resp())), \
-             patch("dast.ai.red_team.validate", new=validate_mock):
+                   new=AsyncMock(return_value=_resp())):
             result = await Coordinator.run(
                 _target(), MagicMock(), use_llm_validator=False, budget_seconds=5.0,
             )
 
-    validate_mock.assert_not_awaited()
+    assert llm_called["n"] == 0, "use_llm_validator=False must never invoke the LLM"
+    # Strong pattern (0.80 >= 0.5) is held for human review; weak pattern (0.40)
+    # and deterministic JSON-XSS FP are rejected instead of polluting review.
     assert len(result) == 1
+    assert result[0].title == "SQL Injection (Error-Based)"
     assert result[0].needs_review is True
     assert result[0].ai_validated is False
+    assert result[0].confidence == pytest.approx(0.80)
 
 
 # ── passive scanner switches ───────────────────────────────────────────────

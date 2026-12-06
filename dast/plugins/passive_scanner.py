@@ -582,18 +582,23 @@ def _eval_clickjacking(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Fi
 
 # ── rule dispatcher ────────────────────────────────────────────────────────
 
+# Dispatcher selector keys — every shipped rule MUST declare at least one of
+# these in ``match:`` or _eval_rule() can never invoke an evaluator for it.
+PRIMARY_MATCH_KEYS = frozenset({
+    "cookie_flag_absent", "cors_check", "csp_frame_ancestors_absent",
+    "request_header_present", "response_status_regex",
+    "header_absent", "header_present", "header_value_regex",
+    "header_name_any", "body_regex", "path_regex",
+})
+
 # Every `match:` key the engine understands. Dispatcher selectors plus the
 # auxiliary options read by a specific evaluator. The coverage test compares
 # this against the shipped YAML so a key can never be silently ignored.
-MATCH_KEYS = frozenset({
-    "response_status_regex", "request_header_absent", "request_header_present",
-    "header_absent", "header_present", "header_name", "header_name_any",
-    "header_value_regex", "header_value_not_regex",
+MATCH_KEYS = PRIMARY_MATCH_KEYS | frozenset({
+    "request_header_absent", "header_name", "header_value_not_regex",
     "also_header_name", "also_header_value", "unless_body_regex",
-    "body_regex", "body_regex_case_sensitive", "body_max_scan_bytes",
-    "also_body_regex", "path_regex",
-    "cookie_flag_absent", "cookie_name_regex",
-    "cors_check", "cors_mode", "csp_frame_ancestors_absent",
+    "body_regex_case_sensitive", "body_max_scan_bytes",
+    "also_body_regex", "cookie_name_regex", "cors_mode",
 })
 
 
@@ -984,7 +989,10 @@ class PassiveScannerPlugin(ProxyPlugin):
                 "attack_type": "passive",
                 "rule_id": rule_id,
                 "evidence": evidence,
-                "confirmed": rule_confirmed,
+                # A heuristic rule with confirmed: false (e.g. unauthenticated
+                # endpoint) stays unconfirmed when passive-only, and graduates
+                # to confirmed=True once AI validation explicitly confirms it.
+                "confirmed": True if "ai" in validated_by else rule_confirmed,
                 "validated_by": validated_by,
             }
             # Record WHEN the AI confirmed this finding so the UI can distinguish a

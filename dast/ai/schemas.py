@@ -91,12 +91,78 @@ MUTATOR_SCHEMA: Dict[str, Any] = {
 }
 
 # Red-team exploit validator — dast/ai/red_team.py _SYSTEM / validate()
+# Uses the Closed-Question Judge pattern: the LLM answers 6 factual boolean
+# criteria and Python code computes the final confirmed / needs_review /
+# rejected verdict fail-closed.
 RED_TEAM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "judge_answers": {
+            "type": "object",
+            "description": (
+                "Six factual closed-question answers evaluated strictly against "
+                "the supplied HTTP evidence, headers, and source code."
+            ),
+            "properties": {
+                "payload_reached_sink": {
+                    "type": "boolean",
+                    "description": (
+                        "True if the probe input reached an active interpreter, "
+                        "sink, or authorization boundary (not merely echoed or "
+                        "rejected by input/schema validation)."
+                    ),
+                },
+                "response_context_allows_impact": {
+                    "type": "boolean",
+                    "description": (
+                        "True if HTTP status, Content-Type, and response format "
+                        "actually permit exploitation (e.g. HTML for XSS, "
+                        "executable error/eval/data leak for injection, 2xx for authz)."
+                    ),
+                },
+                "differs_from_clean_or_safe_behavior": {
+                    "type": "boolean",
+                    "description": (
+                        "True if the signal is attributable to the probe rather "
+                        "than baseline noise, public behavior, or generic schema errors."
+                    ),
+                },
+                "no_visible_mitigation": {
+                    "type": "boolean",
+                    "description": (
+                        "True if no visible defense in headers, response, or source "
+                        "code (CSP, escaping, auth guard, SameSite, cast rejection) "
+                        "neutralizes the impact."
+                    ),
+                },
+                "concrete_impact_evidenced": {
+                    "type": "boolean",
+                    "description": (
+                        "True if the evidence demonstrates real security impact "
+                        "(execution, data exposure, authz bypass, hijack) rather "
+                        "than an informational or theoretical hint."
+                    ),
+                },
+                "ambiguous_evidence": {
+                    "type": "boolean",
+                    "description": (
+                        "True if critical evidence is truncated, missing, or "
+                        "contradictory so a human reviewer must verify."
+                    ),
+                },
+            },
+            "required": [
+                "payload_reached_sink",
+                "response_context_allows_impact",
+                "differs_from_clean_or_safe_behavior",
+                "no_visible_mitigation",
+                "concrete_impact_evidenced",
+                "ambiguous_evidence",
+            ],
+        },
         "confirmed": {
             "type": "boolean",
-            "description": "True only with unambiguous evidence of real exploitation impact.",
+            "description": "Advisory summary (final decision is computed by code from judge_answers).",
         },
         "confidence": {
             "type": "number",
@@ -106,14 +172,14 @@ RED_TEAM_SCHEMA: Dict[str, Any] = {
         },
         "exploit_scenario": {
             "type": "string",
-            "description": "One sentence: how an attacker would exploit this.",
+            "description": "One sentence: concise security impact scenario if criteria hold, else empty.",
         },
         "reasoning": {
             "type": "string",
-            "description": "One sentence: why confirmed or rejected, referencing code if relevant.",
+            "description": "One sentence: why the evidence satisfies or fails the criteria, referencing code if relevant.",
         },
     },
-    "required": ["confirmed", "confidence", "exploit_scenario", "reasoning"],
+    "required": ["judge_answers", "confirmed", "confidence", "exploit_scenario", "reasoning"],
 }
 
 # external report parser — dast/triage/parser.py _llm_enrich()

@@ -175,6 +175,10 @@ class ProxyRunner:
     async def run(self) -> None:
         import os
         from dast.ai import bedrock_client as _bc
+        from dast.scanners import active_checks as _ac
+        # Register our own local listener ports so active probes and redirects
+        # can never target Frieren's dashboard API or proxy control plane.
+        _ac.register_local_reserved_ports(self._dashboard_port, self._proxy_port)
         # Set the active model so all LLM calls (planner, validator, mutator) use it
         if self._ai_model_id:
             _bc.set_active_model(self._ai_model_id)

@@ -732,6 +732,41 @@ class TestAiValidateFindingFailsClosed:
             assert f.get("validated_by") == ["passive"]
             assert "validated_at" not in f
 
+    @pytest.mark.asyncio
+    async def test_on_entry_graduates_unconfirmed_rule_when_ai_confirms(self, monkeypatch):
+        """A heuristic rule with confirmed=false stays unconfirmed in passive-only
+        mode, and graduates to confirmed=true once AI validation confirms it."""
+        from dast.plugins import passive_scanner
+        from dast.plugins.passive_scanner import PassiveScannerPlugin
+        from dast.proxy.session_store import SessionStore
+
+        # Manual mode: rule fires but remains confirmed=False.
+        store_manual = SessionStore()
+        eid1 = store_manual.new_entry("GET", "https://example.com/api/admin-users", {}, None)
+        store_manual.complete_entry(eid1, 200, {"content-type": "application/json"}, b'[{"email":"a@b.c"}]', 5.0)
+        entry1 = store_manual.get_entry(eid1)
+        await PassiveScannerPlugin().on_entry(entry1, store_manual)
+        unauth1 = [f for f in entry1.findings if f.get("rule_id") == "unauthenticated-endpoint-accessible"]
+        assert len(unauth1) == 1
+        assert unauth1[0]["confirmed"] is False
+        assert unauth1[0]["validated_by"] == ["passive"]
+
+        # AI mode with explicit confirmation: graduates to confirmed=True.
+        async def _confirm(*a, **k):
+            return True, "exposes user emails without auth"
+        monkeypatch.setattr(passive_scanner, "_ai_validate_finding", _confirm)
+
+        store_ai = SessionStore()
+        store_ai.ai_mode = True
+        eid2 = store_ai.new_entry("GET", "https://example.com/api/admin-users", {}, None)
+        store_ai.complete_entry(eid2, 200, {"content-type": "application/json"}, b'[{"email":"a@b.c"}]', 5.0)
+        entry2 = store_ai.get_entry(eid2)
+        await PassiveScannerPlugin().on_entry(entry2, store_ai)
+        unauth2 = [f for f in entry2.findings if f.get("rule_id") == "unauthenticated-endpoint-accessible"]
+        assert len(unauth2) == 1
+        assert unauth2[0]["confirmed"] is True
+        assert unauth2[0]["validated_by"] == ["passive", "ai"]
+
 
 class TestPassiveDedupAndSyntheticTraffic:
     """Seen on a live SPA scan: one wildcard-CORS host produced 23 identical

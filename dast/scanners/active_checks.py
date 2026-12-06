@@ -106,6 +106,11 @@ class CheckTarget:
     # the confirmation browser through the same MITM proxy (and therefore the same
     # captured session); a hardcoded 8080 breaks every non-default listener.
     proxy_port: int = 8080
+    # Lowercase cookie name -> observed SameSite attribute ("strict"|"lax"|"none")
+    # captured from earlier Set-Cookie headers in the session jar. Lets CsrfAgent
+    # know when the session cookie set at /login already enforces SameSite even
+    # though the POST response does not re-emit Set-Cookie.
+    cookie_samesite: Optional[Dict[str, str]] = None
 
     @property
     def path(self) -> str:
@@ -139,12 +144,68 @@ def _fmt_http_pair(resp: httpx.Response, max_body: int = 4000) -> tuple[str, str
 
 # ── httpx client factory ───────────────────────────────────────────────────
 
+# ── Anti-self-targeting guard ──────────────────────────────────────────────
+# Prevent active probes (or 3xx redirects followed by a client) from ever
+# hitting Frieren's own dashboard API or proxy listener ports on loopback.
+# Legitimate local targets on other ports (e.g. Juice Shop :3000, DVWA :8081,
+# VAmPI :5001) remain completely unaffected.
+_RESERVED_LOCAL_PORTS: set[int] = set()
+_LOOPBACK_HOSTS = frozenset({"localhost", "::1", "0.0.0.0"})
+
+
+class _SelfTargetingBlockedError(RuntimeError):
+    """Raised by the httpx request hook when a request targets Frieren's own local ports."""
+
+
+def register_local_reserved_ports(*ports: Optional[int]) -> None:
+    """Register local listener ports (dashboard, proxy) that probes must never target."""
+    for port in ports:
+        if port is not None and int(port) > 0:
+            _RESERVED_LOCAL_PORTS.add(int(port))
+
+
+def reset_local_reserved_ports() -> None:
+    """Clear registered reserved ports (tests)."""
+    _RESERVED_LOCAL_PORTS.clear()
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    h = (hostname or "").strip().lower().strip("[]")
+    return h in _LOOPBACK_HOSTS or h.startswith("127.")
+
+
+def is_self_targeting_url(url: str) -> bool:
+    """True when ``url`` points to loopback on one of Frieren's reserved local ports."""
+    if not _RESERVED_LOCAL_PORTS or not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    if not _is_loopback_host(host):
+        return False
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return port in _RESERVED_LOCAL_PORTS
+
+
+async def _guard_self_targeting_request(request: httpx.Request) -> None:
+    """httpx request hook: blocks direct or redirected requests to Frieren's own ports."""
+    if is_self_targeting_url(str(request.url)):
+        raise _SelfTargetingBlockedError(
+            f"Blocked self-targeting request to reserved local port: {request.url}"
+        )
+
+
 def _client(proxy_url: Optional[str] = None, timeout: float = 10.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
         timeout=httpx.Timeout(timeout),
         verify=False,
         proxy=proxy_url or None,
+        event_hooks={"request": [_guard_self_targeting_request]},
     )
 
 
@@ -770,6 +831,12 @@ async def _send(
 ) -> "Optional[httpx.Response]":
     from urllib.parse import urlparse as _up
     hostname = _up(url).hostname or url
+
+    # Deterministic self-targeting boundary: never allow a probe to hit
+    # Frieren's own dashboard API or proxy listener ports on loopback.
+    if is_self_targeting_url(url):
+        logger.warning("Blocked self-targeting probe", url=url)
+        return None
 
     # Circuit breaker: once a host is confirmed unreachable, stop probing it —
     # every further request would just fail and flood the history.

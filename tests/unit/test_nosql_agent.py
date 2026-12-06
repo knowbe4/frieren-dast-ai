@@ -195,3 +195,51 @@ async def test_query_operator_injection_detects_error(monkeypatch):
 
     assert len(findings) == 1
     assert findings[0].parameter == "q"
+
+
+@pytest.mark.asyncio
+async def test_soft_parse_or_cast_errors_do_not_bypass_validation(monkeypatch):
+    """Generic JSON.parse 'Unexpected token' or Mongoose schema CastError (which
+    often means the schema safely REJECTED the operator object) must NOT
+    auto-confirm with bypass_validation=True."""
+    monkeypatch.setattr(
+        "dast.agents.nosql_agent.get_payloads",
+        lambda category, group: (['{"$ne": null}'] if group == "mongodb_operator" else []),
+    )
+    target = _target()
+
+    for err_body in (
+        "SyntaxError: Unexpected token o in JSON at position 1",
+        'CastError: Cast to string failed for value "{ \'$ne\': null }" at path "username"',
+    ):
+        async def fake_send(client, method, url, headers, body, payload=None, _b=err_body):
+            if body and "$ne" in body:
+                return _resp(400, _b)
+            return _resp(200, '{"ok": true}')
+
+        with patch("dast.agents.nosql_agent._send", side_effect=fake_send):
+            findings = await NosqlAgent().run(target, MagicMock())
+
+        assert len(findings) == 1
+        assert findings[0].bypass_validation is False
+
+
+@pytest.mark.asyncio
+async def test_generic_n_counter_does_not_confirm_operator_injection(monkeypatch):
+    """A single-letter JSON key like 'n' growing between requests must not
+    trigger the deterministic multi-document write oracle."""
+    monkeypatch.setattr(
+        "dast.agents.nosql_agent.get_payloads",
+        lambda category, group: (['{"$ne": null}'] if group == "mongodb_operator" else []),
+    )
+    target = _target()
+    calls = {"i": 0}
+
+    async def fake_send(client, method, url, headers, body, payload=None):
+        calls["i"] += 1
+        return _resp(200, json.dumps({"n": calls["i"]}))
+
+    with patch("dast.agents.nosql_agent._send", side_effect=fake_send):
+        findings = await NosqlAgent().run(target, MagicMock())
+
+    assert findings == []

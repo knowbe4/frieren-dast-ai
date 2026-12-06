@@ -424,18 +424,25 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None):
     named_sessions = store.get_named_sessions() if store is not None else []
 
     target_headers = dict(entry.request_headers)
-    # Refresh the CSRF token on state-changing probes from the live cookie jar. A
-    # CSRF-protected SPA 403s every POST/PUT/PATCH/DELETE without a current X-CSRF-Token,
-    # and the captured header (if any) is usually stale or absent (e.g. a GET entry probed
-    # as a write), so active write-endpoint testing is dead on arrival without this.
-    if store is not None and entry.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+    cookie_samesite: dict[str, str] = {}
+    if store is not None:
         try:
-            from urllib.parse import urlparse as _urlparse_csrf
-            from dast.proxy.auth_headers import inject_csrf
-            _jar = store.get_cookies_for_host(_urlparse_csrf(entry.url).hostname or "") or []
-            inject_csrf(target_headers, _jar, refresh=True)
+            from urllib.parse import urlparse as _urlparse_jar
+            _host_jar = store.get_cookies_for_host(_urlparse_jar(entry.url).hostname or "") or []
+            for _c in _host_jar:
+                _cname = str(_c.get("name", "")).strip().lower()
+                _ss = str(_c.get("sameSite", "")).strip().lower()
+                if _cname and _ss in ("strict", "lax", "none"):
+                    cookie_samesite[_cname] = _ss
+            # Refresh the CSRF token on state-changing probes from the live cookie jar. A
+            # CSRF-protected SPA 403s every POST/PUT/PATCH/DELETE without a current X-CSRF-Token,
+            # and the captured header (if any) is usually stale or absent (e.g. a GET entry probed
+            # as a write), so active write-endpoint testing is dead on arrival without this.
+            if entry.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                from dast.proxy.auth_headers import inject_csrf
+                inject_csrf(target_headers, _host_jar, refresh=True)
         except Exception as exc:
-            logger.debug("CSRF refresh for target headers failed", url=entry.url, error=str(exc))
+            logger.debug("Cookie jar inspection / CSRF refresh failed", url=entry.url, error=str(exc))
 
     return CheckTarget(
         method=entry.method,
@@ -453,4 +460,5 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None):
         named_sessions=named_sessions if named_sessions else None,
         focus_attack_types=list(getattr(entry, "focus_attack_types", None) or []) or None,
         only_attack_types=list(getattr(entry, "only_attack_types", None) or []) or None,
+        cookie_samesite=cookie_samesite or None,
     )

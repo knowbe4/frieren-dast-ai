@@ -30,24 +30,43 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_NOSQL_ERROR_RE = re.compile(
-    r"(\$where|operator.*not.*allowed|cast.*failed|bson.*error|"
-    r"MongoError|BSONTypeError|CastError|ValidationError.*path|"
+# Unambiguous Mongo/NoSQL engine errors — safe for deterministic confirmation
+# (bypass_validation=True) when absent from the clean baseline.
+_DETERMINISTIC_NOSQL_ERROR_RE = re.compile(
+    r"(\$where|operator.*not.*allowed|bson.*error|"
+    r"MongoError|BSONTypeError|"
     r"Cannot use.*\$.*operator|unknown operator|"
     r"E11000|OperationFailure|WriteConflict|"
-    r"unexpected token|SyntaxError.*javascript)",
+    r"SyntaxError.*javascript)",
+    re.I,
+)
+
+# Softer errors that can come from safe schema validation (Mongoose CastError /
+# ValidationError rejecting an injected object) or ordinary JSON.parse() errors
+# ("Unexpected token"). Still surfaced as candidates, but MUST go through the
+# Red Team validator rather than auto-confirming.
+_SOFT_NOSQL_ERROR_RE = re.compile(
+    r"(cast.*failed|CastError|ValidationError.*path|unexpected token)",
+    re.I,
+)
+
+_NOSQL_ERROR_RE = re.compile(
+    _DETERMINISTIC_NOSQL_ERROR_RE.pattern + "|" + _SOFT_NOSQL_ERROR_RE.pattern,
     re.I,
 )
 
 _JSON_ARRAY_RE = re.compile(r'^\s*\[')
 
-# Numeric fields that report how many documents a write/update matched or
-# modified. A scalar filter touches one document; an injected operator object
-# touches many — a deterministic operator-injection oracle (Juice Shop's
-# ``PATCH /rest/products/reviews`` returns ``{"modified": 29, ...}``).
+# Explicit database write-result fields that report how many documents an
+# update/delete matched or modified. A scalar filter touches one document; an
+# injected operator object touches many — a deterministic operator-injection
+# oracle (Juice Shop's ``PATCH /rest/products/reviews`` returns
+# ``{"modified": 29, ...}``). Generic keys like single-letter ``n`` or
+# arbitrary list fields are deliberately excluded to avoid false positives on
+# unrelated counters/pagination.
 _AFFECTED_COUNT_KEYS = (
     "modified", "nModified", "modifiedCount", "deletedCount",
-    "matchedCount", "insertedCount", "upsertedCount", "n",
+    "matchedCount", "insertedCount", "upsertedCount",
 )
 
 
@@ -64,10 +83,6 @@ def _affected_count(body: str) -> Optional[int]:
         if isinstance(val, bool) or not isinstance(val, int):
             continue
         return val
-    for key in ("original", "updated"):
-        val = data.get(key)
-        if isinstance(val, list):
-            return len(val)
     return None
 
 
@@ -172,6 +187,7 @@ class NosqlAgent(VulnAgent):
                     baseline_count, baseline_len,
                     baseline_affected=baseline_affected,
                     baseline_has_error=baseline_has_error,
+                    is_operator_payload=True,
                 )
                 if finding:
                     findings.append(finding)
@@ -186,6 +202,7 @@ class NosqlAgent(VulnAgent):
                     baseline_count, baseline_len,
                     baseline_affected=baseline_affected,
                     baseline_has_error=baseline_has_error,
+                    is_operator_payload=False,
                 )
                 if finding:
                     findings.append(finding)
@@ -220,6 +237,7 @@ class NosqlAgent(VulnAgent):
             resp, target, param_name, payload, baseline_count, baseline_len,
             baseline_affected=baseline_affected,
             baseline_has_error=baseline_has_error,
+            is_operator_payload=True,
         )
 
     async def _probe_query(
@@ -228,6 +246,7 @@ class NosqlAgent(VulnAgent):
         baseline_count: int, baseline_len: int,
         baseline_affected: Optional[int] = None,
         baseline_has_error: bool = False,
+        is_operator_payload: bool = False,
     ) -> Optional[AgentFinding]:
         resp = await _send(client, target.method, url, target.headers, target.body, payload=payload)
         if not resp:
@@ -237,6 +256,7 @@ class NosqlAgent(VulnAgent):
             resp, target, param_name, payload, baseline_count, baseline_len,
             baseline_affected=baseline_affected,
             baseline_has_error=baseline_has_error,
+            is_operator_payload=is_operator_payload,
         )
 
     def _check_response(
@@ -244,6 +264,7 @@ class NosqlAgent(VulnAgent):
         param_name: str, payload: str, baseline_count: int, baseline_len: int,
         baseline_affected: Optional[int] = None,
         baseline_has_error: bool = False,
+        is_operator_payload: bool = False,
     ) -> Optional[AgentFinding]:
         full = resp.text
         body = full[:8000]
@@ -251,8 +272,9 @@ class NosqlAgent(VulnAgent):
         # Deterministic oracle: replacing a scalar filter with an operator object
         # makes a single-document write affect many documents. Baseline scalar id
         # -> {"modified": 1}; operator id -> {"modified": 29}. The ONLY change is
-        # the value type, so this cannot be page churn.
-        resp_affected = _affected_count(full)
+        # the value type, so this cannot be page churn. Gated strictly to
+        # operator payloads so unrelated query probes cannot trigger it.
+        resp_affected = _affected_count(full) if is_operator_payload else None
         if (
             baseline_affected is not None
             and resp_affected is not None
@@ -288,8 +310,12 @@ class NosqlAgent(VulnAgent):
             )
 
         # Check for NoSQL error disclosure — only when the clean baseline does
-        # not already carry the same signature (baseline attribution).
-        error_match = _NOSQL_ERROR_RE.search(body)
+        # not already carry the same signature (baseline attribution). Only
+        # unambiguous engine errors bypass validation; soft errors such as
+        # Mongoose CastError (schema rejecting an operator) or generic
+        # JSON.parse "Unexpected token" must go through the red-team validator.
+        det_error_match = _DETERMINISTIC_NOSQL_ERROR_RE.search(body)
+        error_match = det_error_match or _SOFT_NOSQL_ERROR_RE.search(body)
         if error_match and not baseline_has_error:
             raw_req, raw_resp = _fmt_http_pair(resp)
             log_event("agent", "finding",
@@ -312,7 +338,7 @@ class NosqlAgent(VulnAgent):
                 parameter=param_name,
                 url=target.url,
                 request_method=target.method,
-                bypass_validation=True,
+                bypass_validation=bool(det_error_match),
                 raw_request=raw_req,
                 raw_response=raw_resp[:2000],
             )

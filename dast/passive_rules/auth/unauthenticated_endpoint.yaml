@@ -21,4 +21,8 @@ rules:
       exclude_content_type_regex: '(?i)(image/|font/|text/css|application/javascript)'
     evidence_template: >-
       {method} {path} returned HTTP {status} with no authentication (Content-Type: {content_type})
+    # Heuristic signal: public pages legitimately return 200 without auth.
+    # Must stay unconfirmed unless AI validation (or a human) confirms sensitive
+    # data/functionality is exposed.
+    confirmed: false
     needs_ai_validation: true

@@ -15,18 +15,76 @@ scan keep working exactly as before.
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, FrozenSet, Optional, Set, Tuple
 
 # scan-config flag -> LLM purposes it disables when false.
+# Every scan-pipeline purpose must be classified here so disabling AI features
+# in Scan Settings truly stops agent-internal LLM calls too (A10), not only the
+# top-level coordinator planner/validator.
 _FLAG_PURPOSES: Dict[str, Tuple[str, ...]] = {
-    # The planner switch owns the whole planning phase: agent selection and the
-    # baseline classification that feeds it. With it off, deterministic abort
-    # rules still run and the coordinator dispatches the full candidate set.
-    "llm_planner": ("planner", "baseline_classifier"),
-    "llm_validator": ("validator",),
-    "passive_ai": ("passive_validate",),
+    # The planner switch owns planning, probe classification, and LLM-assisted
+    # payload generation/mutation/hinting across scan agents.
+    "llm_planner": (
+        "planner",
+        "baseline_classifier",
+        "probe_classifier",
+        "mutator",
+        "payload_gen",
+        "payload_mutation",
+        "bola_hint_probes",
+        "race_gate",
+        "chain_inventor",
+        "chain_planner",
+    ),
+    # The validator switch owns exploit verdicts — both the central red-team
+    # validator and agent-internal LLM verdicts (IDOR, BOLA, race, response).
+    "llm_validator": (
+        "validator",
+        "idor",
+        "idor_cross_session",
+        "bola_verdict",
+        "race_verdict",
+        "response_analyzer",
+    ),
+    # Passive AI validation (generic passive rules + GraphQL passive analyzer).
+    "passive_ai": (
+        "passive_validate",
+        "graphql_validate",
+    ),
     "discovery_llm_classify": ("suggestions",),
 }
+
+# Interactive / standalone / non-scan-pipeline purposes that must NEVER be
+# silenced by the automated scan switches. Listed explicitly so the drift test
+# in tests/unit/test_ai_feature_toggles.py fails if a new ``purpose="..."``
+# call site is added to the codebase without being classified.
+NON_SCAN_PURPOSES: FrozenSet[str] = frozenset({
+    "copilot_step",
+    "copilot_repair",
+    "attack_subagent_step",
+    "login_llm",
+    "explore",
+    "app_context",
+    "threat_model",
+    "triage_agent",
+    "triage_second_pass",
+    "triage_verdict_http",
+    "triage_analyse",
+    "triage_repair_url",
+    "triage_dns",
+    "triage_ssrf",
+    "triage_enrich",
+    "code_endpoints",
+    "code_hypotheses",
+    "import_parse",
+    "endpoint_infer",
+})
+
+SCAN_PIPELINE_PURPOSES: FrozenSet[str] = frozenset(
+    purpose for purposes in _FLAG_PURPOSES.values() for purpose in purposes
+)
+
+ALL_CLASSIFIED_PURPOSES: FrozenSet[str] = SCAN_PIPELINE_PURPOSES | NON_SCAN_PURPOSES
 
 _DISABLED: Set[str] = set()
 

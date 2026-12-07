@@ -313,11 +313,22 @@ class SqliAgent(VulnAgent):
             true_attrs = _extract_attrs(true_resp, true_payload)
             false_attrs = _extract_attrs(false_resp, false_payload)
 
-            # Anchor: the true branch must render the clean page.
-            if _boolean_content_diffs(true_attrs, baseline_attrs):
-                continue
             direction = _boolean_oracle_direction(true_attrs, false_attrs)
             if direction is None:
+                continue
+
+            # Anchor: the true branch must render the clean page. Exception for a
+            # STATUS-CODE oracle: the true branch only needs to return the
+            # baseline's status. A concurrent probe on another parameter (e.g.
+            # cookie fuzzing) can push a one-shot session flash banner into the
+            # baseline body, changing its length/HTML skeleton without touching
+            # the status split; requiring body equality there discarded a
+            # reproducible 200 vs 404 oracle (observed on DVWA sqli_blind in a
+            # full multi-agent scan).
+            anchor_diffs = _boolean_content_diffs(true_attrs, baseline_attrs)
+            if anchor_diffs and not (
+                direction[0] == "status" and true_attrs.status == baseline_attrs.status
+            ):
                 continue
 
             # Reproduce in INVERTED order (false immediately after false, then true):

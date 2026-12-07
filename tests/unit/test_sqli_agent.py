@@ -633,3 +633,62 @@ async def test_boolean_blind_status_oracle_tolerates_transient_body_banner():
 
     assert len(findings) == 1
     assert findings[0].bypass_validation is True
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_status_oracle_tolerates_flash_banner_in_baseline():
+    """A session flash banner already present in the BASELINE body must not
+    discard a reproducible 200 vs 404 status oracle.
+
+    Observed on DVWA /vulnerabilities/sqli_blind/ during a full multi-agent
+    scan: concurrent cookie fuzzing pushes a one-shot "CSRF token is incorrect"
+    flash into the session, so the baseline page carries a message div that the
+    tautology page does not. The status split (200 vs 404) is unchanged and is
+    the actual oracle; body/structure equality with the baseline is not.
+    """
+    ok_clean = "<html><body>User exists.</body></html>"
+    ok_banner = (
+        "<html><body>User exists."
+        "<div class='message'>CSRF token is incorrect</div>"
+        "</body></html>"
+    )
+    missing = "<html><body>User missing.</body></html>"
+    pages = {
+        "__clean__": (200, ok_banner),          # baseline polluted by a flash
+        "1' AND 1=1-- -": (200, ok_clean),      # true branch is the clean page
+        "1' AND 1=2-- -": (404, missing),
+        "1' AND 2=2-- -": (200, ok_clean),      # independent tautology
+        "1' AND 2=3-- -": (404, missing),
+        "' AND 1=1-- -": (404, missing),
+        "' AND 1=2-- -": (404, missing),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].bypass_validation is True
+    assert "status" in findings[0].evidence.lower() or findings[0].title
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_status_oracle_still_requires_true_status_to_match_baseline():
+    """The relaxation is only for a true branch that returns the BASELINE status.
+    If the tautology itself changes the status (baseline 200, true 500, false
+    404), the true branch is not the clean branch and must not confirm."""
+    pages = {
+        "__clean__": (200, "<html><body>User exists.</body></html>"),
+        "1' AND 1=1-- -": (500, "<html><body>Server error</body></html>"),
+        "1' AND 1=2-- -": (404, "<html><body>User missing.</body></html>"),
+        "1' AND 2=2-- -": (500, "<html><body>Server error</body></html>"),
+        "1' AND 2=3-- -": (404, "<html><body>User missing.</body></html>"),
+        "' AND 1=1-- -": (404, "<html><body>User missing.</body></html>"),
+        "' AND 1=2-- -": (404, "<html><body>User missing.</body></html>"),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert findings == []

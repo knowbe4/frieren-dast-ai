@@ -68,15 +68,94 @@ _OWNER_PII_JSON_KEYS = frozenset({
 _TRIVIAL_SCALARS = frozenset({"", "null", "none", "true", "false", "0", "n/a", "undefined"})
 
 
+# Cookie names that carry the session identity. Tracking/preference cookies
+# (_ga, lang, theme) are often identical across users and refresh freely, so they
+# must not decide who owns a request or whether two identities differ.
+_SESSION_COOKIE_RE = re.compile(
+    r"sess|sid|auth|token|jwt|login|account|remember|identity|user|asp\.net",
+    re.IGNORECASE,
+)
+
+
+# Custom credential header names (X-Session-Token, X-Auth, ...) a named session
+# may carry; anti-CSRF headers are per-page tokens, not the identity.
+_CREDENTIAL_HEADER_RE = re.compile(r"auth|token|api[-_]?key|session|jwt", re.IGNORECASE)
+_ANTI_CSRF_RE = re.compile(r"csrf|xsrf", re.IGNORECASE)
+
+
+def _parse_cookie_header(value: str) -> Dict[str, str]:
+    """Parse a ``Cookie`` request header into ``{name: value}`` (exact, no substrings)."""
+    cookies: Dict[str, str] = {}
+    for part in str(value or "").split(";"):
+        name, sep, val = part.strip().partition("=")
+        name = name.strip()
+        if name and sep:
+            cookies[name] = val.strip()
+    return cookies
+
+
+def _identity_cookies(cookies: Dict[str, str]) -> Dict[str, str]:
+    """The session-identifying subset of ``cookies`` (all of them when none looks
+    session-shaped, so an app with opaque cookie names is still compared)."""
+    named = {k: v for k, v in cookies.items() if _SESSION_COOKIE_RE.search(k)}
+    return named or dict(cookies)
+
+
 def _credentials_differ(headers_a: Dict[str, str], headers_b: Dict[str, str]) -> bool:
-    """True when the two request header maps carry distinct authentication material."""
-    def _norm(hdrs: Dict[str, str]) -> Dict[str, str]:
-        return {
-            k.lower(): str(v).strip()
-            for k, v in (hdrs or {}).items()
-            if k.lower() in _CREDENTIAL_COMPARE_KEYS and str(v).strip()
-        }
+    """True when the two request header maps carry distinct authentication material.
+
+    The Cookie header is compared as parsed session-identifying name→value pairs,
+    so a reordered cookie string or a refreshed tracking cookie is the SAME
+    identity, while a different session cookie value is a different one."""
+    def _norm(hdrs: Dict[str, str]) -> Dict[str, object]:
+        norm: Dict[str, object] = {}
+        for k, v in (hdrs or {}).items():
+            key = k.lower()
+            if key not in _CREDENTIAL_COMPARE_KEYS or not str(v).strip():
+                continue
+            if key == "cookie":
+                parsed = _identity_cookies(_parse_cookie_header(str(v)))
+                if parsed:
+                    norm[key] = parsed
+            else:
+                norm[key] = str(v).strip()
+        return norm
     return _norm(headers_a) != _norm(headers_b)
+
+
+def _identify_owner(
+    target_headers: Dict[str, str],
+    sessions: List["NamedSession"],
+) -> Optional["NamedSession"]:
+    """Return the ONE named session whose credentials the request carries, or None.
+
+    A session matches when one of its credential headers is sent with the exact
+    value, or when every one of its session-identifying cookies is sent with the
+    exact value (parsed name→value, never a substring of the raw header). Zero or
+    several matches (e.g. only a shared tracking cookie matched) → None: the owner
+    is unknown and must not be guessed for a deterministic proof."""
+    hdrs_l = {k.lower(): str(v) for k, v in (target_headers or {}).items()}
+    sent_cookies = _parse_cookie_header(hdrs_l.get("cookie", ""))
+
+    def _matches(session: "NamedSession") -> bool:
+        for k, v in (session.auth_headers or {}).items():
+            key = k.lower()
+            is_credential = key in _CREDENTIAL_COMPARE_KEYS or (
+                _CREDENTIAL_HEADER_RE.search(key) and not _ANTI_CSRF_RE.search(key)
+            )
+            if is_credential and str(v).strip() and hdrs_l.get(key) == v:
+                return True
+        session_cookies = {
+            name: str((c or {}).get("value", ""))
+            for name, c in (session.cookies or {}).items()
+        }
+        identity = _identity_cookies(session_cookies)
+        return bool(identity) and all(
+            sent_cookies.get(name) == val for name, val in identity.items()
+        )
+
+    matches = [s for s in sessions if _matches(s)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _extract_resource_ids(target: "CheckTarget") -> Set[str]:
@@ -361,22 +440,13 @@ class CrossSessionIdorAgent(VulnAgent):
 
         resource_ids = _extract_resource_ids(target)
 
-        # Identify which named session matches the current request headers (Session A)
-        def _is_owner_session(session: "NamedSession") -> bool:
-            target_hdrs_l = {k.lower(): v for k, v in (target.headers or {}).items()}
-            for k, v in session.auth_headers.items():
-                if target_hdrs_l.get(k.lower()) == v:
-                    return True
-            if session.cookies:
-                cookie_hdr = target_hdrs_l.get("cookie", "")
-                if cookie_hdr and any(
-                    f"{name}={c['value']}" in cookie_hdr
-                    for name, c in session.cookies.items()
-                ):
-                    return True
-            return False
-
-        owner = next((s for s in sessions if _is_owner_session(s)), sessions[0])
+        # Identify which named session matches the current request headers
+        # (Session A). When no session matches exactly, the owner is unknown: keep
+        # sessions[0] as the nominal owner for the LLM path (pre-existing
+        # behaviour) but never assert ownership in a deterministic proof.
+        matched_owner = _identify_owner(target.headers or {}, sessions)
+        owner_known = matched_owner is not None
+        owner = matched_owner or sessions[0]
         others = [s for s in sessions if s.name != owner.name]
 
         findings: List[AgentFinding] = []
@@ -403,7 +473,7 @@ class CrossSessionIdorAgent(VulnAgent):
             # resource ID + identical owner/PII JSON fields across sessions).
             det_proof = (
                 _deterministic_idor_proof(baseline_text, probe_resp.text, resource_ids)
-                if (method == "GET" and unauth_denied)
+                if (method == "GET" and unauth_denied and owner_known)
                 else None
             )
             if det_proof:

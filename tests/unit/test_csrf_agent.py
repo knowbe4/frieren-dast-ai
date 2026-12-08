@@ -460,3 +460,20 @@ async def test_forged_replay_with_dissimilar_content_is_not_deterministic():
         findings = await CsrfAgent().run(target, MagicMock())
 
     assert all(f.bypass_validation is False for f in findings)
+
+
+def test_samesite_on_anti_csrf_cookie_does_not_stand_in_for_session_cookie():
+    """csrftoken / XSRF-TOKEN match the session-cookie name heuristic ("token"),
+    but SameSite on the anti-CSRF cookie says nothing about the session cookie."""
+    target = _target(headers={"cookie": "csrftoken=t; sessionid=abc"})
+    target.cookie_samesite = {"csrftoken": "lax"}
+    assert _samesite_protects(_resp(), target) is False
+
+    target = _target(headers={"cookie": "XSRF-TOKEN=t; sessionid=abc"})
+    target.cookie_samesite = {"xsrf-token": "strict"}
+    assert _samesite_protects(_resp(), target) is False
+
+    # A genuinely protected session cookie still counts.
+    target = _target(headers={"cookie": "csrftoken=t; sessionid=abc"})
+    target.cookie_samesite = {"sessionid": "lax"}
+    assert _samesite_protects(_resp(), target) is True

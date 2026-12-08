@@ -198,6 +198,10 @@ _SESSION_COOKIE_RE = re.compile(
     r"sess|sid|auth|token|jwt|login|account|remember|jsessionid|phpsessid|asp\.net",
     re.IGNORECASE,
 )
+# Anti-CSRF cookies (csrftoken, XSRF-TOKEN, ...) match the session heuristic via
+# "token" but are not the credential: their SameSite says nothing about the
+# session cookie, so they must not count as session protection.
+_ANTI_CSRF_COOKIE_RE = re.compile(r"csrf|xsrf", re.IGNORECASE)
 
 
 def _sent_cookie_names(target: "CheckTarget") -> List[str]:
@@ -247,7 +251,9 @@ def _samesite_protects(resp: "httpx.Response", target: Optional["CheckTarget"] =
         # If a session-shaped cookie sent on this request is explicitly
         # SameSite=Strict/Lax, the browser withholds the auth cookie cross-site.
         for name in sent:
-            if _SESSION_COOKIE_RE.search(name) and jar_ss.get(name) in ("strict", "lax"):
+            if (_SESSION_COOKIE_RE.search(name)
+                    and not _ANTI_CSRF_COOKIE_RE.search(name)
+                    and jar_ss.get(name) in ("strict", "lax")):
                 return True
         # Otherwise, if EVERY sent cookie is present in the jar and marked
         # SameSite=Strict/Lax, no ambient cookie rides cross-site.

@@ -402,3 +402,56 @@ async def test_run_active_checks_forwards_llm_switches(monkeypatch):
     kwargs = run_mock.await_args.kwargs
     assert kwargs["use_llm_planner"] is False
     assert kwargs["use_llm_validator"] is False
+
+
+# ── active_enabled=False must not stamp endpoints "safe" ───────────────────
+
+@pytest.mark.asyncio
+async def test_active_disabled_skips_without_marking_endpoint_safe():
+    """With the active-scanning kill switch off nothing is probed, so the
+    endpoint must be reported as skipped — never persisted as scanned-safe
+    (which would hide it from coverage and from a later real scan)."""
+    import asyncio
+
+    from dast.proxy.workers.scan_worker import run_scan_worker
+
+    entry = MagicMock()
+    entry.id = "e1"
+    entry.method = "GET"
+    entry.url = "https://app.test/api?id=1"
+    entry.host = "app.test"
+    entry.source = "proxy"
+    entry.ai_queued = False
+    entry.skip_dedup = False
+
+    finished = asyncio.Event()
+    qs = MagicMock()
+    qs.wait_if_paused = AsyncMock()
+    qs.is_cancelled = MagicMock(return_value=False)
+    qs.finish = MagicMock(side_effect=lambda *a, **k: finished.set())
+
+    runner = MagicMock()
+    runner._scan_queue_state = qs
+    runner._scan_queue = asyncio.Queue()
+    runner._workers = 1
+    runner._proxy_port = 8080
+    runner._engine_config = {"active_enabled": False}
+    runner._settings.is_in_scope = MagicMock(return_value=True)
+    runner._store.get_entry = MagicMock(return_value=entry)
+    runner._store.ai_mode = False
+
+    with patch("dast.proxy.plugin_manager.log_event"):
+        task = asyncio.create_task(run_scan_worker(runner, MagicMock(), MagicMock()))
+        await runner._scan_queue.put("e1")
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=5.0)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    assert qs.finish.call_args.args[:3] == ("e1", 0, "skipped")
+    runner._store.add_finding.assert_not_called()
+    runner._plugin_manager.dispatch_active.assert_not_called()

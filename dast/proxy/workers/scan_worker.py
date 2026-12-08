@@ -187,12 +187,14 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # The dashboard's "Active scanning" switch is an operator-level kill
             # switch: off means no active probes at all (plugins, mining, agents).
             # It was persisted but never read, so disabling it did nothing.
+            # Nothing is probed here, so the entry is only reported "skipped" —
+            # never persisted as scanned-safe, which would hide an untested
+            # endpoint from coverage and from a later real scan.
             if runner._engine_config.get("active_enabled", True) is False:
                 logger.info("Scan skipped — active scanning disabled", url=entry.url)
                 log_event("scan-worker", "info",
                           f"Active scanning disabled — {entry.method} {entry.url}",
                           url=entry.url, source="agent")
-                runner._store.add_finding(entry_id, {}, "safe")
                 qs.finish(entry_id, 0, "skipped", "Active scanning is disabled in Scan Settings")
                 return
 

@@ -127,11 +127,12 @@ class NosqlAgent(VulnAgent):
         baseline_resp = await _send(client, target.method, target.url, target.headers, target.body)
         if not baseline_resp:
             return []
-        baseline_body = baseline_resp.text[:8000]
         baseline_full = baseline_resp.text
         baseline_count = _response_item_count(baseline_full)
         baseline_affected = _affected_count(baseline_full)
-        baseline_len = len(baseline_body)
+        # Measured on the full body: _check_response compares len(resp.text)
+        # untruncated, so a truncated baseline makes any big page look "grown".
+        baseline_len = len(baseline_full)
         # Error signatures are only evidence about THIS parameter when the
         # unmodified request does not already produce one (a page can contain
         # "MongoError" in a changelog/help snippet for every input).

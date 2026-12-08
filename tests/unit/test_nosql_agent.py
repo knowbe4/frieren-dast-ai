@@ -243,3 +243,22 @@ async def test_generic_n_counter_does_not_confirm_operator_injection(monkeypatch
         findings = await NosqlAgent().run(target, MagicMock())
 
     assert findings == []
+
+
+# ── negative: large page answering every payload identically ────────────────
+
+@pytest.mark.asyncio
+async def test_large_identical_page_is_not_possible_query_manipulation():
+    # A 20 KB page returned unchanged for every input must not look like it
+    # "grew": baseline and payload lengths are measured on the same (full) body.
+    target = _target()
+    page = "<html><body>" + ("lorem ipsum " * 1700) + "</body></html>"
+    assert len(page) > 8000 * 1.5
+
+    async def fake_send(client, method, url, headers, body, payload=None):
+        return _resp(200, page)
+
+    with patch("dast.agents.nosql_agent._send", side_effect=fake_send):
+        findings = await NosqlAgent().run(target, MagicMock())
+
+    assert findings == []

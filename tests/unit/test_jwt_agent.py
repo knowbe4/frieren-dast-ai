@@ -323,6 +323,42 @@ async def test_rejected_baseline_error_page_is_not_a_signature_finding():
     assert not any(f.title == "JWT Signature Not Verified" for f in findings)
 
 
+@pytest.mark.asyncio
+async def test_rejected_baseline_error_page_does_not_credit_forged_variant():
+    """Captured token rejected (baseline 401): a forged variant answered with the
+    SAME-sized 401 error page must not be credited as a verification bypass."""
+    target = _target()
+    error_body = '{"error":"invalid_token","detail":"' + "y" * 80 + '"}'
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        token = _bearer_token(headers)
+        if not token or _is_control_token(token):
+            return _resp(401, "unauthorized")
+        return _resp(401, error_body)  # original AND every forged variant
+
+    with patch.object(jwt_agent, "_SEND", new=fake_send):
+        findings = await jwt_agent.JwtAgent().run(target, MagicMock())
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_baseline_forged_variant_unlocking_200_is_still_bypass():
+    """The 401/403 -> 200 auth-bypass path stays intact: baseline 401, control
+    rejected, a forged variant served 200 -> JWT Verification Bypass."""
+    target = _target()
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        token = _bearer_token(headers)
+        if not token or token == _ORIG or _is_control_token(token):
+            return _resp(401, "unauthorized")
+        return _resp(200, "z" * 200)
+
+    with patch.object(jwt_agent, "_SEND", new=fake_send):
+        findings = await jwt_agent.JwtAgent().run(target, MagicMock())
+    assert len(findings) == 1
+    assert findings[0].title == "JWT Verification Bypass"
+
+
 # ── param-token dispatch contract ────────────────────────────────────────────
 
 def test_token_param_maps_to_jwt_agent():

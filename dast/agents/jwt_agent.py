@@ -172,6 +172,16 @@ def _accepted(resp, baseline_status: int, baseline_len: int) -> bool:
     return 0.7 <= size_ratio <= 1.3
 
 
+def _served(resp, baseline_status: int, baseline_len: int) -> bool:
+    """A forged/control token counts as ACCEPTED only when the server actually
+    served it (status < 400) AND ``_accepted`` holds. When the captured token is
+    itself rejected (baseline 401/403, e.g. expired), a same-sized error page for
+    a forged token matches the baseline but proves nothing. The 401/403 -> 200
+    auth-bypass path of ``_accepted`` is unaffected (200 < 400)."""
+    return resp is not None and resp.status_code < 400 and _accepted(
+        resp, baseline_status, baseline_len)
+
+
 async def _fetch_hs_secrets(client: "httpx.AsyncClient",
                             target: "CheckTarget") -> List[str]:
     """Same-host jwks → HMAC secret candidates for the RS256→HS256 confusion.
@@ -327,7 +337,7 @@ class JwtAgent(VulnAgent):
                 resp = await probe_common.send_probe(
                     target, client, {**param, "value": forged_value}, forged_value,
                     send=_SEND)
-                if resp is not None and _accepted(resp, baseline_status, baseline_len):
+                if _served(resp, baseline_status, baseline_len):
                     log_event("agent", "finding",
                               f"JWT verification bypass confirmed on {target.url} ({label})",
                               url=target.url, finding="JWT bypass", source="agent")
@@ -386,8 +396,7 @@ class JwtAgent(VulnAgent):
         # The control must be SERVED, not merely look like the baseline: when the
         # captured token is itself rejected (baseline 401/403, e.g. expired), a
         # same-sized error page for the corrupted token proves nothing.
-        if control_resp.status_code >= 400 or not _accepted(
-                control_resp, baseline_status, baseline_len):
+        if not _served(control_resp, baseline_status, baseline_len):
             logger.debug("jwt: corrupted-signature control rejected — signature is verified",
                          url=target.url, status=control_resp.status_code)
             return None

@@ -397,3 +397,75 @@ class TestBusinessLogicAgentMassAssignment:
 
         assert findings == []
         llm_eval.assert_awaited_once()
+
+
+# ── privilege-name gate on the deterministic path (review regressions) ──────
+
+_ENTITY = {"id": 7, "email": "alice@example.com", "name": "alice"}
+
+
+def _with(**fields) -> str:
+    return json.dumps({**_ENTITY, **fields})
+
+
+class TestDeterministicPrivilegeFieldGate:
+    @pytest.mark.parametrize("field", [
+        # Substring hits of the old unanchored regex (access, level, owner, plan, role).
+        "last_access", "loglevel", "owner_name", "explanation", "parole",
+        # Never matched; kept as a guard.
+        "control",
+    ])
+    def test_absent_non_privilege_field_is_not_deterministic(self, field):
+        assert _deterministic_mass_assignment_proof(
+            _ma_probe(field, "x"), _ma_target(), 200, _with(), 200, _with(**{field: "x"}),
+        ) is None
+
+    @pytest.mark.parametrize("field,old,new", [
+        ("language", "en", "fr"),
+        ("notifications_enabled", False, "true"),
+        ("is_public", False, "true"),
+    ])
+    def test_present_legit_field_change_is_not_deterministic(self, field, old, new):
+        """The frontend just did not send it: a server-held, non-privilege field
+        changing is not deterministic CWE-915 (the LLM judges it)."""
+        assert _deterministic_mass_assignment_proof(
+            _ma_probe(field, new), _ma_target(), 200, _with(**{field: old}),
+            200, _with(**{field: new}),
+        ) is None
+
+    @pytest.mark.parametrize("field", [
+        "role", "roles", "is_admin", "isAdmin", "user_role", "permissions",
+        "is_superuser", "is_staff", "is_owner", "owner", "is_verified",
+        "accessLevel", "plan", "account_balance",
+    ])
+    def test_privilege_token_fields_stay_deterministic(self, field):
+        assert _deterministic_mass_assignment_proof(
+            _ma_probe(field, "x"), _ma_target(), 200, _with(), 200, _with(**{field: "x"}),
+        ) is not None
+
+    def test_tokenizer_splits_snake_kebab_and_camel_case(self):
+        from dast.agents.business_logic_agent import _field_name_tokens
+
+        assert _field_name_tokens("isAdmin") == ["is", "admin"]
+        assert _field_name_tokens("user-role") == ["user", "role"]
+        assert _field_name_tokens("HTTPAccessLevel") == ["http", "access", "level"]
+        assert _field_name_tokens("loglevel") == ["loglevel"]
+
+
+class TestBusinessLogicAgentLegitFieldGoesToLlm:
+    async def test_server_held_legit_field_is_llm_judged(self):
+        llm_eval = AsyncMock(return_value=(False, "", "low", "user preference"))
+        baseline = _with(notifications_enabled=False)
+        probe_text = _with(notifications_enabled="true")
+
+        async def fake_send(client, method, url, headers, body=None, **kw):
+            if body and '"notifications_enabled"' in body:
+                return _http_resp(200, probe_text)
+            return _http_resp(200, baseline)
+
+        findings = await _run_agent_with_single_probe(
+            _ma_probe("notifications_enabled", "true"), _ma_target(), fake_send, llm_eval,
+        )
+
+        llm_eval.assert_awaited_once()
+        assert findings == []

@@ -64,6 +64,58 @@ _PRIVILEGE_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Deterministic (validator-bypassing) CWE-915 needs a field whose NAME is a
+# privilege/authority control, matched on exact tokens of the name: the
+# unanchored _PRIVILEGE_FIELD_RE above is fine for picking probes but matches
+# last_access, loglevel, owner_name, explanation (plan) or parole (role).
+# Tokens that make any field name privileged wherever they appear (user_role,
+# is_admin, adminLevel, account_balance):
+_PRIVILEGE_ANY_TOKENS = frozenset({
+    "admin", "administrator", "superuser", "superadmin", "root",
+    "role", "roles", "permission", "permissions", "privilege", "privileges",
+    "staff", "moderator", "balance", "credit", "credits",
+})
+# Whole names (after an is/has/can prefix) that are privileged only on their
+# own: "owner"/"is_owner" is, "owner_name" is not.
+_PRIVILEGE_WHOLE_NAMES = frozenset({
+    "owner", "verified", "email_verified", "trusted", "internal", "elevated",
+    "plan", "tier", "level", "access_level", "user_level", "account_type",
+    "user_type", "scope", "scopes", "grant", "grants", "premium", "subscription",
+    "quota",
+})
+# Workflow-state names: deterministic only when the server already held the
+# field (a state transition such as pending -> approved), never when absent.
+_WORKFLOW_WHOLE_NAMES = frozenset({"status", "approved", "approval", "approval_status"})
+_NAME_PREFIX_TOKENS = frozenset({"is", "has", "can"})
+
+
+def _field_name_tokens(name: str) -> List[str]:
+    """Split a field name on snake_case, kebab-case and camelCase boundaries."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or ""))
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", spaced)
+    return [tok for tok in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if tok]
+
+
+def _name_core(tokens: List[str]) -> str:
+    if len(tokens) > 1 and tokens[0] in _NAME_PREFIX_TOKENS:
+        tokens = tokens[1:]
+    return "_".join(tokens)
+
+
+def _is_privilege_field(name: str) -> bool:
+    """True when the field name is a privilege/authority control (exact tokens)."""
+    tokens = _field_name_tokens(name)
+    if any(tok in _PRIVILEGE_ANY_TOKENS for tok in tokens):
+        return True
+    return _name_core(tokens) in _PRIVILEGE_WHOLE_NAMES
+
+
+def _is_workflow_state_field(name: str) -> bool:
+    tokens = _field_name_tokens(name)
+    return bool(tokens) and (
+        _name_core(tokens) in _WORKFLOW_WHOLE_NAMES or tokens[-1] == "status"
+    )
+
 
 _SYSTEM_BL_PLAN = """\
 You are a senior penetration tester with deep expertise in business logic vulnerabilities,
@@ -909,8 +961,11 @@ def _deterministic_mass_assignment_proof(
       3. Baseline and probe are both 2xx with JSON-object bodies, and the probe
          response carries no non-empty error/errors/validation_errors key.
       4. The field (top-level or in a data/user/account/profile/result wrapper)
-         holds the injected value in the probe response, while the baseline held a
-         different value — or no value, for a _PRIVILEGE_FIELD_RE-named field.
+         holds the injected value in the probe response (the baseline held a
+         different value or none), and the field NAME is a privilege control
+         (_is_privilege_field, exact tokens) — or, only when the baseline
+         already held a value, a workflow-state field (status/approved). Any
+         other field is left to the LLM.
       5. Anti-echo: the probe response is not the sent request verbatim, and the
          field's containing object has at least one non-volatile server-owned key
          that was not sent and that also appears in the baseline (a persisted
@@ -970,10 +1025,15 @@ def _deterministic_mass_assignment_proof(
         baseline_container, baseline_value = _lookup_field(baseline_doc, path)
         baseline_absent = baseline_value is _ABSENT or baseline_value is None
         if baseline_absent:
-            if not _PRIVILEGE_FIELD_RE.search(leaf_name):
+            if not _is_privilege_field(leaf_name):
                 continue  # absent non-privilege field: too weak, defer to LLM
         elif _normalize_json_value(baseline_value) == injected:
             return None  # baseline already had the injected value — nothing changed
+        elif not (_is_privilege_field(leaf_name) or _is_workflow_state_field(leaf_name)):
+            # A server-held field the frontend simply did not send (language,
+            # notifications_enabled, is_public) may be legitimately writable;
+            # only the LLM can judge it.
+            continue
 
         if baseline_container is None:
             continue
@@ -1022,7 +1082,7 @@ def _mass_assignment_finding(
     param_name = str(probe.get("param_name", ""))
     probe_value_str = str(probe.get("probe_value", ""))
     leaf_name = proof.field_path.rsplit(".", 1)[-1]
-    severity = "high" if _PRIVILEGE_FIELD_RE.search(leaf_name) else "medium"
+    severity = "high" if _is_privilege_field(leaf_name) else "medium"
     reasoning = (
         f"Server bound client-injected field {proof.evidence} on {target.method} "
         f"(HTTP 2xx, no validation errors); the field was absent from the original "

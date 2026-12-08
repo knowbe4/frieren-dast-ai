@@ -15,6 +15,12 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+# Register the real agents NOW: the coordinator lazily imports dast.agents
+# (e.g. jwt_agent during candidate selection), and if that first import happens
+# inside a test it re-registers the real XssAgent etc. over the _Registry fakes —
+# the file then failed when run on its own, passing in the full suite only
+# because another module had already imported the package.
+import dast.agents  # noqa: F401
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.coordinator import Coordinator, _activity_log
 from dast.scanners.active_checks import CheckTarget
@@ -129,7 +135,8 @@ async def test_run_preserves_findings_confirmed_before_timeout():
 
     async def _fake_inner(target, client, collaborator, use_llm_planner,
                           model_id, confidence_threshold, session_intelligence,
-                          probe_diff, collected, replan=False, outcome_sink=None):
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
         # Simulate: validation finalised one confirmed finding into the shared
         # collector, then the run stalls (e.g. slow write-back) and times out.
         collected.append(kept)
@@ -814,7 +821,8 @@ async def test_run_outcome_timeout_marks_budget_blocker():
 
     async def _slow_inner(target, client, collaborator, use_llm_planner,
                           model_id, confidence_threshold, session_intelligence,
-                          probe_diff, collected, replan=False, outcome_sink=None):
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
         collected.append(kept)
         await asyncio.sleep(10)
         return collected
@@ -876,3 +884,129 @@ async def test_targeted_dispatch_invalid_set_falls_through_to_planner():
                                         return_outcome=True)
     plan_mock.assert_called_once()                # fell through to the planner
     assert out.agents_ran == ["sqli"]
+
+
+# ── baseline interpreter error is a dispatch signal, not a finding ─────────
+
+@pytest.mark.asyncio
+async def test_baseline_error_signature_becomes_dispatch_signal():
+    """The original response already showing a database error is the strongest
+    injection hint. The old canary gate treated "pattern present in baseline" as
+    "no signal", so the planner skipped the injection agents on the endpoint most
+    likely to be injectable (A8). It must reach the planner as a signal + note."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    # A non-boolean numeric id classifies as numeric_id → sqli is a candidate
+    # (the value "1" would classify as boolean and only pollute prototype).
+    target = _target(params=[{"name": "id", "location": "query", "value": "12345"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="Warning: mysql_fetch_array(): SQL syntax error")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "sqli" in captured["signal"]
+    assert "sqli: no signal" not in captured["summary"]
+    assert "already contains" in captured["summary"]
+    assert "baseline error alone is not a finding" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_baseline_template_error_signature_becomes_ssti_dispatch_signal():
+    """A template-engine error already in the baseline must generate an ssti
+    dispatch signal (not rely on the arithmetic canary product 79032091)."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    target = _target(params=[{"name": "name", "location": "query", "value": "alice"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="jinja2.exceptions.TemplateSyntaxError: unexpected end of template")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "ssti" in captured["signal"]
+    assert "ssti: no signal" not in captured["summary"]
+    assert "ssti" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_agent_flagged_review_finding_survives_judge_rejection(monkeypatch):
+    # The host-header agent emits CDN-artifact callbacks as needs_review=True
+    # (confirmed=False). When the real red-team judge rejects it, the finding
+    # must still land in the coordinator's held-for-review bucket instead of
+    # being silently dropped.
+    from dast.ai import bedrock_client
+
+    finding = _finding(
+        title="Host Header OOB Callback (possible CDN artifact)",
+        attack_type="_e2e_review_keep_test", cwe="CWE-918",
+        parameter="X-Forwarded-Host", payload="marker.oob.example",
+        confirmed=False, needs_review=True, confidence=0.3,
+    )
+
+    class _HitAgent(VulnAgent):
+        name = "Hit"
+        attack_type = "_e2e_review_keep_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [finding]
+
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": {
+            "payload_reached_sink": True,
+            "response_context_allows_impact": False,
+            "differs_from_clean_or_safe_behavior": True,
+            "no_visible_mitigation": True,
+            "concrete_impact_evidenced": False,
+            "ambiguous_evidence": False,
+        },
+        "confirmed": False,
+        "confidence": 0.2,
+        "exploit_scenario": "",
+        "reasoning": "callback likely from the CDN edge",
+    })
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["_e2e_review_keep_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=5.0)
+
+    assert len(result) == 1
+    assert result[0] is finding
+    assert result[0].needs_review is True

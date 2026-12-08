@@ -215,7 +215,7 @@ _NOISE_DOMAINS = {
 
 _NOISE_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
-    ".woff", ".woff2", ".ttf", ".eot", ".css", ".map",
+    ".woff", ".woff2", ".ttf", ".eot", ".css", ".css.map",
 }
 
 # Host-name tokens that mark an identity provider / SSO / login host. Actively
@@ -607,7 +607,7 @@ class SessionStore:
                 logger.debug("Failed to parse set-cookie header", host=host, error=str(exc))
                 continue
             for name, morsel in sc.items():
-                jar[name] = {
+                cookie_entry: dict = {
                     "name": name,
                     "value": morsel.value,
                     "domain": morsel["domain"] or host,
@@ -615,6 +615,17 @@ class SessionStore:
                     "secure": bool(morsel["secure"]),
                     "httpOnly": bool(morsel["httponly"]),
                 }
+                # Preserve SameSite for CSRF protection checks and Playwright
+                # replay. Chromium rejects SameSite=None without Secure, so
+                # only emit "None" when Secure is also set.
+                raw_samesite = str(morsel["samesite"] or "").strip().lower()
+                if raw_samesite == "strict":
+                    cookie_entry["sameSite"] = "Strict"
+                elif raw_samesite == "lax":
+                    cookie_entry["sameSite"] = "Lax"
+                elif raw_samesite == "none" and cookie_entry["secure"]:
+                    cookie_entry["sameSite"] = "None"
+                jar[name] = cookie_entry
 
     def get_cookie_hosts(self) -> List[str]:
         """Return all hosts that currently have at least one cookie in the jar."""

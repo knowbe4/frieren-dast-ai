@@ -41,7 +41,24 @@ uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa.yaml
 
 # Optional: fail the run if recall drops below a floor (for CI-style gating).
 uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa.yaml --min-recall 0.8
+
+# Deterministic mode (disables scan-pipeline LLM toggles via /api/scan-config) + JSON report:
+uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa.yaml \
+  --deterministic --json-out /tmp/dvwa-report.json
 ```
+
+## Verified deterministic baseline (`--deterministic`, zero LLM calls)
+
+| Target | Spec | TP | FN | FP | REV | Recall | Precision |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **DVWA** | `ground_truth/dvwa.yaml` | 6 | 0 | 0 | 0 | 100% | 100% |
+| **OWASP Juice Shop** | `ground_truth/juiceshop.yaml` | 3 | 0 | 0 | 0 | 100% | 100% |
+| **VAmPI** | `ground_truth/vampi.yaml` | 1 | 0 | 0 | 0 | 100% | 100% |
+| **Total** | — | **10** | **0** | **0** | **0** | **100%** | **100%** |
+
+`REV` (`held_for_review`) counts non-deterministic candidates held for human review when the
+LLM validator is off (not scored as confirmed TP or FP). False positives are scored per
+endpoint against that endpoint's `expect` set.
 
 ## Use a fresh proxy
 

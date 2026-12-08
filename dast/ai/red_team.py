@@ -34,45 +34,95 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _SYSTEM = """\
-You are an expert penetration tester performing exploit validation.
-A detection agent has found a potential vulnerability. Your job is to act as
-an attacker and determine whether this finding is genuinely exploitable.
+You are a senior application security analyst validating an automated scanner finding.
+Review the HTTP request/response evidence, headers, and any source code context,
+and answer the six closed factual criteria in ``judge_answers`` strictly and honestly.
+The host code computes the final confirmed / needs_review / rejected verdict from
+your factual answers (fail-closed).
 
 You may be given source code for the relevant endpoint. Use it to:
-- Identify sanitisation, encoding, or escaping that would neutralise the payload
-- Find hidden parameters not visible in the request that affect behaviour
-- Spot auth guards, rate limiters, or CSRF checks that block exploitation
-- Confirm vulnerable patterns (e.g. unsanitised SQL interpolation, raw innerHTML)
-Source code evidence should raise or lower your confidence accordingly.
+- Identify sanitisation, encoding, or escaping that neutralises the input
+- Find hidden parameters or route constraints that affect behaviour
+- Spot auth guards, rate limiters, CSP, SameSite, or schema checks that block impact
+- Verify vulnerable patterns (e.g. unsanitised SQL interpolation, raw innerHTML)
 
-Respond ONLY with JSON:
+Respond ONLY with JSON matching this shape:
 {
+  "judge_answers": {
+    "payload_reached_sink": true|false,
+    "response_context_allows_impact": true|false,
+    "differs_from_clean_or_safe_behavior": true|false,
+    "no_visible_mitigation": true|false,
+    "concrete_impact_evidenced": true|false,
+    "ambiguous_evidence": true|false
+  },
   "confirmed": true|false,
   "confidence": <0.0-1.0>,
-  "exploit_scenario": "<one sentence: how an attacker would exploit this>",
-  "reasoning": "<one sentence: why you confirmed or rejected, referencing code if relevant>"
+  "exploit_scenario": "<one sentence describing the concrete security impact, or empty>",
+  "reasoning": "<one sentence explaining which criteria passed or failed, referencing code if relevant>"
 }
 
 Rules:
-- confirmed=true only when there is unambiguous evidence of real exploitation impact
-- confirmed=false for: GraphQL/JSON validation errors, CSP-blocked XSS, access-denied SSRF, schema errors
-- confidence must reflect your actual certainty, not just follow the confirmed field
-- A confirmed=true with confidence < 0.5 means you're guessing — set confirmed=false instead
-- Do NOT confirm because a payload is merely reflected or a keyword appears. DO treat
-  output that only the payload reaching an interpreter could produce (a database syntax
-  error quoting the payload, an evaluated expression, file contents) as evidence
-- Use the response status line and headers: Content-Type decides whether a browser would
-  render HTML at all; a 3xx/4xx/5xx changes what the body proves
-- GraphQL enum/type errors echoing payloads are NEVER vulnerabilities
+- Answer each boolean in judge_answers independently and strictly from evidence:
+  - payload_reached_sink=false for GraphQL/JSON schema validation errors, type/cast rejections, or mere string echo
+  - response_context_allows_impact=false when Content-Type prevents execution (e.g. application/json for XSS) or status code disproves impact
+  - differs_from_clean_or_safe_behavior=false when the response looks like normal/public behavior or a pre-existing baseline error
+  - no_visible_mitigation=false when CSP, escaping, auth checks, or schema validation visibly block impact
+  - concrete_impact_evidenced=false for weak hints without concrete execution, data exposure, or authorization bypass
+  - ambiguous_evidence=true when the response is truncated or missing key headers/body needed to be sure
+- confidence must reflect your actual certainty (0.0-1.0)
+- GraphQL enum/type errors echoing input are NEVER vulnerabilities
 - JSON application/json responses can NEVER execute injected JavaScript
 
 Examples:
 
 Finding: sqli, payload `' OR '1'='1`, response snippet contains `You have an error in your SQL syntax near ''1'='1'`.
-Good: {"confirmed": true, "confidence": 0.9, "exploit_scenario": "Attacker injects a UNION query to dump the users table.", "reasoning": "The database echoed a raw SQL syntax error, proving the payload reached the query unescaped."}
+Good: {"judge_answers": {"payload_reached_sink": true, "response_context_allows_impact": true, "differs_from_clean_or_safe_behavior": true, "no_visible_mitigation": true, "concrete_impact_evidenced": true, "ambiguous_evidence": false}, "confirmed": true, "confidence": 0.9, "exploit_scenario": "Unsanitised input reaches the SQL query and allows arbitrary query manipulation.", "reasoning": "The database echoed a raw SQL syntax error quoting the probe, proving the input reached the SQL parser unescaped."}
 
 Finding: xss, payload `<script>alert(1)</script>`, response is application/json and the body contains `{"name":"<script>alert(1)</script>"}`.
-Good: {"confirmed": false, "confidence": 0.05, "exploit_scenario": "", "reasoning": "The payload is reflected inside a JSON response body, which a browser never parses as HTML, so the script cannot execute."}"""
+Good: {"judge_answers": {"payload_reached_sink": false, "response_context_allows_impact": false, "differs_from_clean_or_safe_behavior": false, "no_visible_mitigation": false, "concrete_impact_evidenced": false, "ambiguous_evidence": false}, "confirmed": false, "confidence": 0.05, "exploit_scenario": "", "reasoning": "The input is reflected inside an application/json response, which a browser never parses as HTML."}"""
+
+# Closed-question judge rubric — every positive criterion MUST be strictly True
+# for code to confirm a finding. Missing/non-boolean values fail closed.
+_JUDGE_REQUIRED_TRUE = (
+    "payload_reached_sink",
+    "response_context_allows_impact",
+    "differs_from_clean_or_safe_behavior",
+    "no_visible_mitigation",
+    "concrete_impact_evidenced",
+)
+
+
+def _decide_from_judge(
+    answers: dict,
+    final_confidence: float,
+    threshold: float,
+    llm_verdict: object = None,
+) -> Tuple[bool, bool, str]:
+    """Deterministically compute ``(confirmed, needs_review, decision_note)``
+    from the LLM's closed-question answers (fail-closed).
+
+    Code owns the final decision:
+      * any required positive criterion not strictly ``True`` -> REJECTED
+      * all 5 positive criteria ``True`` but ``ambiguous_evidence`` is not
+        strictly ``False`` (True, missing or non-boolean) -> HELD FOR REVIEW
+        (never auto-confirmed on ambiguous evidence)
+      * all 5 positive criteria ``True`` but the LLM's own verdict
+        (``llm_verdict``) is ``confirmed: false`` -> HELD FOR REVIEW (the
+        criteria and the verdict disagree)
+      * all 5 positive criteria ``True``, not ambiguous, no disagreement, and
+        confidence >= threshold -> CONFIRMED
+    """
+    failed = [key for key in _JUDGE_REQUIRED_TRUE if answers.get(key) is not True]
+    if failed:
+        return False, False, f"judge rejected ({', '.join(f'{k}=False' for k in failed)})"
+    if answers.get("ambiguous_evidence") is not False:
+        return False, True, "judge flagged ambiguous evidence — held for review"
+    if llm_verdict is False:
+        return False, True, "judge passed 5/5 but LLM verdict confirmed=false — held for review"
+    if final_confidence < threshold:
+        return False, False, f"judge passed 5/5 but confidence {final_confidence:.2f} < {threshold:.2f}"
+    return True, False, "judge confirmed (5/5 criteria met)"
 
 # The user message embeds target-controlled content (response snippet, code,
 # hints), so append the structural untrusted-content directive.
@@ -165,12 +215,18 @@ async def validate(
     model_id: Optional[str] = None,
     confidence_threshold: float = 0.5,
     app_profile_hint: str = "",
+    llm_enabled: bool = True,
 ) -> Tuple[bool, float, str]:
     """
     Full red-team validation pipeline.
     Returns (confirmed, confidence, reasoning).
     """
-    from dast.ai import fp_filter
+    from dast.ai import bedrock_client, fp_filter, purpose_gate
+
+    # An agent may already have flagged its own finding for human review (e.g.
+    # a host-header OOB callback that may be a CDN artifact). Every verdict
+    # below can only ADD the review flag, never wipe the agent's own.
+    agent_needs_review = bool(getattr(finding, "needs_review", False))
 
     # Stage 1: deterministic FP filter — no LLM needed
     fp_reason = fp_filter.check(finding, target)
@@ -181,6 +237,22 @@ async def validate(
     # Stage 2: pattern-based confidence estimate
     pattern_conf = _pattern_confidence(finding)
     browser_conf = _browser_confidence(finding)
+
+    # Operator disabled the LLM validator (either via explicit parameter or via
+    # the central purpose gate). Keep the EXACT same semantics as the "AI
+    # unavailable" branch: never auto-confirm without validator review, hold
+    # plausible findings for human review, drop weak patterns, and skip prompt
+    # construction / code lookups / provider calls completely.
+    if not llm_enabled or not purpose_gate.is_enabled("validator"):
+        finding.ai_validated = False
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
+        finding.confidence = pattern_conf
+        logger.debug(
+            "Red-team: LLM validator disabled — held for review (not confirmed)",
+            attack=finding.attack_type, url=finding.url,
+            pattern_conf=round(pattern_conf, 2), needs_review=finding.needs_review,
+        )
+        return False, pattern_conf, "LLM validator disabled — held for review (not AI-confirmed)"
 
     # Build tech context for the LLM. These hints are derived from analysis of the
     # target application, so they are untrusted-adjacent — fence them in XML tags
@@ -274,8 +346,6 @@ async def validate(
         f"{code_section}"
     )
 
-    from dast.ai import bedrock_client
-
     # AI known to be unavailable (expired/absent credentials, a prior Bedrock
     # failure that tripped the sticky flag). Do NOT attempt the LLM call, and do
     # NOT confirm on pattern confidence alone — a finding the exploit-validator
@@ -284,7 +354,7 @@ async def validate(
     # Leave finding.ai_validated False so it is never mislabeled "AI validated".
     if not bedrock_client.is_ai_available():
         finding.ai_validated = False
-        finding.needs_review = pattern_conf >= confidence_threshold
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
         finding.confidence = pattern_conf
         logger.debug(
             "Red-team: AI unavailable — held for review (not confirmed)",
@@ -311,30 +381,59 @@ async def validate(
         # genuinely reviewed by the AI, regardless of the confirm/reject outcome.
         finding.ai_validated = True
 
-        llm_confirmed = bool(result.get("confirmed", False))
-        llm_confidence = float(result.get("confidence", 1.0 if llm_confirmed else 0.0))
+        judge_answers = result.get("judge_answers")
         reasoning = str(result.get("reasoning", ""))
         exploit_scenario = str(result.get("exploit_scenario", ""))
 
-        # Multi-source confidence aggregation — take the strongest signal, except:
-        # an LLM rejection reports the LLM's own confidence (a strong pattern score
-        # must not make a rejected finding look certain), and a browser run that
-        # proved the payload did NOT execute caps confidence at the LLM's view.
-        sources = [pattern_conf, llm_confidence]
-        if browser_conf is not None:
-            sources.append(browser_conf)
-        final_confidence = max(sources)
-        if not llm_confirmed or getattr(finding, "browser_confirmed", None) is False:
-            final_confidence = min(final_confidence, llm_confidence)
-        finding.confidence = final_confidence
+        if isinstance(judge_answers, dict):
+            # Closed-Question Judge path: code computes the verdict fail-closed
+            # from the 6 boolean criteria. A hallucinated `confirmed: true` never
+            # overrides a failed criterion, and an explicit `confirmed: false`
+            # vetoes auto-confirmation (held for review on disagreement).
+            all_five_true = all(judge_answers.get(k) is True for k in _JUDGE_REQUIRED_TRUE)
+            is_ambiguous = judge_answers.get("ambiguous_evidence") is not False
+            llm_verdict = result.get("confirmed")
+            llm_confirmed = all_five_true and not is_ambiguous and llm_verdict is not False
+            llm_confidence = float(result.get("confidence", 0.85 if llm_confirmed else 0.15))
 
-        # Confirmed only if LLM says yes AND final confidence clears the threshold
-        confirmed = llm_confirmed and final_confidence >= confidence_threshold
+            sources = [pattern_conf, llm_confidence]
+            if browser_conf is not None:
+                sources.append(browser_conf)
+            final_confidence = max(sources)
+            if not llm_confirmed or getattr(finding, "browser_confirmed", None) is False:
+                final_confidence = min(final_confidence, llm_confidence)
+            finding.confidence = final_confidence
 
-        if confirmed and exploit_scenario:
-            finding.reasoning = f"{reasoning} | Exploit: {exploit_scenario}"
-        elif confirmed:
-            finding.reasoning = reasoning
+            confirmed, judge_needs_review, judge_note = _decide_from_judge(
+                judge_answers, final_confidence, confidence_threshold, llm_verdict,
+            )
+            finding.needs_review = judge_needs_review or agent_needs_review
+
+            base_reason = f"{reasoning} [{judge_note}]" if reasoning else f"[{judge_note}]"
+            if confirmed and exploit_scenario:
+                finding.reasoning = f"{base_reason} | Exploit: {exploit_scenario}"
+            else:
+                finding.reasoning = base_reason
+            return_reasoning = base_reason
+        else:
+            # Legacy compatibility path (older mocks returning only `confirmed`).
+            llm_confirmed = bool(result.get("confirmed", False))
+            llm_confidence = float(result.get("confidence", 1.0 if llm_confirmed else 0.0))
+
+            sources = [pattern_conf, llm_confidence]
+            if browser_conf is not None:
+                sources.append(browser_conf)
+            final_confidence = max(sources)
+            if not llm_confirmed or getattr(finding, "browser_confirmed", None) is False:
+                final_confidence = min(final_confidence, llm_confidence)
+            finding.confidence = final_confidence
+
+            confirmed = llm_confirmed and final_confidence >= confidence_threshold
+            if confirmed and exploit_scenario:
+                finding.reasoning = f"{reasoning} | Exploit: {exploit_scenario}"
+            elif confirmed:
+                finding.reasoning = reasoning
+            return_reasoning = reasoning
 
         logger.debug(
             "Red-team validation",
@@ -347,8 +446,9 @@ async def validate(
             final_conf=round(final_confidence, 2),
             threshold=confidence_threshold,
             confirmed=confirmed,
+            needs_review=getattr(finding, "needs_review", False),
         )
-        return confirmed, final_confidence, reasoning
+        return confirmed, final_confidence, return_reasoning
 
     except Exception as e:
         # The LLM call did not complete — the finding was NOT AI-validated.
@@ -356,7 +456,7 @@ async def validate(
         # branch, do NOT auto-confirm on pattern confidence: hold plausible
         # findings for human review and drop the weak ones.
         finding.ai_validated = False
-        finding.needs_review = pattern_conf >= confidence_threshold
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
         finding.confidence = pattern_conf
         logger.warning(
             "Red-team LLM call failed — held for review (not AI validated)",

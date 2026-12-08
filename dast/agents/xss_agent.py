@@ -79,22 +79,9 @@ def _cookies_from_header(cookie_header: str, url: str) -> list[dict]:
     return cookies
 
 
-async def _browser_confirm(url: str, proxy_port: int, cookie_header: str = "") -> tuple[bool, str]:
+async def _browser_confirm_once(url: str, proxy_port: int, cookie_header: str = "") -> tuple[bool, str]:
     """
-    Open URL in a headless browser via proxy and check if DAST_XSS_CONFIRM
-    was called. Returns (confirmed, reason).
-
-    ``cookie_header`` is the request ``Cookie:`` header the agent authenticated
-    with — injected into the browser context so the headless page loads the same
-    authenticated session. Without it, an authenticated target bounces the
-    browser to its login page, the payload never reflects, and a genuine XSS is
-    misreported as "did not execute" (a false negative).
-
-    reason values:
-      "confirmed"       — JS executed (alert fired or marker in DOM)
-      "csp_or_sink"     — browser ran but JS did not execute (CSP, DOM sink, different page)
-      "timeout"         — page did not load within timeout
-      "error:<msg>"     — browser failed to launch or crashed
+    Single browser attempt. See ``_browser_confirm`` for the retry wrapper.
     """
     import asyncio
     try:
@@ -144,6 +131,44 @@ async def _browser_confirm(url: str, proxy_port: int, cookie_header: str = "") -
         return False, f"error:{str(e)[:120]}"
 
 
+async def _browser_confirm(url: str, proxy_port: int, cookie_header: str = "") -> tuple[bool, str]:
+    """
+    Open URL in a headless browser via proxy and check if DAST_XSS_CONFIRM
+    was called. Returns (confirmed, reason).
+
+    ``cookie_header`` is the request ``Cookie:`` header the agent authenticated
+    with — injected into the browser context so the headless page loads the same
+    authenticated session. Without it, an authenticated target bounces the
+    browser to its login page, the payload never reflects, and a genuine XSS is
+    misreported as "did not execute" (a false negative).
+
+    Transient failures (navigation timeout / browser launch error) get ONE
+    retry: under a loaded bench/CI machine a single slow load was enough to
+    turn a real XSS into ``browser_confirmed=False`` (and therefore an
+    unconfirmed finding when no LLM validator is available). A deterministic
+    "browser ran but JS did not execute" (CSP/sink) is NOT retried — retrying
+    would not change it.
+
+    reason values:
+      "confirmed"       — JS executed (alert fired or marker in DOM)
+      "csp_or_sink"     — browser ran but JS did not execute (CSP, DOM sink, different page)
+      "timeout"         — page did not load within timeout
+      "error:<msg>"     — browser failed to launch or crashed
+    """
+    confirmed, reason = await _browser_confirm_once(url, proxy_port, cookie_header)
+    transient = reason == "timeout" or reason.startswith("error:")
+    if confirmed or not transient:
+        return confirmed, reason
+
+    logger.warning("XSS browser confirmation failed — retrying once",
+                   url=url[:200], reason=reason)
+    confirmed, retry_reason = await _browser_confirm_once(url, proxy_port, cookie_header)
+    if not confirmed:
+        logger.warning("XSS browser confirmation failed after retry",
+                       url=url[:200], reason=retry_reason)
+    return confirmed, retry_reason
+
+
 class XssAgent(VulnAgent):
     name = "XSS Agent"
     attack_type = "xss"
@@ -151,6 +176,9 @@ class XssAgent(VulnAgent):
         "Tests for reflected, stored, and DOM XSS. "
         "Uses browser validation to confirm JS execution even when source != sink."
     )
+    # The confirmation browser must reach the target through the same proxy
+    # listener this scan uses; the coordinator injects target.proxy_port.
+    accepts_proxy_port = True
 
     def __init__(self, proxy_port: int = 8080):
         # Base __init__ sets up self.observations; without this super() call,
@@ -179,6 +207,11 @@ class XssAgent(VulnAgent):
             )
             if finding:
                 findings.append(finding)
+                # Short-circuit once browser execution is deterministically proven
+                # (matches SqliAgent/NosqlAgent/SstiAgent) so secondary cookie/header
+                # params cannot burn the scan budget and cancel the confirmed finding.
+                if finding.bypass_validation:
+                    return findings
 
         return findings
 
@@ -200,6 +233,7 @@ class XssAgent(VulnAgent):
         baseline_raw_request = ""
         baseline_raw_response = ""
         baseline_body_len: Optional[int] = None
+        baseline_resp = None
         try:
             baseline_resp, _ = await self._send_probe(target, client, param, param.get("value", "test"))
             if baseline_resp is not None:
@@ -207,6 +241,27 @@ class XssAgent(VulnAgent):
                 baseline_body_len = len(baseline_resp.text)
         except Exception as exc:
             logger.debug("failed to capture XSS baseline request/response", error=str(exc))
+
+        # A GET whose baseline is JSON/204 has no HTML rendering context and
+        # cannot store state on the server: every payload spray costs a request
+        # and can never execute in a browser. Stored XSS via a GET param is
+        # covered by the OOB/browser second channel on state-changing endpoints;
+        # spraying 30+ XSS payloads here only burns the per-endpoint budget
+        # (observed: JSON API GETs dominated a full Juice Shop run).
+        if baseline_resp is not None and (target.method or "").upper() == "GET":
+            baseline_ct = baseline_resp.headers.get("content-type", "").lower()
+            if "json" in baseline_ct or baseline_resp.status_code == 204:
+                logger.debug(
+                    "xss: GET baseline is JSON/204 — no HTML sink, skipping payload spray",
+                    url=target.url, param=param.get("name"),
+                )
+                # Keep the cheap blind/OOB channel: a GET value can still be
+                # stored and rendered by another page (search history, admin
+                # queue). One callback probe is far cheaper than the full spray.
+                if collaborator is not None:
+                    return await self._probe_blind_oob(
+                        target, client, param, collaborator)
+                return None
 
         mutation_iteration = 0
         block_seen = False  # did an earlier probe on this param get blocked?

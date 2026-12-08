@@ -1018,7 +1018,15 @@ def _invoke_raw(
 
     Never fails over on a content-policy block (AiContentBlockedError —
     content-based, not provider-based) or on a caller/config ValueError.
+
+    A purpose disabled by the operator's scan configuration is rejected before
+    any provider/model resolution or network work: the caller falls back to its
+    deterministic path instead of paying for a call it was told not to make.
     """
+    from dast.ai import purpose_gate
+    if not purpose_gate.is_enabled(purpose):
+        raise purpose_gate.AiPurposeDisabledError(purpose)
+
     # ── LLM-call recorder (round 3-F): one record per attempt ──
     from dast.ai import llm_recorder
     _started_ms = time.monotonic()
@@ -1388,6 +1396,12 @@ def invoke_json(
     schema, max_tokens) tuple returns a stored decision instead of a fresh LLM
     call. Non-deterministic calls bypass the cache entirely.
     """
+    # Gate before the cache: a hit never reaches _invoke_raw, so without this a
+    # disabled purpose would still be served a stored LLM verdict.
+    from dast.ai import purpose_gate
+    if not purpose_gate.is_enabled(purpose):
+        raise purpose_gate.AiPurposeDisabledError(purpose)
+
     # Image calls are never cached: the screenshot varies per page and is not part
     # of the cache key, so caching would collide across different views.
     cache_key: Optional[str] = None

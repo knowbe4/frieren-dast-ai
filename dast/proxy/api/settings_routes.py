@@ -361,6 +361,14 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             budget = max(30, min(900, int(body["scan_budget_seconds"])))
             _scan_config["scan_budget_seconds"] = budget
             _Coord.SCAN_BUDGET_SECONDS = float(budget)
+
+        # Push the feature toggles into the components that consume them. The
+        # flags were historically persisted only; applying them here (and in
+        # ApiContext startup) makes "off" mean "no LLM call / no probe".
+        from dast.ai import purpose_gate as _pg
+        _pg.configure_from_scan_config(_scan_config)
+        from dast.plugins import passive_scanner as _ps
+        _ps.set_passive_enabled(bool(_scan_config.get("passive_enabled", True)))
         return {"ok": True, "config": _safe_scan_config()}
 
     return router

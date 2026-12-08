@@ -5,7 +5,62 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **validator: Closed-Question Judge in `red_team.py` + `schemas.py`** — `RED_TEAM_SCHEMA` now
+  requires six factual boolean `judge_answers` (`payload_reached_sink`,
+  `response_context_allows_impact`, `differs_from_clean_or_safe_behavior`,
+  `no_visible_mitigation`, `concrete_impact_evidenced`, `ambiguous_evidence`). Python code
+  (`_decide_from_judge()`) owns the final fail-closed verdict instead of trusting a free-form
+  LLM `confirmed` flag, while keeping backwards-compatible fallback for legacy mocks.
+- **scanner: deterministic Anti-Self-Targeting Guard (`active_checks.py`, `runner.py`)** —
+  registers Frieren's own local `dashboard_port` and `proxy_port` at startup and blocks both
+  direct probes in `_send()` and 3xx redirects via an `httpx` request event hook, without
+  blocking legitimate local targets on other ports (e.g. `:3000`, `:8081`, `:5001`).
+- **discovery: passive JS route & source map extractor (`dast/plugins/js_route_extractor.py`)** —
+  auto-loaded `ProxyPlugin` that passively extracts API routes (`fetch`, `axios`, high-signal
+  API path literals, capped at 30/bundle) and `//# sourceMappingURL=` targets from in-scope
+  JavaScript responses into `record_discovery_hit()`, and deterministically confirms exposed
+  `.js.map` files (`CWE-540`). `SessionStore._NOISE_EXTENSIONS` narrowed from `.map` to
+  `.css.map` so `.js.map` traffic is captured.
+- **idor: deterministic multi-account IDOR/BOLA oracle (`cross_session_idor_agent.py`)** —
+  adds unauthenticated boundary check (`401/403` vs public endpoint rejection), distinct
+  credential verification, explicit object-ID extraction (excluding self-scoped `/api/me`),
+  and deterministic JSON owner/PII leak proof (`bypass_validation=True`, zero LLM calls when
+  proven; LLM fallback retained for ambiguous responses).
+- **live benchmark: `--deterministic` and `--json-out` flags (`tests/live/vuln_bench.py`)** —
+  disables all scan-pipeline LLM toggles via `/api/scan-config`, tracks `held_for_review`
+  (`REV`), scores false positives per endpoint, and writes machine-readable JSON reports.
+
+### Changed
+- **mutator & SSRF performance (`mutator.py`, `ssrf_agent.py`)** — `next_payload()` now
+  short-circuits immediately when `purpose_gate.is_enabled("mutator")` is `False` (zero
+  prompt building, zero warning spam). `SsrfAgent` now gates mutator calls to real WAF blocks,
+  short-circuits on confirmed `bypass_validation=True` hits, and consolidates OOB polling to a
+  single 1.5s settle wait per parameter instead of sleeping after every probe.
+- **purpose gate completeness (`purpose_gate.py`)** — classified all 38 literal `purpose="..."`
+  call sites across `dast/` into scan-pipeline switches (`_FLAG_PURPOSES`) vs interactive
+  `NON_SCAN_PURPOSES`, enforced by an AST drift test in `test_ai_feature_toggles.py`.
+
 ### Fixed
+- **DVWA timeout false negatives (`file_read_agent.py`, `xss_agent.py`, `sqli_agent.py`,
+  `coordinator.py`)** — `FileReadAgent` and `XssAgent` now return immediately once a
+  deterministic `bypass_validation=True` finding is confirmed instead of timing out while
+  sweeping secondary cookies/headers; anchored boolean SQLi pairs now also preserve the
+  captured `clean_value` prefix (`<val>' AND 1=1-- -` / `<val>' AND 1=2-- -`) for
+  quoted-identifier queries (`WHERE id = '$id'`).
+- **boolean SQLi stability vs concurrent session banners (`sqli_agent.py`)** — anchored boolean
+  reproduction now inverts probe order (`false` immediately after `false`, then `true`) and
+  verifies an independent condition (`2=2` vs `2=3`), eliminating session-flash false
+  positives; status-code differentials (e.g. `200` vs `404`) validate status stability across
+  all passes without being discarded by transient body-length banners.
+- **deterministic FP hardening (`csrf_agent.py`, `nosql_agent.py`, `passive_scanner.py`,
+  `red_team.py`, `coordinator.py`)** — CSRF Check 4 restricted to `POST` with `Authorization`
+  stripped, simple-request `Content-Type` downgrade, and real `SameSite` propagation from
+  `SessionStore`; NoSQL error regex split into deterministic vs soft errors and affected-count
+  oracle restricted to operator payloads; `unauthenticated_endpoint.yaml` defaults to
+  `confirmed: false` until AI-validated; `Coordinator._validate` always runs deterministic
+  Stage-1 FP filtering even when `llm_validator=False`; open-redirect HTTP 200 canary requires
+  meta-refresh or JS location sink.
 - **browser: `browser_navigate` now carries fresh session cookies** — `navigate()` was missing
   the `ensure_fresh_cookies()` call that `browser_fetch` already had, so the Playwright context
   used stale (or cleared) cookies after login. The copilot could fetch authenticated data via

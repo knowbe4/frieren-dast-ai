@@ -7,7 +7,7 @@
 #
 # Products used:
 #   8887 * 8893 = 79,032,091   — two large primes, product unique
-#   9173 * 9181 = 84,232,313   — two large primes, alternative canary
+#   9173 * 9181 = 84,217,313   — two large primes, alternative canary
 #
 # Detection rule: look for the exact product as an isolated integer.
 # The raw payload (e.g. "{{8887*8893}}") must NOT appear in the response —
@@ -42,7 +42,7 @@ payloads:
       expected: "79032091"
       engines: [twig]
     - payload: "{{9173*9181}}"
-      expected: "84232313"
+      expected: "84217313"
       engines: [jinja2, twig, smarty, pebble]
 
   obfuscation:

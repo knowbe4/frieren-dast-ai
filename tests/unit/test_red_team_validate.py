@@ -345,6 +345,48 @@ async def test_ai_unavailable_does_not_hold_weak_finding(monkeypatch):
     assert confidence == pytest.approx(0.40)
 
 
+@pytest.mark.asyncio
+async def test_llm_disabled_mirrors_ai_unavailable_semantics(monkeypatch):
+    called = False
+
+    def _invoke_json(*args, **kwargs):
+        nonlocal called
+        called = True
+        return {"confirmed": True, "confidence": 0.9}
+
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", _invoke_json)
+
+    strong = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near 'x'")
+    confirmed, conf, reason = await red_team.validate(
+        strong, _FakeTarget(), confidence_threshold=0.5, llm_enabled=False,
+    )
+    assert called is False
+    assert confirmed is False
+    assert strong.needs_review is True
+    assert strong.ai_validated is False
+    assert conf == pytest.approx(0.80)
+    assert "disabled" in reason.lower()
+
+    weak = _FakeFinding(attack_type="unknown_future_type")
+    confirmed_w, conf_w, _ = await red_team.validate(
+        weak, _FakeTarget(), confidence_threshold=0.5, llm_enabled=False,
+    )
+    assert confirmed_w is False
+    assert weak.needs_review is False
+    assert conf_w == pytest.approx(0.40)
+
+    # Stage 1 deterministic FP filter still rejects JSON-XSS even with LLM off.
+    json_xss = _FakeFinding(attack_type="xss")
+    confirmed_fp, conf_fp, _ = await red_team.validate(
+        json_xss, _FakeTarget(headers={"content-type": "application/json"}),
+        confidence_threshold=0.5, llm_enabled=False,
+    )
+    assert confirmed_fp is False
+    assert json_xss.needs_review is False
+    assert conf_fp == 0.0
+
+
 # ── _detection_method — label honesty ────────────────────────────────────────
 
 def test_detection_method_ai_only_when_ai_validated():
@@ -408,3 +450,172 @@ async def test_prompt_includes_fenced_response_headers(monkeypatch):
     assert "<response_headers>" in seen["user"]
     assert "content-type: application/json" in seen["user"]
     assert "<payload>" in seen["user"] and "<evidence>" in seen["user"]
+
+
+# ── Closed-Question Judge (code owns the final decision) ───────────────────
+
+def _all_yes_judge(**overrides):
+    answers = {
+        "payload_reached_sink": True,
+        "response_context_allows_impact": True,
+        "differs_from_clean_or_safe_behavior": True,
+        "no_visible_mitigation": True,
+        "concrete_impact_evidenced": True,
+        "ambiguous_evidence": False,
+    }
+    answers.update(overrides)
+    return answers
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_confirms_when_all_criteria_pass(monkeypatch):
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(),
+        "confirmed": True,
+        "confidence": 0.9,
+        "exploit_scenario": "Arbitrary SQL manipulation",
+        "reasoning": "Raw SQL syntax error quoting payload",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, confidence, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is True
+    assert finding.needs_review is False
+    assert finding.ai_validated is True
+    assert confidence == pytest.approx(0.9)
+    assert "judge confirmed" in finding.reasoning
+    assert "Arbitrary SQL manipulation" in finding.reasoning
+    assert "judge confirmed" in reason
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_overrides_hallucinated_confirmed_true(monkeypatch):
+    """Even if the LLM outputs confirmed=True and confidence=0.95, failing ANY
+    of the 5 required criteria forces code-owned rejection."""
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(no_visible_mitigation=False),
+        "confirmed": True,
+        "confidence": 0.95,
+        "exploit_scenario": "none",
+        "reasoning": "CSP blocks inline scripts",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is False
+    assert "no_visible_mitigation=False" in finding.reasoning
+    assert "no_visible_mitigation=False" in reason
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_holds_for_review_when_ambiguous(monkeypatch):
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(ambiguous_evidence=True),
+        "confirmed": True,
+        "confidence": 0.85,
+        "exploit_scenario": "possible leak",
+        "reasoning": "Body was truncated before closing tag",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True
+    assert "ambiguous" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_fails_closed_on_missing_key(monkeypatch):
+    incomplete = _all_yes_judge()
+    del incomplete["concrete_impact_evidenced"]
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": incomplete,
+        "confirmed": True,
+        "confidence": 0.9,
+        "exploit_scenario": "",
+        "reasoning": "incomplete",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is False
+    assert "concrete_impact_evidenced=False" in reason
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_respects_llm_confirmed_false(monkeypatch):
+    """5/5 criteria true but the LLM's own verdict is confirmed=false: the two
+    disagree, so code must NOT auto-confirm — hold the finding for review."""
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(),
+        "confirmed": False,
+        "confidence": 0.9,
+        "exploit_scenario": "",
+        "reasoning": "On reflection the reflection is HTML-encoded",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True
+    assert "confirmed=false" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_missing_ambiguous_key_held_for_review(monkeypatch):
+    """A missing ambiguous_evidence answer is not proof of unambiguous
+    evidence: fail closed by holding for review instead of confirming."""
+    answers = _all_yes_judge()
+    del answers["ambiguous_evidence"]
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": answers,
+        "confirmed": True,
+        "confidence": 0.9,
+        "exploit_scenario": "",
+        "reasoning": "incomplete",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True
+    assert "ambiguous" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_judge_rejection_preserves_agent_needs_review(monkeypatch):
+    """An agent that already flagged its finding for human review (e.g. a
+    host-header OOB callback that may be a CDN artifact) must stay in the
+    review bucket even when the judge rejects it — the judge verdict only
+    adds review flags, it never wipes the agent's own."""
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(concrete_impact_evidenced=False),
+        "confirmed": False,
+        "confidence": 0.2,
+        "exploit_scenario": "",
+        "reasoning": "callback may be the CDN edge resolver",
+    })
+    finding = _FakeFinding(
+        attack_type="host_header", parameter="X-Forwarded-Host",
+        confirmed=False, needs_review=True, confidence=0.3,
+    )
+    confirmed, _, _ = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True

@@ -77,6 +77,40 @@ def _redirect_params(target: "CheckTarget") -> list[dict]:
     return params
 
 
+def _allowlist_bypass_canaries(value: str) -> List[str]:
+    """Canary URLs that keep the request's existing (allowed) URL verbatim.
+
+    A common SSRF/open-redirect guard is ``allowed = url.includes(prefix)``
+    (Juice Shop's ``/redirect`` does exactly this). The way through is to put
+    the allowed URL INSIDE the attacker URL:
+
+        https://dast-redirect-canary.invalid/?https://github.com/juice-shop/juice-shop
+
+    The string still contains the allowlisted value (guard passes) but the
+    browser navigates to our canary. The canary is derived from the param's
+    own current value, so it only fires where a real allowlist is in play.
+    """
+    v = (value or "").strip()
+    if not v or not (v.startswith(("http://", "https://", "/"))):
+        return []
+    out = [
+        f"https://{_CANARY_HOST}/?{v}",
+        f"//{_CANARY_HOST}/?{v}",
+        f"https://{_CANARY_HOST}/{v.lstrip('/')}",
+    ]
+    if v.startswith("/"):
+        # Common ``?return=/path`` allowlist: protocol-relative and absolute
+        # forms that still contain the allowed path verbatim.
+        out += [
+            f"//{_CANARY_HOST}{v}",
+            f"https://{_CANARY_HOST}{v}",
+        ]
+    else:
+        # Allowed absolute URL embedded as the canary's path/query.
+        out.append(f"https://{_CANARY_HOST}/%3F{v}")
+    return list(dict.fromkeys(out))
+
+
 class OpenRedirectAgent(VulnAgent):
     name = "Open Redirect Agent"
     attack_type = "open_redirect"
@@ -127,7 +161,10 @@ class OpenRedirectAgent(VulnAgent):
             if not param_name:
                 continue
 
-            for canary in _REDIRECT_CANARIES:
+            for canary in (
+                _REDIRECT_CANARIES
+                + _allowlist_bypass_canaries(str(param.get("value", "")))
+            ):
                 probe_key = f"{param_name}:{canary}"
                 if probe_key in tested:
                     continue

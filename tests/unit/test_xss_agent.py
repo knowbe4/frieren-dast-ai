@@ -50,6 +50,34 @@ def _no_browser(monkeypatch):
     monkeypatch.setattr("dast.agents.xss_agent._browser_confirm", _fake_browser_confirm)
 
 
+# ── JSON GET: no HTML sink, skip the payload spray ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_json_get_skips_payload_spray(monkeypatch):
+    """A GET returning JSON cannot reflect into an HTML sink or store state.
+
+    Only the baseline probe may be sent; spraying every XSS payload there burns
+    the per-endpoint budget (observed on Juice Shop's JSON API) with zero
+    chance of browser execution.
+    """
+    monkeypatch.setattr(
+        "dast.agents.xss_agent.get_filtered_payloads",
+        lambda *a, **k: ["<script>alert(1)</script>", "<img src=x onerror=alert(1)>"],
+    )
+    target = _target(url="https://app.test/rest/search?q=apple")
+    calls = []
+
+    async def fake_send(client, method, url, headers, body):
+        calls.append(url)
+        return _resp(200, '{"products": []}', content_type="application/json")
+
+    with patch("dast.agents.xss_agent._send", side_effect=fake_send):
+        findings = await XssAgent().run(target, MagicMock())
+
+    assert findings == []
+    assert len(calls) == 1  # baseline only — no payload requests
+
+
 # ── positive: reflected, unencoded ──────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -361,3 +389,39 @@ async def test_blind_oob_visits_render_pages_when_stored(monkeypatch):
                                     collaborator=collab)
     assert findings == []  # no callback fired
     assert "https://shop.test/api/comments" in visited  # same-URL GET render check
+
+
+@pytest.mark.asyncio
+async def test_xss_short_circuits_after_first_browser_confirmed_param(monkeypatch):
+    """Once param 1 confirms JS execution in the browser (bypass_validation=True),
+    XssAgent returns immediately instead of spraying secondary cookie/header params."""
+    target = _target(
+        url="https://example.com/xss_r/?name=hello",
+        params=[
+            {"name": "name", "location": "query", "value": "hello"},
+            {"name": "security", "location": "cookie", "value": "low"},
+        ],
+    )
+    touched_cookie = {"n": 0}
+
+    async def fake_send(client, method, url, headers, body):
+        from urllib.parse import parse_qs, urlparse
+        if "<" in (headers.get("Cookie", "") + headers.get("cookie", "")):
+            touched_cookie["n"] += 1
+        val = parse_qs(urlparse(url).query).get("name", ["hello"])[0]
+        return _resp(200, f"<html><body>Hello {val}</body></html>", content_type="text/html")
+
+    async def fake_browser_confirm(url, proxy_port, cookie_header=""):
+        return True, "confirmed"
+
+    monkeypatch.setattr("dast.agents.xss_agent._send", fake_send)
+    monkeypatch.setattr("dast.agents.xss_agent._browser_confirm", fake_browser_confirm)
+    monkeypatch.setattr("dast.agents.xss_agent.get_filtered_payloads",
+                        lambda *a, **k: ["<img src=x onerror=alert(1)>"])
+
+    findings = await XssAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].parameter == "name"
+    assert findings[0].bypass_validation is True
+    assert touched_cookie["n"] == 0

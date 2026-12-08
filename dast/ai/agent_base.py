@@ -99,8 +99,18 @@ class VulnAgent(ABC):
     attack_type: str = ""
     description: str = ""
 
+    # Agents that drive a browser through the live MITM proxy (XSS confirmation)
+    # must be constructed with the scan's proxy port instead of the default 8080.
+    accepts_proxy_port: bool = False
+
     def __init__(self) -> None:
         self.observations: List[AgentObservation] = []
+        # Number of probes this agent actually sent during run(). Reset by
+        # run_safe(); incremented by active_checks._send via the task-local
+        # _CURRENT_AGENT contextvar. Zero probes + zero findings means the
+        # agent self-gated (nothing applicable here) — not that the attack
+        # class was tested and found absent.
+        self.probe_count: int = 0
 
     def observe(self, kind: str, payload: str = "", signal: str = "") -> None:
         """Record a non-finding observation for the coordinator to consume."""
@@ -127,6 +137,10 @@ class VulnAgent(ABC):
         collaborator: Optional["CollaboratorService"] = None,
     ) -> List[AgentFinding]:
         """Wrapper that catches all exceptions so one agent can't kill others."""
+        from dast.scanners.active_checks import _CURRENT_AGENT
+
+        self.probe_count = 0
+        token = _CURRENT_AGENT.set(self)
         try:
             return await self.run(target, client, collaborator)
         except asyncio.CancelledError:
@@ -134,3 +148,5 @@ class VulnAgent(ABC):
         except Exception as exc:
             logger.warning("Agent crashed", agent=type(self).__name__, url=getattr(target, "url", ""), error=str(exc))
             return []
+        finally:
+            _CURRENT_AGENT.reset(token)

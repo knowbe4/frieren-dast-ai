@@ -139,6 +139,8 @@ class SsrfAgent(VulnAgent):
             )
             if finding:
                 findings.append(finding)
+                if finding.bypass_validation:
+                    return findings
 
         return findings
 
@@ -171,10 +173,9 @@ class SsrfAgent(VulnAgent):
                 payloads_to_try.append((resolved, token))
                 token_map[resolved] = token
 
-        for payload, token in payloads_to_try:
-            resp = await self._send_probe(target, client, param, payload)
-            await asyncio.sleep(1.5)
-
+        def _check_oob_hit(
+            payload: str, token: str, resp: "Optional[httpx.Response]",
+        ) -> Optional[AgentFinding]:
             # 5-B-2 redirect-chain proof: the payload pointed the collaborator's
             # 302 back at /follow/<TOKEN> — if the fetch FOLLOWED the redirect,
             # that second-stage request landed here. Deterministic allowlist-
@@ -220,6 +221,18 @@ class SsrfAgent(VulnAgent):
                     raw_request=raw_request,
                     raw_response=raw_response,
                 )
+            return None
+
+        sent_oob: List[tuple] = []
+        for payload, token in payloads_to_try:
+            resp = await self._send_probe(target, client, param, payload)
+            sent_oob.append((payload, token, resp))
+
+            # Opportunistic zero-sleep OOB check: catches instant callbacks
+            # (and synchronous test doubles) without sleeping per payload.
+            hit_finding = _check_oob_hit(payload, token, resp)
+            if hit_finding is not None:
+                return hit_finding
 
             # Inline: check for internal service responses.
             # Guard: GraphQL type/enum validation errors echo the payload back verbatim —
@@ -255,47 +268,52 @@ class SsrfAgent(VulnAgent):
                     extracted_data=extract_data,
                 )
 
-            # Blocked? Try a mutated bypass
+            # Blocked? Only invoke the LLM WAF-bypass mutator when a defence
+            # actually blocked this probe (matches sqli_agent discipline and
+            # avoids burning budget on every clean 200 OK).
             if resp is not None:
                 verdict = detect_block(resp.status_code, resp.text)
                 if verdict.is_block:
                     self.observe("waf_block", payload=payload, signal=verdict.signal)
-                original_blocked = verdict.is_block
-                mutation = await next_payload(
-                    attack_type="ssrf",
-                    original_payload=payload,
-                    parameter=param["name"],
-                    response_status=resp.status_code,
-                    response_snippet=resp.text[:400],
-                    iteration=0,
-                    tech_context=tech_context,
-                )
-                if mutation:
-                    mut_token = collaborator.issue_token()
-                    mut_payload = _resolve(
-                        mutation.payload, collaborator.host, collaborator.port, mut_token
+                    mutation = await next_payload(
+                        attack_type="ssrf",
+                        original_payload=payload,
+                        parameter=param["name"],
+                        response_status=resp.status_code,
+                        response_snippet=resp.text[:400],
+                        iteration=0,
+                        tech_context=tech_context,
                     )
-                    await self._send_probe(target, client, param, mut_payload)
-                    await asyncio.sleep(1.5)
-                    if collaborator.was_hit(mut_token):
-                        # A mutated payload got an OOB callback. Only record it as a
-                        # bypass if the original payload was actually blocked —
-                        # otherwise this is a normal mutation success, not a bypass,
-                        # and would pollute the per-host bypass memory.
-                        if original_blocked:
-                            self.observe("waf_bypass", payload=mut_payload, signal="OOB callback via mutated bypass payload")
-                        return AgentFinding(
-                            title="Server-Side Request Forgery (SSRF)",
-                            severity="high",
-                            cwe="CWE-918",
-                            attack_type="ssrf",
-                            evidence=f"OOB callback via bypass payload: {mutation.rationale}",
-                            payload=mut_payload,
-                            parameter=param["name"],
-                            url=target.url,
-                            request_method=target.method,
-                            bypass_validation=True,
+                    if mutation:
+                        mut_token = collaborator.issue_token()
+                        mut_payload = _resolve(
+                            mutation.payload, collaborator.host, collaborator.port, mut_token
                         )
+                        await self._send_probe(target, client, param, mut_payload)
+                        await asyncio.sleep(1.5)
+                        if collaborator.was_hit(mut_token):
+                            self.observe("waf_bypass", payload=mut_payload, signal="OOB callback via mutated bypass payload")
+                            return AgentFinding(
+                                title="Server-Side Request Forgery (SSRF)",
+                                severity="high",
+                                cwe="CWE-918",
+                                attack_type="ssrf",
+                                evidence=f"OOB callback via bypass payload: {mutation.rationale}",
+                                payload=mut_payload,
+                                parameter=param["name"],
+                                url=target.url,
+                                request_method=target.method,
+                                bypass_validation=True,
+                            )
+
+        # Single consolidated OOB settle wait per parameter (replaces per-payload
+        # 1.5s sleeps that burned >30s/param on non-vulnerable endpoints).
+        if sent_oob:
+            await asyncio.sleep(1.5)
+            for payload, token, resp in sent_oob:
+                hit_finding = _check_oob_hit(payload, token, resp)
+                if hit_finding is not None:
+                    return hit_finding
 
         # Layer 2: probe sibling hosts from service graph
         # These are real services in the same application — SSRF into them is high impact

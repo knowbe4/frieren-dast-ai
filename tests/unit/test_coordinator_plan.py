@@ -98,10 +98,10 @@ async def test_mine_params_true_is_returned(install_fake_client):
     assert mine_params is True
 
 
-# ── non-list agents falls through to signal-based fallback ────────────────
+# ── non-list agents falls through to full candidate fallback ──────────────
 
 @pytest.mark.asyncio
-async def test_non_list_agents_falls_back_to_signal_based(install_fake_client):
+async def test_non_list_agents_falls_back_to_full_candidates(install_fake_client):
     install_fake_client([_tool_response({"agents": "sqli", "reason": "malformed"})])
 
     agents, reason, mine_params = await Coordinator._plan(
@@ -111,7 +111,8 @@ async def test_non_list_agents_falls_back_to_signal_based(install_fake_client):
     )
 
     assert set(agents) == {"sqli", "secrets"}
-    assert "signal-based fallback" in reason
+    assert agents[0] == "sqli"
+    assert "full candidate fallback" in reason
     assert mine_params is False
 
 
@@ -130,10 +131,11 @@ async def test_llm_raises_falls_back_to_union_of_signal_and_candidate(monkeypatc
         candidate_types=["sqli", "secrets", "xss"],
     )
 
-    # xss is a canary-covered (injectable) type and not in signal_attack_types,
-    # so it's excluded — the fallback is signal types + non-injectable candidates.
-    assert set(agents) == {"sqli", "secrets"}
-    assert reason == "LLM failed — signal-based fallback"
+    # Full candidate dispatch: every relevant candidate runs, with canary-signalled
+    # types prioritised first so deterministic probes aren't gated out when LLM is down.
+    assert set(agents) == {"sqli", "secrets", "xss"}
+    assert agents[0] == "sqli"
+    assert reason == "LLM failed — full candidate fallback"
 
 
 @pytest.mark.asyncio
@@ -151,7 +153,7 @@ async def test_llm_raises_with_both_empty_falls_back_to_full_registry(monkeypatc
 
     assert agents  # never silently empty
     assert set(agents) == set(Coordinator._registry.keys())
-    assert reason == "LLM failed — signal-based fallback"
+    assert reason == "LLM failed — full candidate fallback"
 
 
 # ── prompt construction ────────────────────────────────────────────────────

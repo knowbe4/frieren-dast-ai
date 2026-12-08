@@ -1,7 +1,7 @@
 # Frieren DAST-AI Architecture
 
 **Version:** 0.9.0
-**Last Updated:** 2026-11-24
+**Last Updated:** 2026-12-06
 
 ---
 
@@ -108,10 +108,19 @@ Browser (or automated crawler)
   3. Red-Team Validator (dast/ai/red_team.py): confirms non-deterministic findings
        Stage 1: deterministic FP filter (dast/ai/fp_filter.py) — immediate discard
        Stage 2: pattern confidence estimate from evidence strength
-       Stage 3: LLM exploit-proof prompt — asks for exploitation scenario
-       Aggregated confidence: max(pattern_conf, browser_conf, llm_confidence)
-       Confirmed only if LLM agrees AND confidence >= threshold
-  Deterministic findings (time-based SQLi, LFI match, secrets) skip validator
+       Stage 3: Closed-Question Judge (dast/ai/schemas.py `judge_answers`) — LLM
+                answers 6 factual booleans; Python `_decide_from_judge()` owns
+                the fail-closed confirmed / needs_review / rejected verdict
+       When `llm_validator=False`, Stages 1–2 still run and plausible findings
+       land in `needs_review` (never auto-confirmed without deterministic proof)
+  Deterministic findings (SQLi error/boolean/time, LFI match, browser-confirmed
+  XSS, multi-account JSON IDOR proof, exposed .js.map, secrets) skip validator
+  Safety guard: `active_checks.is_self_targeting_url()` blocks direct probes and
+  3xx redirects targeting Frieren's own local proxy/dashboard ports.
+  Passive JS discovery: `dast/plugins/js_route_extractor.py` extracts API routes
+  and `//# sourceMappingURL=` hits from in-scope JS bundles without extra traffic.
+  Purpose gating: `dast/ai/purpose_gate.py` maps scan-config switches to all 38
+  LLM call purposes (enforced by AST drift test).
     |
     v
 [VulnAgents]                  dast/agents/

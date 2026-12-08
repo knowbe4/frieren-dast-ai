@@ -185,7 +185,9 @@ async def test_blind_signal_dispatches_sqli_in_no_llm_mode():
 
 
 @pytest.mark.asyncio
-async def test_no_signal_at_all_keeps_sqli_gated_out():
+async def test_no_signal_still_dispatches_candidates_in_no_llm_mode():
+    """Canaries act as a priority hint rather than an exclusion gate in no-LLM mode:
+    relevant candidate types still dispatch even without a canary echo/blind signal."""
     target = _target()
     with __import__("tests.unit.test_coordinator_run", fromlist=["_Registry"])._Registry():
         Coordinator.register(_SqliAgent)
@@ -195,4 +197,4 @@ async def test_no_signal_at_all_keeps_sqli_gated_out():
             out = await Coordinator.run(target, MagicMock(), use_llm_planner=False,
                                         budget_seconds=5.0, return_outcome=True)
 
-    assert "sqli" not in out.agents_ran
+    assert "sqli" in out.agents_ran

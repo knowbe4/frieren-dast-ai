@@ -184,6 +184,20 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 qs.finish(entry_id, 0, "skipped", "URL is out of scope — configure scope in Proxy → Settings")
                 return
 
+            # The dashboard's "Active scanning" switch is an operator-level kill
+            # switch: off means no active probes at all (plugins, mining, agents).
+            # It was persisted but never read, so disabling it did nothing.
+            # Nothing is probed here, so the entry is only reported "skipped" —
+            # never persisted as scanned-safe, which would hide an untested
+            # endpoint from coverage and from a later real scan.
+            if runner._engine_config.get("active_enabled", True) is False:
+                logger.info("Scan skipped — active scanning disabled", url=entry.url)
+                log_event("scan-worker", "info",
+                          f"Active scanning disabled — {entry.method} {entry.url}",
+                          url=entry.url, source="agent")
+                qs.finish(entry_id, 0, "skipped", "Active scanning is disabled in Scan Settings")
+                return
+
             # Active plugins (deterministic, no AI) run on every in-scope scan,
             # with AI mode on or off — they confirm with deterministic evidence.
             # Endpoints without injectable params still qualify (e.g. header
@@ -195,7 +209,10 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 except Exception as exc:
                     logger.warning("Active plugins failed", url=entry.url, error=str(exc))
 
-            target = _entry_to_check_target(entry, store=runner._store)
+            # Read the live listener port at build time: a runtime rebind can
+            # move it after the worker started.
+            target = _entry_to_check_target(entry, store=runner._store,
+                                            proxy_port=runner._proxy_port)
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:
@@ -310,6 +327,8 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     taint_store=runner._store.taint_store,
                     budget_ceiling=budget_ceiling,
                     return_outcome=True,
+                    use_llm_planner=bool(runner._engine_config.get("llm_planner", True)),
+                    use_llm_validator=bool(runner._engine_config.get("llm_validator", True)),
                 )
                 findings = outcome.findings
             except asyncio.CancelledError:

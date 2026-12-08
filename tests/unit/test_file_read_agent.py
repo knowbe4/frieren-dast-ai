@@ -132,3 +132,31 @@ async def test_body_location_injection_detects_file_content():
 
     assert len(findings) == 1
     assert findings[0].parameter == "template"
+
+
+@pytest.mark.asyncio
+async def test_lfi_short_circuits_after_first_deterministic_confirmation():
+    """Once param 1 proves LFI deterministically, FileReadAgent must return
+    immediately rather than spraying remaining cookie/header params."""
+    target = _target(
+        url="https://example.com/fi/?page=include.php",
+        params=[
+            {"name": "page", "location": "query", "value": "include.php"},
+            {"name": "PHPSESSID", "location": "cookie", "value": "abc"},
+        ],
+    )
+    touched_cookie = {"n": 0}
+
+    async def fake_send(client, method, url, headers, body):
+        if "passwd" in (headers.get("Cookie", "") + headers.get("cookie", "")):
+            touched_cookie["n"] += 1
+        if "etc" in url and "passwd" in url:
+            return _resp(200, "root:x:0:0:root:/root:/bin/bash")
+        return _resp(200, "normal content")
+
+    with patch("dast.agents.file_read_agent._send", side_effect=fake_send):
+        findings = await FileReadAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].parameter == "page"
+    assert touched_cookie["n"] == 0

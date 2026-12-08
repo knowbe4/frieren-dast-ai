@@ -10,7 +10,8 @@ a lucky LLM planner pick. These tests pin the structural rules that light them u
 
 from __future__ import annotations
 
-from dast.ai.coordinator import _select_attack_types_for_params
+from dast.ai.agent_base import VulnAgent
+from dast.ai.coordinator import Coordinator, _select_attack_types_for_params
 from dast.scanners.active_checks import CheckTarget
 
 
@@ -108,6 +109,26 @@ def test_json_param_gains_prototype_pollution():
     assert "prototype_pollution" in _select_attack_types_for_params(target, None)
 
 
+def test_json_body_param_dispatches_nosql_even_for_opaque_scalar_id():
+    """PATCH /rest/products/reviews body `{id: "AYj8..."}` is a Mongo filter.
+
+    The opaque seed id classifies as numeric_id/string, neither of which lists
+    nosql — but `location: body` means it is interpolated into a NoSQL query.
+    """
+    target = _target(
+        method="PATCH",
+        url="https://app.test/rest/products/reviews",
+        body='{"id": "AYj8MJvcR2Fxdd8tA", "message": "x"}',
+        params=[{"name": "id", "location": "body", "value": "AYj8MJvcR2Fxdd8tA"}],
+    )
+    assert "nosql" in _select_attack_types_for_params(target, None)
+
+
+def test_query_numeric_id_does_not_gain_nosql_from_body_rule():
+    target = _target(params=[{"name": "id", "location": "query", "value": "42"}])
+    assert "nosql" not in _select_attack_types_for_params(target, None)
+
+
 def test_boolean_param_gains_prototype_pollution_only():
     """Boolean values used to map to NOTHING (documented as 'no injection surface'),
     which also excluded the pollution-by-flip pattern; injection classes stay out."""
@@ -136,3 +157,41 @@ def test_plain_http_target_skips_http2():
     """Plain-http never negotiates ALPN — dispatching there is pure waste."""
     target = _target(url="http://app.test/items")
     assert "http2" not in _select_attack_types_for_params(target, None)
+
+
+# ── agent construction: live proxy port for browser-driving agents ───────────
+
+class _DummyAgent(VulnAgent):
+    name = "Dummy Agent"
+    attack_type = "dummy_test"
+    description = "test-only agent without proxy-port support"
+
+    async def run(self, target, client, collaborator=None):
+        return []
+
+
+def test_instantiate_agent_injects_scan_proxy_port_into_xss():
+    """Browser confirmation must dial the listener this scan uses, not :8080.
+
+    Regression for ERR_PROXY_CONNECTION_FAILED on the Juice Shop bench, which
+    runs the proxy on 18080 while XssAgent defaulted to 8080.
+    """
+    from dast.agents.xss_agent import XssAgent
+
+    target = _target(url="https://app.test/items")
+    target.proxy_port = 18080
+    agent = Coordinator._instantiate_agent("xss", target)
+    assert isinstance(agent, XssAgent)
+    assert agent._proxy_port == 18080
+
+
+def test_instantiate_agent_leaves_non_browser_agents_unchanged():
+    Coordinator.register(_DummyAgent)
+    try:
+        target = _target()
+        target.proxy_port = 18080
+        agent = Coordinator._instantiate_agent("dummy_test", target)
+        assert type(agent) is _DummyAgent
+        assert not getattr(agent, "accepts_proxy_port", False)
+    finally:
+        Coordinator._registry.pop("dummy_test", None)

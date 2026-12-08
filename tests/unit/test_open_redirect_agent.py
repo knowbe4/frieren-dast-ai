@@ -30,6 +30,64 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_allowlist_bypass_canaries_embed_allowed_url_inside_canary():
+    """The bypass keeps the allowlisted URL verbatim (so ``url.includes()``
+    passes) while the browser lands on the canary host."""
+    from dast.agents.open_redirect_agent import _allowlist_bypass_canaries
+
+    allowed = "https://github.com/juice-shop/juice-shop"
+    out = _allowlist_bypass_canaries(allowed)
+
+    assert f"https://dast-redirect-canary.invalid/?{allowed}" in out
+    assert all("dast-redirect-canary.invalid" in c for c in out)
+    assert all(allowed in c for c in out)
+
+
+def test_allowlist_bypass_only_generated_for_url_like_values():
+    from dast.agents.open_redirect_agent import _allowlist_bypass_canaries
+
+    assert _allowlist_bypass_canaries("hello") == []
+    assert _allowlist_bypass_canaries("") == []
+
+
+def test_allowlist_bypass_handles_relative_path_allowlists():
+    from dast.agents.open_redirect_agent import _allowlist_bypass_canaries
+
+    out = _allowlist_bypass_canaries("/home")
+    assert "//dast-redirect-canary.invalid/home" in out
+    assert "https://dast-redirect-canary.invalid/home" in out
+
+
+def test_agent_confirms_allowlist_bypass_redirect():
+    """End-to-end: param value is an allowlisted URL; the derived canary is
+    accepted and the response Location points at the canary."""
+    agent = orr.OpenRedirectAgent()
+    allowed = "https://github.com/juice-shop/juice-shop"
+
+    async def fake_send(client, method, url, headers, body, payload=None):
+        accepted = bool(
+            payload and "dast-redirect-canary.invalid" in payload and allowed in payload
+        )
+        r = MagicMock()
+        r.status_code = 302 if accepted else 406
+        r.text = ""
+        r.headers = {"location": payload} if r.status_code == 302 else {}
+        r.url = url
+        r.request = MagicMock(method=method, url=url, headers={}, content=b"")
+        return r
+
+    target = _target(
+        [{"name": "to", "value": allowed, "location": "query"}],
+        url=f"https://in.scope/redirect?to={allowed}",
+    )
+    with patch.object(orr, "_send", new=AsyncMock(side_effect=fake_send)):
+        findings = _run(agent.run(target, MagicMock()))
+
+    assert len(findings) == 1
+    assert findings[0].payload.endswith(allowed)
+    assert findings[0].bypass_validation is True
+
+
 def test_non_redirect_param_is_not_probed():
     """A param named 'message' with a plain string value is never a redirect
     sink — the agent must send zero probes."""

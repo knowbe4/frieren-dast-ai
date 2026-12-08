@@ -45,8 +45,16 @@ _FOLLOWUP_MAP = {
     "ssti": ["cmdi", "sqli"],
     "cmdi": ["ssti", "sqli"],
     "xss": ["ssti"],
-    "idor": ["auth_bypass"],
+    "idor": ["auth_bypass", "bfla"],
     "lfi": ["ssrf"],
+    # Both make the server fetch/parse an attacker-controlled resource; a
+    # working XXE often doubles as an SSRF primitive.
+    "xxe": ["ssrf"],
+    # A weak/forgeable token is an authentication problem first: the natural
+    # next question is whether the endpoint can be reached with no token at
+    # all, and then whether object-level authorization holds.
+    "jwt": ["auth_bypass", "idor"],
+    "auth_bypass": ["idor", "bfla"],
 }
 
 

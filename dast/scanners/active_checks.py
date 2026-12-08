@@ -22,9 +22,12 @@ Checks implemented:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
+import socket
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional
 from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
@@ -38,6 +41,14 @@ if TYPE_CHECKING:
     from dast.discovery.models import DiscoveryContext
 
 logger = get_logger(__name__)
+
+# Agent currently executing in this task's context. ``_send`` increments its
+# ``probe_count`` so the coordinator can tell "this agent actually probed and
+# found nothing" from "this agent self-gated on an inapplicable endpoint and
+# never sent a request". Only the former may be recorded as host-wide
+# ineffectiveness; the latter is no evidence at all (a self-gated open-redirect
+# agent on a JSON search API must not veto open_redirect on /redirect).
+_CURRENT_AGENT: "ContextVar[Optional[object]]" = ContextVar("dast_current_agent", default=None)
 
 
 @dataclass
@@ -93,6 +104,20 @@ class CheckTarget:
     # evaluated on this endpoint (canary-probed candidates + dispatched agents), so the
     # scan worker can persist per-dimension coverage onto the ProxyEntry. Not an input.
     attempted_attack_types: List[str] = None
+    # Proxy listener this scan's traffic flows through. XssAgent needs it to drive
+    # the confirmation browser through the same MITM proxy (and therefore the same
+    # captured session); a hardcoded 8080 breaks every non-default listener.
+    proxy_port: int = 8080
+    # Lowercase cookie name -> observed SameSite attribute ("strict"|"lax"|"none")
+    # captured from earlier Set-Cookie headers in the session jar. Lets CsrfAgent
+    # know when the session cookie set at /login already enforces SameSite even
+    # though the POST response does not re-emit Set-Cookie.
+    cookie_samesite: Optional[Dict[str, str]] = None
+
+    @property
+    def path(self) -> str:
+        """Request path component of ``url`` (agents log/dedup by endpoint)."""
+        return urlparse(self.url).path or "/"
 
 
 # ── request/response capture ───────────────────────────────────────────────
@@ -121,12 +146,184 @@ def _fmt_http_pair(resp: httpx.Response, max_body: int = 4000) -> tuple[str, str
 
 # ── httpx client factory ───────────────────────────────────────────────────
 
+# ── Anti-self-targeting guard ──────────────────────────────────────────────
+# Prevent active probes (or 3xx redirects followed by a client) from ever
+# hitting Frieren's own dashboard API or proxy listener ports on this machine.
+# Legitimate local targets on other ports (e.g. Juice Shop :3000, DVWA :8081,
+# VAmPI :5001) remain completely unaffected: the block is port-scoped.
+#
+# Hosts are normalised (case, trailing dot, brackets, IPv4-mapped IPv6, legacy
+# integer/hex/short IPv4 spellings) and names are resolved, so ``localhost.``,
+# ``[::ffff:127.0.0.1]``, ``2130706433`` or a DNS name pointing at 127.0.0.1 /
+# this host's own LAN IP (dashboard bound to 0.0.0.0) cannot slip through.
+# Resolution only happens when the port is reserved, results are cached, and a
+# resolution failure fails OPEN (an unresolvable name cannot reach a local
+# socket, and failing closed would break scans on flaky DNS).
+_RESERVED_LOCAL_PORTS: set[int] = set()
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_LEGACY_IPV4_CHARS = frozenset("0123456789abcdefx.")
+_RESOLVE_TTL_S = 300.0
+_RESOLVE_CACHE_MAX = 1024
+_resolve_cache: Dict[str, "tuple[float, frozenset[str]]"] = {}
+_local_ips_cache: "Optional[frozenset[str]]" = None
+
+
+class _SelfTargetingBlockedError(RuntimeError):
+    """Raised by the httpx request hook when a request targets Frieren's own local ports."""
+
+
+def register_local_reserved_ports(*ports: Optional[int]) -> None:
+    """Register local listener ports (dashboard, proxy) that probes must never target."""
+    for port in ports:
+        if port is not None and int(port) > 0:
+            _RESERVED_LOCAL_PORTS.add(int(port))
+
+
+def reset_local_reserved_ports() -> None:
+    """Clear registered reserved ports and resolution caches (tests)."""
+    global _local_ips_cache
+    _RESERVED_LOCAL_PORTS.clear()
+    _resolve_cache.clear()
+    _local_ips_cache = None
+
+
+def _normalise_host(hostname: str) -> str:
+    return (hostname or "").strip().lower().strip("[]").rstrip(".")
+
+
+def _parse_ip(host: str) -> "Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]":
+    """Parse ``host`` as an IP literal, unwrapping IPv4-mapped IPv6 and accepting
+    the legacy IPv4 spellings the OS resolver honours (``2130706433``,
+    ``0x7f000001``, ``127.1``, ``0177.0.0.1``)."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        if not host or not set(host) <= _LEGACY_IPV4_CHARS:
+            return None
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _discover_local_interface_ips() -> "set[str]":
+    """Best-effort addresses of this host's outbound interfaces. A connected UDP
+    socket sends no packet and needs no DNS; it just reports the routed source IP."""
+    ips: "set[str]" = set()
+    for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe, 9))
+                ips.add(sock.getsockname()[0])
+        except OSError:
+            continue
+    return ips
+
+
+def _local_interface_ips() -> "frozenset[str]":
+    global _local_ips_cache
+    if _local_ips_cache is None:
+        normalised = set()
+        for raw in _discover_local_interface_ips():
+            ip = _parse_ip(raw)
+            if ip is not None:
+                normalised.add(str(ip))
+        _local_ips_cache = frozenset(normalised)
+    return _local_ips_cache
+
+
+def _is_local_ip(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    return ip.is_loopback or ip.is_unspecified or str(ip) in _local_interface_ips()
+
+
+def _cached_resolution(host: str) -> "Optional[frozenset[str]]":
+    hit = _resolve_cache.get(host)
+    if hit is not None and time.monotonic() - hit[0] < _RESOLVE_TTL_S:
+        return hit[1]
+    return None
+
+
+def _resolve_host_ips(host: str) -> "frozenset[str]":
+    """Resolve ``host`` (cached). Fails open: errors yield an empty set."""
+    cached = _cached_resolution(host)
+    if cached is not None:
+        return cached
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        ips = frozenset(str(info[4][0]) for info in infos)
+    except (OSError, UnicodeError, ValueError):
+        ips = frozenset()
+    if len(_resolve_cache) >= _RESOLVE_CACHE_MAX:
+        _resolve_cache.clear()
+    _resolve_cache[host] = (time.monotonic(), ips)
+    return ips
+
+
+def _reserved_target_host(url: str) -> Optional[str]:
+    """Normalised host of ``url`` when it targets a reserved port, else None."""
+    if not _RESERVED_LOCAL_PORTS or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    if port not in _RESERVED_LOCAL_PORTS:
+        return None
+    return _normalise_host(parsed.hostname or "")
+
+
+def _needs_dns(host: str) -> bool:
+    return bool(host) and host not in _LOOPBACK_NAMES and not host.endswith(".localhost") \
+        and _parse_ip(host) is None
+
+
+def is_self_targeting_url(url: str) -> bool:
+    """True when ``url`` points to this machine on one of Frieren's reserved local ports."""
+    host = _reserved_target_host(url)
+    if not host:
+        return False
+    if host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return True
+    ip = _parse_ip(host)
+    if ip is not None:
+        return _is_local_ip(ip)
+    for raw in _resolve_host_ips(host):
+        resolved = _parse_ip(raw)
+        if resolved is not None and _is_local_ip(resolved):
+            return True
+    return False
+
+
+async def is_self_targeting_url_async(url: str) -> bool:
+    """Event-loop-safe :func:`is_self_targeting_url`: an uncached DNS lookup for a
+    reserved-port URL runs in a worker thread instead of blocking the loop."""
+    host = _reserved_target_host(url)
+    if host and _needs_dns(host) and _cached_resolution(host) is None:
+        await asyncio.to_thread(_resolve_host_ips, host)
+    return is_self_targeting_url(url)
+
+
+async def _guard_self_targeting_request(request: httpx.Request) -> None:
+    """httpx request hook: blocks direct or redirected requests to Frieren's own ports."""
+    if await is_self_targeting_url_async(str(request.url)):
+        raise _SelfTargetingBlockedError(
+            f"Blocked self-targeting request to reserved local port: {request.url}"
+        )
+
+
 def _client(proxy_url: Optional[str] = None, timeout: float = 10.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
         timeout=httpx.Timeout(timeout),
         verify=False,
         proxy=proxy_url or None,
+        event_hooks={"request": [_guard_self_targeting_request]},
     )
 
 
@@ -749,14 +946,37 @@ async def _send(
     source: str = "agent",
     timeout: "Optional[float]" = None,
     pace: bool = True,
+    use_cookie_jar: bool = True,
 ) -> "Optional[httpx.Response]":
+    """Send one probe through the shared client.
+
+    ``use_cookie_jar=False`` sends ONLY the cookies in ``headers``: httpx
+    otherwise attaches every cookie the target set earlier in the scan (the
+    shared client's jar) to a request that carries no Cookie header, so an
+    "unauthenticated" / "no-cookie" control would silently ride a session.
+    """
     from urllib.parse import urlparse as _up
     hostname = _up(url).hostname or url
+
+    # Deterministic self-targeting boundary: never allow a probe to hit
+    # Frieren's own dashboard API or proxy listener ports on this machine.
+    if await is_self_targeting_url_async(url):
+        logger.warning("Blocked self-targeting probe", url=url)
+        return None
 
     # Circuit breaker: once a host is confirmed unreachable, stop probing it —
     # every further request would just fail and flood the history.
     if is_host_dead(hostname):
         return None
+
+    # Attribute this probe to the agent whose task is running, if any. Used by
+    # the coordinator to decide whether a "no finding" result is real evidence.
+    _agent = _CURRENT_AGENT.get()
+    if _agent is not None:
+        try:
+            _agent.probe_count += 1
+        except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+            pass
 
     # Noise governor (3-G): when a profile is active, take the paced slot BEFORE
     # the scan concurrency controls so a probe parked by pacing (bucket deficit,
@@ -801,13 +1021,25 @@ async def _send(
                 request_timeout = (
                     httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT
                 )
-                resp = await client.request(
-                    method=method,
-                    url=url,
-                    headers=forward_headers,
-                    content=content,
-                    timeout=request_timeout,
-                )
+                if use_cookie_jar:
+                    resp = await client.request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                else:
+                    request = client.build_request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                    if not any(k.lower() == "cookie" for k in forward_headers):
+                        request.headers.pop("cookie", None)
+                    resp = await client.send(request)
                 # Feed the server round-trip to the adaptive limiter. A time-based
                 # SLEEP probe legitimately runs long, so it is not a congestion signal;
                 # exclude it (the caller passes an explicit timeout for those).
@@ -1502,6 +1734,8 @@ async def run_active_checks(
     budget_ceiling: Optional[float] = None,
     replan: bool = False,
     return_outcome: bool = False,
+    use_llm_planner: bool = True,
+    use_llm_validator: bool = True,
 ):
     """
     Run all active checks against a single endpoint via the Coordinator.
@@ -1523,6 +1757,15 @@ async def run_active_checks(
         logger.info("Skipping scan — host previously unreachable", host=hostname, url=target.url)
         return ScanOutcome(blockers=["host_dead"]) if return_outcome else []
 
+    # Agents that need the proxy listener (XSS browser confirmation) read it from
+    # the target, so a non-default --proxy-port still confirms through the live
+    # proxy instead of silently failing to connect to :8080.
+    if proxy_url:
+        try:
+            target.proxy_port = urlparse(proxy_url).port or target.proxy_port
+        except ValueError:
+            pass
+
     async with _client(proxy_url, timeout) as client:
         # Seed unique taint markers into every entry point before attacking, so
         # cross-endpoint data flows (stored/second-order) can be correlated as the
@@ -1543,4 +1786,6 @@ async def run_active_checks(
                 budget_ceiling=budget_ceiling,
                 replan=replan,
                 return_outcome=return_outcome,
+                use_llm_planner=use_llm_planner,
+                use_llm_validator=use_llm_validator,
             )

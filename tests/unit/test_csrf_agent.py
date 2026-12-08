@@ -72,7 +72,9 @@ def test_samesite_protects(cookie, protected):
 async def test_tokenless_cookie_auth_no_samesite_flags_csrf():
     target = _target()  # cookie auth, no token param/header
 
-    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        if not any(k.lower() == "cookie" for k in (headers or {})):
+            return _resp(302, "")  # cookie-authenticated: no cookie -> login redirect
         return _resp(200, "ping ok")  # server ignores Origin -> similar response
 
     with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
@@ -82,6 +84,9 @@ async def test_tokenless_cookie_auth_no_samesite_flags_csrf():
     assert findings[0].attack_type == "csrf"
     assert findings[0].cwe == "CWE-352"
     assert "SameSite" in findings[0].title
+    # Every precondition was proven deterministically, so this must not depend
+    # on the LLM validator (which is unavailable in no-AI mode).
+    assert findings[0].bypass_validation is True
 
 
 # ── Check 4: negative — no cookie (header/bearer auth) is not CSRF ───────────
@@ -136,7 +141,129 @@ async def test_origin_validation_blocks_finding():
     assert calls["n"] == 2  # baseline + cross-origin probe both sent
 
 
-# ── negative — non-state-changing method is skipped entirely ─────────────────
+@pytest.mark.asyncio
+async def test_bearer_api_with_incidental_cookie_is_not_csrf():
+    """A Bearer-authenticated endpoint that also carries an incidental cookie
+    (e.g. language/analytics) must not FP: Check 4 strips Authorization on the
+    forged cross-origin replay, so the server rejects with 401."""
+    target = _target(headers={
+        "cookie": "language=en",
+        "authorization": "Bearer secret-jwt",
+        "content-type": "application/x-www-form-urlencoded",
+    })
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        if hdrs.get("authorization") == "Bearer secret-jwt":
+            return _resp(200, "ok")
+        return _resp(401, "unauthorized")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_strict_json_post_rejecting_text_plain_is_not_csrf():
+    """A cookie-authenticated JSON POST that enforces Content-Type: application/json
+    (rejects text/plain with 415) cannot be forged by a cross-site <form>."""
+    target = _target(
+        headers={"cookie": "sid=abc", "content-type": "application/json"},
+        body='{"amount": 100}',
+    )
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        if "application/json" in hdrs.get("content-type", ""):
+            return _resp(200, '{"ok": true}')
+        return _resp(415, "Unsupported Media Type")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_non_simple_method_patch_is_not_flagged_by_check4():
+    """PUT/PATCH/DELETE always trigger a CORS preflight in browsers and are not
+    directly forgeable by Check 4's cross-site <form> model."""
+    target = CheckTarget(
+        method="PATCH",
+        url="https://example.com/api/profile",
+        headers={"cookie": "sid=abc", "content-type": "text/plain"},
+        body="name=x",
+        params=[{"name": "name", "location": "body", "value": "x"}],
+    )
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        return _resp(200, "ok")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_samesite_from_cookie_jar_prevents_check4_fp():
+    """Session cookie set with SameSite=Lax at /login (not re-emitted on POST)
+    is carried in target.cookie_samesite and prevents a Check 4 FP."""
+    target = _target()
+    target.cookie_samesite = {"phpsessid": "lax"}
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        return _resp(200, "ping ok")  # no Set-Cookie on the POST response
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_incidental_samesite_cookie_does_not_mask_unprotected_session_cookie():
+    """A non-session cookie (e.g. theme=dark; SameSite=Lax) must not suppress
+    a real CSRF when the session cookie (PHPSESSID) has no SameSite."""
+    target = _target(headers={"cookie": "PHPSESSID=abc; theme=dark"})
+    target.cookie_samesite = {"theme": "lax"}
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        if not any(k.lower() == "cookie" for k in (headers or {})):
+            return _resp(302, "")
+        return _resp(200, "ping ok")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].attack_type == "csrf"
+
+
+def test_session_store_and_adapter_propagate_cookie_samesite():
+    """Set-Cookie SameSite observed on /login flows through SessionStore into
+    CheckTarget.cookie_samesite for subsequent POSTs on the same host."""
+    from dast.proxy.check_target_adapter import _entry_to_check_target
+    from dast.proxy.session_store import SessionStore
+
+    store = SessionStore()
+    login_id = store.new_entry("POST", "https://example.com/login", {}, b"u=a&p=b")
+    store.complete_entry(
+        login_id, 200,
+        {"content-type": "text/html", "set-cookie": "PHPSESSID=abc; Path=/; HttpOnly; SameSite=Lax"},
+        b"ok", 5.0,
+    )
+    post_id = store.new_entry(
+        "POST", "https://example.com/exec/",
+        {"cookie": "PHPSESSID=abc", "content-type": "application/x-www-form-urlencoded"},
+        b"ip=127.0.0.1",
+    )
+    store.complete_entry(post_id, 200, {"content-type": "text/html"}, b"ok", 5.0)
+
+    target = _entry_to_check_target(store.get_entry(post_id), store=store)
+    assert target is not None
+    assert target.cookie_samesite == {"phpsessid": "lax"}
 
 @pytest.mark.asyncio
 async def test_get_method_is_skipped():
@@ -188,3 +315,165 @@ async def test_body_param_swap_not_a_false_positive_when_header_token_validated(
     # Header swap → 403 (rejected), body swap guarded off → NO Random/Removal false positive.
     assert not [f for f in findings if "Random Token" in f.title], findings
     assert not [f for f in findings if "Removal" in f.title], findings
+
+
+# ── Check 4: deterministic-confirmation guards (review regressions) ──────────
+
+def _lower(headers):
+    return {k.lower(): v for k, v in (headers or {}).items()}
+
+
+@pytest.mark.asyncio
+async def test_custom_auth_header_is_not_forwarded_in_forged_replay():
+    """A cookie + custom X-Auth-Token endpoint: a cross-site <form> cannot send
+    X-Auth-Token, so the forged replay must drop it (allowlist), and the server's
+    401 then proves the request is not forgeable -> no finding."""
+    target = _target(headers={
+        "cookie": "sid=abc",
+        "x-auth-token": "secret",
+        "content-type": "application/x-www-form-urlencoded",
+    })
+    seen = []
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        hdrs = _lower(headers)
+        seen.append(hdrs)
+        if hdrs.get("x-auth-token") == "secret":
+            return _resp(200, "saved ok")
+        return _resp(401, "unauthorized")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert findings == []
+    forged = [h for h in seen if h.get("origin") == "https://evil.example.com"]
+    assert forged and all("x-auth-token" not in h for h in forged)
+
+
+def test_forged_headers_are_an_allowlist_of_form_sendable_headers():
+    from dast.agents.csrf_agent import _build_forged_cross_origin_headers
+
+    forged = _lower(_build_forged_cross_origin_headers({
+        "Cookie": "sid=abc",
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Accept-Language": "en",
+        "User-Agent": "UA",
+        "X-Auth-Token": "secret",
+        "X-Session-Id": "s1",
+        "Authorization": "Bearer x",
+        "X-Api-Key": "k",
+        "Origin": "https://app.example.com",
+        "Referer": "https://app.example.com/page",
+    }))
+    assert forged["cookie"] == "sid=abc"
+    assert forged["content-type"] == "text/plain"
+    assert forged["origin"] == "https://evil.example.com"
+    assert forged["referer"] == "https://evil.example.com/attack.html"
+    for gone in ("x-auth-token", "x-session-id", "authorization", "x-api-key"):
+        assert gone not in forged
+
+
+@pytest.mark.asyncio
+async def test_forged_replay_accepted_without_any_cookie_is_not_deterministic():
+    """Only a tracking cookie (_ga) and the endpoint accepts the forged request
+    even with NO cookie at all -> authority is not cookie-borne; the finding must
+    go to the Red Team (bypass_validation=False), not be auto-confirmed."""
+    target = _target(headers={
+        "cookie": "_ga=GA1.2.111.222",
+        "content-type": "application/x-www-form-urlencoded",
+    })
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        return _resp(200, "saved ok")  # accepted with or without the cookie
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].bypass_validation is False
+
+
+@pytest.mark.asyncio
+async def test_no_cookie_control_is_sent_without_cookie_and_without_cookie_jar():
+    target = _target()
+    controls = []
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        hdrs = _lower(headers)
+        if hdrs.get("origin") == "https://evil.example.com" and "cookie" not in hdrs:
+            controls.append(kw)
+            return _resp(302, "")
+        return _resp(200, "ping ok")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert len(controls) == 1
+    assert controls[0].get("use_cookie_jar") is False
+    assert len(findings) == 1 and findings[0].bypass_validation is True
+
+
+@pytest.mark.asyncio
+async def test_forged_replay_with_error_body_is_not_deterministic():
+    """200 of similar size but the body is an application error -> not proven
+    accepted; must not be auto-confirmed."""
+    target = _target(headers={
+        "cookie": "sid=abc",
+        "content-type": "application/x-www-form-urlencoded",
+    })
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        hdrs = _lower(headers)
+        if "cookie" not in hdrs:
+            return _resp(401, "unauthorized")
+        if hdrs.get("origin") == "https://evil.example.com":
+            return _resp(200, '{"success":false,"error":"bad origin"}')
+        return _resp(200, '{"success":true,"result":"saved ok!!"}')
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert all(f.bypass_validation is False for f in findings)
+
+
+@pytest.mark.asyncio
+async def test_forged_replay_with_dissimilar_content_is_not_deterministic():
+    """Same size, 200, but entirely different content (e.g. a login/landing
+    page) -> not proven accepted; must not be auto-confirmed."""
+    target = _target(headers={
+        "cookie": "sid=abc",
+        "content-type": "application/x-www-form-urlencoded",
+    })
+    baseline = "<html><body><p>Your settings were saved.</p></body></html>"
+    other = "<div class='x'>" + "Z" * (len(baseline) - 21) + "</div>"
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None, **kw):
+        hdrs = _lower(headers)
+        if "cookie" not in hdrs:
+            return _resp(401, "unauthorized")
+        if hdrs.get("origin") == "https://evil.example.com":
+            return _resp(200, other)
+        return _resp(200, baseline)
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert all(f.bypass_validation is False for f in findings)
+
+
+def test_samesite_on_anti_csrf_cookie_does_not_stand_in_for_session_cookie():
+    """csrftoken / XSRF-TOKEN match the session-cookie name heuristic ("token"),
+    but SameSite on the anti-CSRF cookie says nothing about the session cookie."""
+    target = _target(headers={"cookie": "csrftoken=t; sessionid=abc"})
+    target.cookie_samesite = {"csrftoken": "lax"}
+    assert _samesite_protects(_resp(), target) is False
+
+    target = _target(headers={"cookie": "XSRF-TOKEN=t; sessionid=abc"})
+    target.cookie_samesite = {"xsrf-token": "strict"}
+    assert _samesite_protects(_resp(), target) is False
+
+    # A genuinely protected session cookie still counts.
+    target = _target(headers={"cookie": "csrftoken=t; sessionid=abc"})
+    target.cookie_samesite = {"sessionid": "lax"}
+    assert _samesite_protects(_resp(), target) is True

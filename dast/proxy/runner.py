@@ -14,7 +14,19 @@ from typing import Optional
 
 import uvicorn
 
-import dast.agents  # noqa: F401 — registers all VulnAgent subclasses with Coordinator
+# Warm httpcore's lazily-imported synchronization shim BEFORE the event loop
+# starts. It is imported on the first response read/close inside the proxy's
+# request path; on a slow network filesystem (the venv lives on a virtiofs
+# share here) that import's stat() calls can block the event loop for many
+# minutes, freezing every scan and connection mid-flight. Paying it at process
+# start keeps the request path free of filesystem imports. Best-effort: the
+# internal module path is an implementation detail of httpcore.
+try:  # pragma: no cover - warm-up only; failure changes nothing functionally
+    import httpcore._synchronization  # noqa: E402,F401
+except Exception:  # noqa: BLE001
+    pass
+
+import dast.agents  # noqa: E402,F401 — registers all VulnAgent subclasses with Coordinator
 from dast.models import ScanConfig
 from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.dashboard_server import build_app
@@ -163,6 +175,10 @@ class ProxyRunner:
     async def run(self) -> None:
         import os
         from dast.ai import bedrock_client as _bc
+        from dast.scanners import active_checks as _ac
+        # Register our own local listener ports so active probes and redirects
+        # can never target Frieren's dashboard API or proxy control plane.
+        _ac.register_local_reserved_ports(self._dashboard_port, self._proxy_port)
         # Set the active model so all LLM calls (planner, validator, mutator) use it
         if self._ai_model_id:
             _bc.set_active_model(self._ai_model_id)

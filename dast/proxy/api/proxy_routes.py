@@ -197,6 +197,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     continue
                 key = semantic_finding_key({
                     "title": f.get("title", ""), "host": e.host,
+                    "path": e.path, "url": e.url,
                     "attack_type": f.get("attack_type", ""),
                     "cwe": f.get("cwe", ""), "parameter": f.get("parameter", ""),
                 })

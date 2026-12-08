@@ -19,6 +19,7 @@ is an *enhancement* to targeting, never a gate on it.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -28,6 +29,26 @@ from dast.ai.schemas import PROBE_CLASSIFIER_SCHEMA
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# ── deterministic classification ────────────────────────────────────────────
+# The signature already contains the evidence a human would use: which probe
+# pair diverged, whether the break input produced an interpreter error, and
+# whether arithmetic was evaluated. Mapping that evidence to an injection
+# class needs no LLM. The LLM classifier remains the fallback for ambiguous
+# divergences, but a deterministic verdict is preferred when one exists — the
+# code owns the decision.
+
+_SQL_ERROR_RE = re.compile(
+    r"sql syntax|you have an error in your sql|warning:\s*\w*_?(mysqli?|pg|oci)|"
+    r"unclosed quotation|unterminated string|ora-\d{5}|sqlite3?\.|psycopg2?\.|pdoexception",
+    re.I,
+)
+_TEMPLATE_ERROR_RE = re.compile(
+    r"template.*(syntax|error)|jinja2|twig|freemarker|velocity",
+    re.I,
+)
+_EVAL_PAIR_LABELS = frozenset({"template_expr", "brace_expr"})
+_QUOTE_PAIR_LABELS = frozenset({"string_quote", "double_quote", "backslash"})
 
 _SYSTEM = """\
 You are a web application security expert interpreting a differential probe.
@@ -78,6 +99,87 @@ _UNKNOWN = ProbeVerdict(
     recommended_agents=[],
     reasoning="classification unavailable",
 )
+
+
+def classify_deterministic(signature) -> ProbeVerdict:
+    """Map a divergent probe-diff signature to an injection class without an LLM.
+
+    Evidence precedence (strongest first):
+      1. Arithmetic evaluated on the break input but not the repair twin
+         (``7*7`` → 49 while ``7*'7`` does not) → SSTI.
+      2. A database error on the broken input → SQLi.
+      3. A template-engine error on the broken input → SSTI.
+      4. Any interpreter error on a quote/backslash pair (no class-specific
+         text) → SQLi with lower confidence: the value sits in a quoted
+         string context that honours escaping.
+
+    Returns the inert verdict when no pair carries class evidence.
+    """
+    if signature is None or not getattr(signature, "has_signal", False):
+        return _UNKNOWN
+
+    evaluated = False
+    sql_error = ""
+    template_error = ""
+    generic_quote_error = ""
+    for pair in getattr(signature, "pairs", []) or []:
+        if not getattr(pair, "diverged", False):
+            continue
+        break_attrs = getattr(pair, "break_attrs", None)
+        repair_attrs = getattr(pair, "repair_attrs", None)
+        if (
+            pair.label in _EVAL_PAIR_LABELS
+            and break_attrs is not None
+            and getattr(break_attrs, "eval_marker", False)
+            and not (repair_attrs is not None and getattr(repair_attrs, "eval_marker", False))
+        ):
+            evaluated = True
+        err = str(getattr(break_attrs, "error_signature", "") or "")
+        if not err:
+            continue
+        if _SQL_ERROR_RE.search(err):
+            sql_error = err
+        elif _TEMPLATE_ERROR_RE.search(err):
+            template_error = err
+        elif pair.label in _QUOTE_PAIR_LABELS:
+            generic_quote_error = err
+
+    if evaluated:
+        return ProbeVerdict(
+            injection_class="ssti",
+            context="server-side template evaluator",
+            confidence=0.9,
+            recommended_agents=["ssti"],
+            reasoning="break input evaluated arithmetic (49) while the repaired twin did not",
+        )
+    if sql_error:
+        return ProbeVerdict(
+            injection_class="sqli",
+            context="database query",
+            confidence=0.85,
+            recommended_agents=["sqli"],
+            reasoning=f"broken input produced a database error: {sql_error!r}",
+        )
+    if template_error:
+        return ProbeVerdict(
+            injection_class="ssti",
+            context="template engine",
+            confidence=0.8,
+            recommended_agents=["ssti"],
+            reasoning=f"broken input produced a template error: {template_error!r}",
+        )
+    if generic_quote_error:
+        return ProbeVerdict(
+            injection_class="sqli",
+            context="quoted string context",
+            confidence=0.55,
+            recommended_agents=["sqli"],
+            reasoning=(
+                "quote/backslash break input disturbed an interpreter while its "
+                f"escaped twin did not: {generic_quote_error!r}"
+            ),
+        )
+    return _UNKNOWN
 
 
 def classify(signature, model_id: Optional[str] = None) -> ProbeVerdict:

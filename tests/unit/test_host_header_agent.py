@@ -152,6 +152,24 @@ def test_no_reflection_no_finding():
         assert _run(agent, _target(), collaborator=_FakeCollaborator(hit=False)) == []
 
 
+def test_real_check_target_path_property_used_for_dedup():
+    """Regression: HostHeaderAgent read ``target.path`` on a real CheckTarget,
+    which had no such attribute. run_safe swallowed the AttributeError, so the
+    host-header probe crashed on every real scan (only MagicMock tests passed)."""
+    from dast.scanners.active_checks import CheckTarget
+
+    agent = hh.HostHeaderAgent()
+    target = CheckTarget(
+        method="GET", url="https://in.scope/reset",
+        headers={"content-type": "text/html"}, body=None, params=[],
+    )
+    send = AsyncMock(return_value=_resp(body="<html>nothing here</html>"))
+    with patch.object(hh, "_send", new=send), \
+         patch.object(hh, "_OOB_SETTLE_SECONDS", 0):
+        assert _run(agent, target) == []
+    assert send.call_count == 2  # Host + X-Forwarded-Host probes completed
+
+
 def test_probes_override_expected_headers():
     agent = hh.HostHeaderAgent()
     sent_headers = []

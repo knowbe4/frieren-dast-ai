@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import time
@@ -62,6 +63,7 @@ class BenchReport:
     target: str
     endpoints: List[EndpointResult] = field(default_factory=list)
     false_positives: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
+    held_for_review: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
 
     @property
     def total_tp(self) -> int:
@@ -74,6 +76,10 @@ class BenchReport:
     @property
     def total_fp(self) -> int:
         return len(self.false_positives)
+
+    @property
+    def total_held_for_review(self) -> int:
+        return len(self.held_for_review)
 
     @property
     def recall(self) -> float:
@@ -89,12 +95,22 @@ class BenchReport:
 class ProxyBench:
     """Drives a ground-truth spec through a running proxy and scores findings."""
 
-    def __init__(self, spec: dict, proxy_port: int, dashboard_port: int, scan_timeout: float):
+    def __init__(
+        self,
+        spec: dict,
+        proxy_port: int,
+        dashboard_port: int,
+        scan_timeout: float,
+        deterministic: bool = False,
+    ):
         self.spec = spec
         self.proxy_url = f"http://127.0.0.1:{proxy_port}"
         self.dashboard = f"http://127.0.0.1:{dashboard_port}"
         self.scan_timeout = scan_timeout
+        self.deterministic = deterministic
         self.base_url: str = spec["target"]["base_url"].rstrip("/")
+        # Bearer token for authenticated endpoints, populated by _authenticate.
+        self._auth_headers: Dict[str, str] = {}
 
     # ── dashboard control plane ──────────────────────────────────────────────
 
@@ -110,15 +126,34 @@ class ProxyBench:
         }
         resp = httpx.post(f"{self.dashboard}/api/settings/scope", json={"rule": rule}, timeout=10)
         resp.raise_for_status()
-        # Active scanning + AI-driven agents must be on for the pipeline to run.
-        httpx.post(f"{self.dashboard}/api/mode", json={"ai_mode": True}, timeout=10).raise_for_status()
-        # Disable auto-scan so the queue holds ONLY the entries we explicitly
-        # enqueue. Otherwise the proxy auto-scans all intercepted traffic —
-        # including the probe requests our own scan generates — which floods the
-        # queue, recurses, and makes the targeted drain impossible to track.
+        # Keep ambient AI auto-scan OFF: POST /api/scan marks the entries
+        # ai_queued, which already runs the full agent arsenal even with AI mode
+        # off (see scan_worker run_agents). Ambient mode would also scan the
+        # benchmark's own helper requests (login, review-id lookup, redirect
+        # follows) — not ground-truth endpoints — adding minutes of queue time,
+        # pushing the targeted scans past the drain timeout, and scoring
+        # unrelated passive findings (e.g. the JWT in the auth header) as false
+        # positives. The benchmark measures exactly the endpoints it drives.
+        httpx.post(f"{self.dashboard}/api/mode", json={"ai_mode": False}, timeout=10).raise_for_status()
+        # Also disable suggestion auto-scan so the queue holds ONLY the entries
+        # we explicitly enqueue.
         httpx.post(f"{self.dashboard}/api/ai/auto-scan", json={"enabled": False}, timeout=10).raise_for_status()
-        logger.info("Bench: scope + AI mode configured, auto-scan off",
-                    host=rule["host"], port=rule["port"])
+        if self.deterministic:
+            # Explicitly disable all scan-pipeline LLM toggles via the control
+            # plane so `--deterministic` behaves identically even on hosts with
+            # live provider credentials.
+            httpx.post(
+                f"{self.dashboard}/api/scan-config",
+                json={
+                    "llm_planner": False,
+                    "llm_validator": False,
+                    "passive_ai": False,
+                    "discovery_llm_classify": False,
+                },
+                timeout=10,
+            ).raise_for_status()
+        logger.info("Bench: scope configured, ambient auto-scan off",
+                    host=rule["host"], port=rule["port"], deterministic=self.deterministic)
 
     # ── target driving (through the proxy) ───────────────────────────────────
 
@@ -136,10 +171,44 @@ class ProxyBench:
         auth = self.spec["target"].get("auth", {})
         if auth.get("type") == "dvwa":
             self._authenticate_dvwa(client, auth)
+        elif auth.get("type") == "juiceshop":
+            self._authenticate_juiceshop(client, auth)
         elif auth.get("type") in (None, "none"):
             logger.info("Bench: no authentication configured")
         else:
             raise ValueError(f"Unknown auth type: {auth.get('type')!r}")
+
+    def _authenticate_juiceshop(self, client: httpx.Client, auth: dict) -> None:
+        """Log in through the proxy and keep the JWT for authenticated endpoints."""
+        resp = client.post(
+            f"{self.base_url}/rest/user/login",
+            json={
+                "email": auth.get("email", "admin@juice-sh.op"),
+                "password": auth.get("password", "admin123"),
+            },
+        )
+        resp.raise_for_status()
+        token = resp.json()["authentication"]["token"]
+        self._auth_headers = {"authorization": f"Bearer {token}"}
+        logger.info("Bench: Juice Shop authenticated", user=auth.get("email", "admin@juice-sh.op"))
+
+    def _first_review_id(self, client: httpx.Client) -> str:
+        """Resolve a real review _id (seeded MarsDB ids are random per instance)."""
+        resp = client.get(
+            f"{self.base_url}/rest/products/1/reviews",
+            headers=self._auth_headers,
+        )
+        try:
+            return str(resp.json()["data"][0]["_id"])
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            logger.warning("Bench: could not resolve a review id", error=str(exc))
+            return "missing-review-id"
+
+    def _resolve_body(self, client: httpx.Client, body: dict) -> dict:
+        return {
+            key: (self._first_review_id(client) if value == "$first_review_id" else value)
+            for key, value in body.items()
+        }
 
     def _authenticate_dvwa(self, client: httpx.Client, auth: dict) -> None:
         login_page = client.get(f"{self.base_url}/login.php")
@@ -162,11 +231,18 @@ class ProxyBench:
         for ep in self.spec.get("endpoints", []):
             url = f"{self.base_url}{ep['path']}"
             method = ep.get("method", "GET").upper()
+            headers = dict(self._auth_headers) if ep.get("auth") else {}
             try:
                 if method == "GET":
-                    client.get(url, params=ep.get("query"))
-                elif method == "POST":
-                    client.post(url, params=ep.get("query"), data=ep.get("form"))
+                    client.get(url, params=ep.get("query"), headers=headers)
+                elif method in ("POST", "PUT", "PATCH", "DELETE"):
+                    kwargs = {}
+                    if "json" in ep:
+                        kwargs["json"] = self._resolve_body(client, ep["json"])
+                    elif "form" in ep:
+                        kwargs["data"] = ep["form"]
+                    client.request(method, url, params=ep.get("query"),
+                                   headers=headers, **kwargs)
                 else:
                     logger.warning("Bench: unsupported method, skipping", method=method, path=ep["path"])
                     continue
@@ -223,68 +299,95 @@ class ProxyBench:
         logger.info("Bench: enqueued scan", entry_count=len(ids))
         return ids
 
-    def _wait_for_scan_drain(self, scanned_ids: List[str]) -> None:
+    def _wait_for_scan_drain(self, scanned_ids: List[str]) -> bool:
         # Wait only for the entries WE enqueued to leave the queue — not for the
         # whole queue to drain. A running proxy may have a large pre-existing
         # auto-scan backlog of unrelated traffic; blocking on that would time out
         # even though our targeted scans finished long ago.
         wanted = set(scanned_ids)
         if not wanted:
-            return
+            return True
         deadline = time.monotonic() + self.scan_timeout
+        in_flight: set = set()
         while time.monotonic() < deadline:
             queue = httpx.get(f"{self.dashboard}/api/scan-queue", timeout=10).json()
             in_flight = {item.get("id") for item in queue.get("pending", []) + queue.get("running", [])}
             remaining = wanted & in_flight
             if not remaining:
-                logger.info("Bench: targeted scans complete", scanned=len(wanted))
-                return
+                # A worker finishes the queue item after it has persisted the
+                # findings (add_finding runs before qs.finish). One extra poll
+                # + grace makes the store read deterministic instead of racing
+                # the final add_finding on a heavily loaded host.
+                time.sleep(1)
+                queue = httpx.get(f"{self.dashboard}/api/scan-queue", timeout=10).json()
+                in_flight = {item.get("id") for item in queue.get("pending", []) + queue.get("running", [])}
+                if not (wanted & in_flight):
+                    logger.info("Bench: targeted scans complete", scanned=len(wanted))
+                    return True
             logger.info("Bench: waiting for scan", remaining=len(remaining), total=len(wanted))
             time.sleep(3)
         logger.warning("Bench: scan-drain timeout reached", timeout=self.scan_timeout,
                        still_pending=len(wanted & in_flight))
+        return False
 
     # ── scoring ──────────────────────────────────────────────────────────────
 
-    def _collect_confirmed(self) -> Dict[str, Set[str]]:
-        """Map path -> set of confirmed active attack_types on scoped endpoints."""
+    def _collect_findings(self) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+        """Return (confirmed_by_path, review_by_path) for scoped active findings."""
         ignore = set(self.spec.get("ignore_attack_types", []))
         findings = httpx.get(f"{self.dashboard}/api/findings", timeout=10).json()
         scope = self.spec.get("scope", {})
         host_port = f"{scope.get('host', '')}:{scope.get('port', '')}"
-        by_path: Dict[str, Set[str]] = {}
+        confirmed_by_path: Dict[str, Set[str]] = {}
+        review_by_path: Dict[str, Set[str]] = {}
         for f in findings:
             if str(f.get("host", "")) != host_port:
-                continue
-            if not f.get("confirmed"):
                 continue
             attack = str(f.get("attack_type", ""))
             if attack in ignore:
                 continue
-            by_path.setdefault(str(f.get("path", "")), set()).add(attack)
-        return by_path
+            path = str(f.get("path", ""))
+            if f.get("needs_review") and not f.get("confirmed"):
+                review_by_path.setdefault(path, set()).add(attack)
+            elif f.get("confirmed"):
+                confirmed_by_path.setdefault(path, set()).add(attack)
+        return confirmed_by_path, review_by_path
+
+    def _collect_confirmed(self) -> Dict[str, Set[str]]:
+        """Map path -> set of confirmed active attack_types on scoped endpoints."""
+        confirmed_by_path, _ = self._collect_findings()
+        return confirmed_by_path
 
     def score(self) -> BenchReport:
         report = BenchReport(target=self.spec["target"].get("name", self.base_url))
-        confirmed_by_path = self._collect_confirmed()
+        confirmed_by_path, review_by_path = self._collect_findings()
         expected_union: Set[str] = set()
-        expected_paths: Set[str] = set()
+        expected_by_path: Dict[str, Set[str]] = {}
 
         for ep in self.spec.get("endpoints", []):
             expected = set(ep.get("expect", []))
             expected_union |= expected
-            expected_paths.add(ep["path"])
+            expected_by_path.setdefault(ep["path"], set()).update(expected)
             found_here = confirmed_by_path.get(ep["path"], set())
             report.endpoints.append(
                 EndpointResult(path=ep["path"], expected=expected, found=found_here & expected)
             )
 
-        # False positives: any confirmed active finding whose class was not
-        # expected anywhere (on any scoped path we drove or otherwise).
-        for path, attacks in confirmed_by_path.items():
-            for attack in attacks:
-                if attack not in expected_union:
+        # False positives: on explicitly listed endpoints (including safe
+        # negative-control endpoints with `expect: []`), any confirmed attack
+        # class not in that endpoint's `expect` is a false positive. On other
+        # scoped paths, fall back to the spec-wide expected union.
+        for path, attacks in sorted(confirmed_by_path.items()):
+            allowed = expected_by_path[path] if path in expected_by_path else expected_union
+            for attack in sorted(attacks):
+                if attack not in allowed:
                     report.false_positives.append((path, attack))
+
+        # Held-for-review findings are surfaced separately (not scored as TP or
+        # FP) so deterministic runs can be compared directly against LLM runs.
+        for path, attacks in sorted(review_by_path.items()):
+            for attack in sorted(attacks):
+                report.held_for_review.append((path, attack))
         return report
 
     # ── orchestration ─────────────────────────────────────────────────────────
@@ -298,7 +401,13 @@ class ProxyBench:
         # Give the proxy a moment to persist intercepted entries.
         time.sleep(1)
         scanned_ids = self._scan_driven_endpoints(pre_existing_ids)
-        self._wait_for_scan_drain(scanned_ids)
+        if not self._wait_for_scan_drain(scanned_ids):
+            # Scoring now would report every still-in-flight endpoint as a false
+            # negative (observed: a real open_redirect landed ~1s after the
+            # timeout). Refuse to publish a misleading recall number.
+            raise RuntimeError(
+                "scan drain timed out with probes still in flight — raise --scan-timeout"
+            )
         return self.score()
 
 
@@ -312,10 +421,47 @@ def _print_report(report: BenchReport) -> None:
             print(f"  [{mark}] {attack:<8} {ep.path}")
     for path, attack in report.false_positives:
         print(f"  [FP!] {attack:<8} {path}")
+    for path, attack in report.held_for_review:
+        print(f"  [REV] {attack:<8} {path}")
     print("-" * 68)
-    print(f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}")
+    print(
+        f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}"
+        f"  REV={report.total_held_for_review}"
+    )
     print(f"  recall={report.recall:.0%}  precision={report.precision:.0%}")
     print("=" * 68 + "\n")
+
+
+def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bool) -> dict:
+    return {
+        "target": report.target,
+        "deterministic": deterministic,
+        "duration_seconds": round(duration_s, 2),
+        "total_tp": report.total_tp,
+        "total_fn": report.total_fn,
+        "total_fp": report.total_fp,
+        "total_held_for_review": report.total_held_for_review,
+        "recall": round(report.recall, 4),
+        "precision": round(report.precision, 4),
+        "endpoints": [
+            {
+                "path": ep.path,
+                "expected": sorted(ep.expected),
+                "found": sorted(ep.found),
+                "true_positives": sorted(ep.true_positives),
+                "false_negatives": sorted(ep.false_negatives),
+            }
+            for ep in report.endpoints
+        ],
+        "false_positives": [
+            {"path": path, "attack_type": attack}
+            for path, attack in report.false_positives
+        ],
+        "held_for_review": [
+            {"path": path, "attack_type": attack}
+            for path, attack in report.held_for_review
+        ],
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -323,10 +469,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--spec", required=True, help="Path to a ground-truth YAML spec.")
     parser.add_argument("--proxy-port", type=int, default=8080)
     parser.add_argument("--dashboard-port", type=int, default=8088)
-    parser.add_argument("--scan-timeout", type=float, default=300.0,
-                        help="Max seconds to wait for the scan queue to drain.")
+    parser.add_argument("--scan-timeout", type=float, default=900.0,
+                        help="Max seconds to wait for the scan queue to drain (default 900; "
+                             "a full multi-agent pass on a slow host can exceed 5 minutes).")
     parser.add_argument("--min-recall", type=float, default=0.0,
                         help="Exit non-zero if recall falls below this threshold.")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Disable llm_planner/llm_validator/passive_ai via /api/scan-config before running.")
+    parser.add_argument("--json-out", type=Path, default=None,
+                        help="Optional path to write a JSON summary report for before/after comparisons.")
     args = parser.parse_args(argv)
 
     spec_path = Path(args.spec)
@@ -342,9 +493,25 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"({exc}).", file=sys.stderr)
         return 2
 
-    bench = ProxyBench(spec, args.proxy_port, args.dashboard_port, args.scan_timeout)
-    report = bench.run()
+    bench = ProxyBench(
+        spec, args.proxy_port, args.dashboard_port, args.scan_timeout,
+        deterministic=args.deterministic,
+    )
+    started = time.monotonic()
+    try:
+        report = bench.run()
+    except RuntimeError as exc:
+        print(f"BENCH INCOMPLETE: {exc}", file=sys.stderr)
+        return 2
+    duration_s = time.monotonic() - started
     _print_report(report)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(_report_to_dict(report, duration_s=duration_s,
+                                       deterministic=args.deterministic), indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     if report.recall < args.min_recall:
         print(f"FAIL: recall {report.recall:.0%} < required {args.min_recall:.0%}", file=sys.stderr)

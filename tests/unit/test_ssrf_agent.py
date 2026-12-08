@@ -338,3 +338,46 @@ async def test_metadata_hit_attaches_redacted_impact(monkeypatch):
     assert "wJalrXUtnFEMI/K7MDENG" not in body      # full secret gone
     assert "[redacted]" in body                      # shape-preserved redaction
     assert "AccessKeyId" in body                     # structure still readable
+
+
+@pytest.mark.asyncio
+async def test_batch_oob_polling_sleeps_once_and_skips_mutator_on_200(monkeypatch):
+    """Multiple OOB templates must use ONE consolidated settle sleep per param
+    (not one sleep per payload), still detect delayed callbacks arriving during
+    that settle window, and never call next_payload on clean 200 OK responses."""
+    target = _target()
+    collaborator = _FakeCollaborator(hit_tokens=set())
+    sleep_calls: list = []
+    mutator_calls: list = []
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(seconds)
+        # Simulate a delayed OOB callback arriving during the single settle wait.
+        collaborator._hit_tokens.add("tok2")
+
+    async def fake_mutator(*args, **kwargs):
+        mutator_calls.append(args)
+        return None
+
+    monkeypatch.setattr("dast.agents.ssrf_agent.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("dast.agents.ssrf_agent.next_payload", fake_mutator)
+    monkeypatch.setattr(
+        "dast.agents.ssrf_agent.get_filtered_payloads",
+        lambda *a, **k: [
+            "http://{{COLLAB_HOST}}:{{COLLAB_PORT}}/{{TOKEN}}",
+            "http://{{COLLAB_HOST}}:{{COLLAB_PORT}}/alt/{{TOKEN}}",
+            "http://{{COLLAB_HOST}}:{{COLLAB_PORT}}/third/{{TOKEN}}",
+        ],
+    )
+    monkeypatch.setattr("dast.agents.ssrf_agent.get_payloads", lambda category, group: [])
+
+    async def fake_send(client, method, url, headers, body):
+        return _resp(200, "ok")
+
+    with patch("dast.agents.ssrf_agent._send", side_effect=fake_send):
+        findings = await SsrfAgent().run(target, MagicMock(), collaborator=collaborator)
+
+    assert len(findings) == 1
+    assert findings[0].bypass_validation is True
+    assert len(sleep_calls) == 1
+    assert mutator_calls == []

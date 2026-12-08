@@ -180,3 +180,35 @@ async def test_no_injectable_params_no_op():
     findings = await CmdiAgent().run(target, MagicMock())
 
     assert findings == []
+
+
+# ── regression: header/cookie entrypoints are injected where they live ───────
+# They used to fall through to a query-string injection (`?user-agent=;id`):
+# a parameter the server never reads, probed with the full sweep for nothing.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,name", [("header", "User-Agent"), ("cookie", "lang")])
+async def test_header_and_cookie_params_injected_at_their_location(location, name):
+    target = CheckTarget(
+        method="GET",
+        url="https://example.com/page?x=1",
+        headers={"User-Agent": "Mozilla/5.0", "cookie": "lang=en; PHPSESSID=abc"},
+        body=None,
+        params=[{"name": name, "location": location, "value": "en"}],
+    )
+    leaked_query = []
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        if payload:
+            leaked_query.append(name.lower() in url.lower())
+            lowered = {k.lower(): v for k, v in headers.items()}
+            carrier = lowered.get("user-agent" if location == "header" else "cookie", "")
+            if payload.strip(";|&$()`") == "id" and payload in carrier:
+                return _resp(200, "uid=33(www-data) gid=33(www-data)")
+        return _resp(200, "ok")
+
+    with patch("dast.agents.cmdi_agent._send", side_effect=fake_send):
+        findings = await CmdiAgent().run(target, MagicMock())
+
+    assert not any(leaked_query), "payload was injected as a query parameter"
+    assert len(findings) == 1 and findings[0].parameter == name

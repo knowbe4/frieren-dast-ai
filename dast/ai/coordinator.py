@@ -1887,9 +1887,19 @@ class Coordinator:
         # confirmed findings to be discarded when the scan budget expires
         # mid-run: each agent's findings are validated and published to the
         # shared collector as soon as that agent completes.
+        # Per-agent cost telemetry: which agents spend the endpoint budget, and
+        # which ones the budget cuts off, is otherwise invisible (proxy logs
+        # carry no agent attribution).
+        dispatch_started = time.monotonic()
+
         async def _run_and_tag(agent: VulnAgent) -> Tuple[VulnAgent, List[AgentFinding]]:
             result = await agent.run_safe(target, client, collaborator)
-            return agent, (result if isinstance(result, list) else [])
+            findings_out = result if isinstance(result, list) else []
+            logger.info("Agent finished", url=target.url, agent=agent.attack_type,
+                        elapsed_s=round(time.monotonic() - dispatch_started, 1),
+                        probes=int(getattr(agent, "probe_count", 0) or 0),
+                        findings=len(findings_out))
+            return agent, findings_out
 
         raw_findings: List[AgentFinding] = []
         agent_raw: Dict[str, List[AgentFinding]] = {}  # attack_type → findings
@@ -1949,8 +1959,12 @@ class Coordinator:
             # If the scan budget expired (this coroutine was cancelled mid-run),
             # cancel any agent still in flight so it does not run detached from
             # the scan. asyncio.gather() used to do this for its children.
-            for task in agent_tasks:
+            for agent, task in zip(agents, agent_tasks):
                 if not task.done():
+                    logger.info("Agent cut off by scan budget", url=target.url,
+                                agent=agent.attack_type,
+                                elapsed_s=round(time.monotonic() - dispatch_started, 1),
+                                probes=int(getattr(agent, "probe_count", 0) or 0))
                     task.cancel()
 
         # Write back scan results to session intelligence

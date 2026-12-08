@@ -97,22 +97,29 @@ def _decide_from_judge(
     answers: dict,
     final_confidence: float,
     threshold: float,
+    llm_verdict: object = None,
 ) -> Tuple[bool, bool, str]:
     """Deterministically compute ``(confirmed, needs_review, decision_note)``
     from the LLM's closed-question answers (fail-closed).
 
     Code owns the final decision:
       * any required positive criterion not strictly ``True`` -> REJECTED
-      * all 5 positive criteria ``True`` but ``ambiguous_evidence is True``
-        -> HELD FOR REVIEW (never auto-confirmed on ambiguous evidence)
-      * all 5 positive criteria ``True``, not ambiguous, and confidence >=
-        threshold -> CONFIRMED
+      * all 5 positive criteria ``True`` but ``ambiguous_evidence`` is not
+        strictly ``False`` (True, missing or non-boolean) -> HELD FOR REVIEW
+        (never auto-confirmed on ambiguous evidence)
+      * all 5 positive criteria ``True`` but the LLM's own verdict
+        (``llm_verdict``) is ``confirmed: false`` -> HELD FOR REVIEW (the
+        criteria and the verdict disagree)
+      * all 5 positive criteria ``True``, not ambiguous, no disagreement, and
+        confidence >= threshold -> CONFIRMED
     """
     failed = [key for key in _JUDGE_REQUIRED_TRUE if answers.get(key) is not True]
     if failed:
         return False, False, f"judge rejected ({', '.join(f'{k}=False' for k in failed)})"
-    if answers.get("ambiguous_evidence") is True:
+    if answers.get("ambiguous_evidence") is not False:
         return False, True, "judge flagged ambiguous evidence — held for review"
+    if llm_verdict is False:
+        return False, True, "judge passed 5/5 but LLM verdict confirmed=false — held for review"
     if final_confidence < threshold:
         return False, False, f"judge passed 5/5 but confidence {final_confidence:.2f} < {threshold:.2f}"
     return True, False, "judge confirmed (5/5 criteria met)"
@@ -375,10 +382,13 @@ async def validate(
 
         if isinstance(judge_answers, dict):
             # Closed-Question Judge path: code computes the verdict fail-closed
-            # from the 6 boolean criteria, ignoring any hallucinated `confirmed`.
+            # from the 6 boolean criteria. A hallucinated `confirmed: true` never
+            # overrides a failed criterion, and an explicit `confirmed: false`
+            # vetoes auto-confirmation (held for review on disagreement).
             all_five_true = all(judge_answers.get(k) is True for k in _JUDGE_REQUIRED_TRUE)
-            is_ambiguous = judge_answers.get("ambiguous_evidence") is True
-            llm_confirmed = all_five_true and not is_ambiguous
+            is_ambiguous = judge_answers.get("ambiguous_evidence") is not False
+            llm_verdict = result.get("confirmed")
+            llm_confirmed = all_five_true and not is_ambiguous and llm_verdict is not False
             llm_confidence = float(result.get("confidence", 0.85 if llm_confirmed else 0.15))
 
             sources = [pattern_conf, llm_confidence]
@@ -390,7 +400,7 @@ async def validate(
             finding.confidence = final_confidence
 
             confirmed, judge_needs_review, judge_note = _decide_from_judge(
-                judge_answers, final_confidence, confidence_threshold,
+                judge_answers, final_confidence, confidence_threshold, llm_verdict,
             )
             finding.needs_review = judge_needs_review
 

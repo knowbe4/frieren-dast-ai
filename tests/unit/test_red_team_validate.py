@@ -550,3 +550,47 @@ async def test_closed_question_judge_fails_closed_on_missing_key(monkeypatch):
     assert confirmed is False
     assert finding.needs_review is False
     assert "concrete_impact_evidenced=False" in reason
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_respects_llm_confirmed_false(monkeypatch):
+    """5/5 criteria true but the LLM's own verdict is confirmed=false: the two
+    disagree, so code must NOT auto-confirm — hold the finding for review."""
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(),
+        "confirmed": False,
+        "confidence": 0.9,
+        "exploit_scenario": "",
+        "reasoning": "On reflection the reflection is HTML-encoded",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True
+    assert "confirmed=false" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_closed_question_judge_missing_ambiguous_key_held_for_review(monkeypatch):
+    """A missing ambiguous_evidence answer is not proof of unambiguous
+    evidence: fail closed by holding for review instead of confirming."""
+    answers = _all_yes_judge()
+    del answers["ambiguous_evidence"]
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": answers,
+        "confirmed": True,
+        "confidence": 0.9,
+        "exploit_scenario": "",
+        "reasoning": "incomplete",
+    })
+    finding = _FakeFinding(attack_type="sqli", raw_response_snippet="SQL syntax error near '1'")
+    confirmed, _, reason = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True
+    assert "ambiguous" in reason.lower()

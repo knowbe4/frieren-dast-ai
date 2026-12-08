@@ -244,10 +244,13 @@ class SstiAgent(VulnAgent):
             if not param_name:
                 continue
 
-            # One clean baseline per parameter, fetched lazily: only when an
-            # arithmetic hit, an engine error, or an introspection probe needs
-            # a differential. A clean parameter costs zero extra requests.
+            # One clean baseline per parameter, fetched BEFORE the first
+            # payload and memoised for every phase. Fetching it lazily (after
+            # the first hit) breaks stored-and-rendered endpoints: the "clean"
+            # page already lists the evaluated product of the earlier payload,
+            # so the real stored SSTI was dropped as "already on baseline".
             get_baseline = self._baseline_getter(target, client, param)
+            await get_baseline()
 
             # Phase 1: standard arithmetic canaries
             for p_entry in detection_payloads:
@@ -285,8 +288,8 @@ class SstiAgent(VulnAgent):
             # Phase 3: Introspection probes (no math — bypasses WAF).
             # The introspection detectors are deliberately broad, so the
             # differential against the unmodified page IS the evidence. The
-            # baseline is the same memoised one phases 1-2 may already have
-            # fetched, so it is still sent at most once per parameter.
+            # baseline is the same memoised one taken before phase 1, so it is
+            # still sent at most once per parameter.
             for probe in _INTROSPECTION_PROBES:
                 if known_engines and probe["engine"] not in known_engines:
                     continue

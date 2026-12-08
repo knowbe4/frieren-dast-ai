@@ -79,8 +79,8 @@ async def test_arithmetic_canary_evaluated_detected():
     assert findings[0].confirmed is True
     assert findings[0].bypass_validation is True
     assert _CONFIRM_PAYLOAD in findings[0].evidence
-    # Exactly: canary + one baseline + one confirmation request.
-    assert calls == ["{{8887*8893}}", None, _CONFIRM_PAYLOAD]
+    # Exactly: one baseline (before any payload) + canary + one confirmation.
+    assert calls == [None, "{{8887*8893}}", _CONFIRM_PAYLOAD]
 
 
 @pytest.mark.asyncio
@@ -303,7 +303,8 @@ async def test_body_param_injection_reaches_body_not_query(monkeypatch):
     findings = await SstiAgent().run(target, MagicMock())
 
     assert findings, "body-param SSTI must be detected"
-    url, body = seen[0]
+    assert "8887*8893" not in (seen[0][1] or "")          # clean baseline first
+    url, body = seen[1]
     assert url == "https://app.test/api/report"          # URL untouched
     assert "8887*8893" in (body or "")                    # payload went into the body
     assert "8887*8893" not in url
@@ -437,3 +438,43 @@ async def test_twig_resolved_extension_render_confirmed():
         findings = await SstiAgent().run(_target(), MagicMock())
 
     assert len(findings) == 1 and findings[0].payload == twig
+
+
+# ── stored-and-rendered SSTI: baseline taken before the first payload ───────
+
+def _stored_render_send(calls):
+    """Stateful target: every request stores the submitted value (a comment)
+    and the response renders the whole list, evaluating ``{{a*b}}``. After the
+    first payload every later response, including a clean one, carries the
+    product — so only a baseline taken BEFORE any payload is really clean."""
+    import re as _re
+    from urllib.parse import parse_qs, urlparse
+
+    stored = []
+    expr = _re.compile(r"\{\{\s*(\d+)\s*\*\s*(\d+)\s*\}\}")
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        calls.append(payload)
+        value = (parse_qs(urlparse(url).query).get("name") or [""])[0]
+        stored.append(value)
+        rendered = "".join(
+            f"<li>{expr.sub(lambda m: str(int(m.group(1)) * int(m.group(2))), v)}</li>"
+            for v in stored
+        )
+        return _resp(200, f"<ul>{rendered}</ul>")
+
+    return fake_send
+
+
+@pytest.mark.asyncio
+async def test_stored_ssti_confirmed_with_baseline_taken_before_first_payload():
+    target = _target()
+    calls = []
+    with patch("dast.agents.ssti_agent._send", side_effect=_stored_render_send(calls)):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].title == "Server-Side Template Injection (SSTI)"
+    assert findings[0].confirmed is True
+    assert calls[0] is None  # clean baseline sent before any payload
+    assert calls.count(None) == 1

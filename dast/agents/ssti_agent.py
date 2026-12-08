@@ -247,13 +247,10 @@ class SstiAgent(VulnAgent):
             if not param_name:
                 continue
 
-            # One clean baseline per parameter, fetched BEFORE the first
-            # payload and memoised for every phase. Fetching it lazily (after
-            # the first hit) breaks stored-and-rendered endpoints: the "clean"
-            # page already lists the evaluated product of the earlier payload,
-            # so the real stored SSTI was dropped as "already on baseline".
+            # One clean baseline per parameter, fetched lazily: only when an
+            # arithmetic hit, an engine error, or an introspection probe needs
+            # a differential. A clean parameter costs zero extra requests.
             get_baseline = self._baseline_getter(target, client, param)
-            await get_baseline()
 
             # Phase 1: standard arithmetic canaries
             for p_entry in detection_payloads:
@@ -291,8 +288,8 @@ class SstiAgent(VulnAgent):
             # Phase 3: Introspection probes (no math — bypasses WAF).
             # The introspection detectors are deliberately broad, so the
             # differential against the unmodified page IS the evidence. The
-            # baseline is the same memoised one taken before phase 1, so it is
-            # still sent at most once per parameter.
+            # baseline is the same memoised one phases 1-2 may already have
+            # fetched, so it is still sent at most once per parameter.
             for probe in _INTROSPECTION_PROBES:
                 if known_engines and probe["engine"] not in known_engines:
                     continue
@@ -371,10 +368,11 @@ class SstiAgent(VulnAgent):
             logger.info("ssti: arithmetic hit not confirmed — baseline unavailable",
                         url=target.url, param=param_name, payload=payload)
             return None
-        if _contains_result(baseline_body, expected):
-            logger.warning("ssti: FP filter — expected result already on baseline",
-                           url=target.url, param=param_name, expected=expected)
-            return None
+        # The lazy baseline is taken AFTER this payload, so on a stored-and-
+        # rendered endpoint it already lists the product. Not a rejection on
+        # its own: Differential 2 below needs a fresh product that is absent
+        # from this same baseline, which a static coincidence cannot produce.
+        expected_on_baseline = _contains_result(baseline_body, expected)
 
         # Differential 2: a second, independent expression in the same syntax
         # must evaluate too. A coincidental match cannot track a fresh product.
@@ -384,6 +382,18 @@ class SstiAgent(VulnAgent):
         if confirmation is None:
             return None
         confirm_payload, confirm_expected = confirmation
+
+        # The first product was already on the baseline: only a STORED
+        # evaluation explains that, so the second product must persist on a
+        # fresh clean page too. A page that merely shows the number (an order
+        # ID, a counter) is rejected; one extra request, only on this path.
+        if expected_on_baseline and not await self._stored_result_persists(
+            target, client, param, confirm_expected,
+        ):
+            logger.warning("ssti: FP filter — expected result already on baseline "
+                           "and the second result is not stored",
+                           url=target.url, param=param_name, expected=expected)
+            return None
 
         raw_req, raw_resp = _fmt_http_pair(resp)
         engine_label = "/".join(engines) if engines else "unknown"
@@ -416,6 +426,24 @@ class SstiAgent(VulnAgent):
             raw_request=raw_req,
             raw_response=raw_resp[:2000],
         )
+
+    async def _stored_result_persists(
+        self, target: "CheckTarget", client: "httpx.AsyncClient",
+        param: dict, expected: str,
+    ) -> bool:
+        """Re-send the clean (original-value) request, bypassing the memoised
+        baseline, and report whether ``expected`` is rendered on it."""
+        try:
+            resp = await probe_common.send_probe(
+                target, client, param, str(param.get("value", "")), send=_send,
+            )
+        except Exception as exc:
+            logger.warning("ssti: stored-result check failed", url=target.url,
+                           param=param.get("name", ""), error=str(exc))
+            return False
+        if resp is None:
+            return False
+        return _contains_result((resp.text or "")[:_BASELINE_WINDOW], expected)
 
     async def _confirm_second_expression(
         self, target: "CheckTarget", client: "httpx.AsyncClient",

@@ -79,8 +79,8 @@ async def test_arithmetic_canary_evaluated_detected():
     assert findings[0].confirmed is True
     assert findings[0].bypass_validation is True
     assert _CONFIRM_PAYLOAD in findings[0].evidence
-    # Exactly: one baseline (before any payload) + canary + one confirmation.
-    assert calls == [None, "{{8887*8893}}", _CONFIRM_PAYLOAD]
+    # Exactly: canary + one baseline + one confirmation request.
+    assert calls == ["{{8887*8893}}", None, _CONFIRM_PAYLOAD]
 
 
 @pytest.mark.asyncio
@@ -303,8 +303,7 @@ async def test_body_param_injection_reaches_body_not_query(monkeypatch):
     findings = await SstiAgent().run(target, MagicMock())
 
     assert findings, "body-param SSTI must be detected"
-    assert "8887*8893" not in (seen[0][1] or "")          # clean baseline first
-    url, body = seen[1]
+    url, body = seen[0]
     assert url == "https://app.test/api/report"          # URL untouched
     assert "8887*8893" in (body or "")                    # payload went into the body
     assert "8887*8893" not in url
@@ -467,7 +466,9 @@ def _stored_render_send(calls):
 
 
 @pytest.mark.asyncio
-async def test_stored_ssti_confirmed_with_baseline_taken_before_first_payload():
+async def test_stored_ssti_confirmed_when_lazy_baseline_already_has_product():
+    """The lazy baseline is taken after the first payload was stored, so it
+    already lists 79032091. The fresh second expression still proves it."""
     target = _target()
     calls = []
     with patch("dast.agents.ssti_agent._send", side_effect=_stored_render_send(calls)):
@@ -476,8 +477,21 @@ async def test_stored_ssti_confirmed_with_baseline_taken_before_first_payload():
     assert len(findings) == 1
     assert findings[0].title == "Server-Side Template Injection (SSTI)"
     assert findings[0].confirmed is True
-    assert calls[0] is None  # clean baseline sent before any payload
-    assert calls.count(None) == 1
+    # canary, lazy baseline, second expression, then one stored-result check.
+    assert calls == ["{{8887*8893}}", None, _CONFIRM_PAYLOAD, None]
+
+
+@pytest.mark.asyncio
+async def test_clean_param_defers_baseline_until_introspection():
+    """No baseline up front: on slow, budget-bound endpoints a request spent
+    before the first payload starves later probes and agents."""
+    calls = []
+    with patch("dast.agents.ssti_agent._send", side_effect=_scripted_send({}, calls=calls)):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert findings == []
+    assert calls[0] is not None
+    assert calls.count(None) == 1  # memoised: only phase 3 needs it, once
 
 
 # ── jinja2 globals probe: match the rendered list item, not the bare word ───

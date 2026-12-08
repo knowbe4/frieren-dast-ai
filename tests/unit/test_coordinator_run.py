@@ -15,6 +15,12 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+# Register the real agents NOW: the coordinator lazily imports dast.agents
+# (e.g. jwt_agent during candidate selection), and if that first import happens
+# inside a test it re-registers the real XssAgent etc. over the _Registry fakes —
+# the file then failed when run on its own, passing in the full suite only
+# because another module had already imported the package.
+import dast.agents  # noqa: F401
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.coordinator import Coordinator, _activity_log
 from dast.scanners.active_checks import CheckTarget

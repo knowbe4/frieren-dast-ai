@@ -1487,6 +1487,25 @@ class Coordinator:
                     logger.warning("block escalation failed",
                                    host=_host, error=str(exc))
 
+        # Targeted dispatch: a caller (the copilot acting as coordinator) may RESTRICT the scan
+        # to an exact agent set, bypassing the LLM planner. Unknown/unregistered types are
+        # filtered out here; if the caller passed types but NONE are registered, `restrict` is
+        # empty and we fall through to the normal planner — never run zero agents by accident.
+        restrict = [t for t in (getattr(target, "only_attack_types", None) or [])
+                    if t in cls._registry]
+
+        # Signal probes only pay off when a planner reads them. Without the LLM
+        # planner every candidate type is dispatched anyway (signals merely
+        # reorder them), and targeted dispatch ignores them outright — so the
+        # echo/boolean/blind canaries there are pure pre-dispatch latency that
+        # eats the per-endpoint budget before a single agent starts. On a
+        # slow endpoint whose session serialises requests (DVWA /exec/ runs a
+        # ~3s ping per request) that was ~75s of the 150s ceiling, and agents
+        # that needed it were cut off. The baseline fetch stays: an interpreter
+        # error already in the original response still PROMOTES classes into
+        # candidate_types, which does change dispatch.
+        canary_signals_matter = use_llm_planner and not restrict
+
         # Run canary probes in parallel for all (attack_type, param) combos
         # that have a canary payload defined.  Collect signal map.
         signal_map: Dict[str, List[str]] = {}   # attack_type → param names with signal
@@ -1515,14 +1534,15 @@ class Coordinator:
                 for at in baseline_error_types:
                     if at not in candidate_types:
                         candidate_types.append(at)
-                canary_tasks = [
-                    _run_canary_probe(client, target, param, at, canary_baseline_text)
-                    for param, at in canary_combos
-                ]
-                canary_results = await asyncio.gather(*canary_tasks, return_exceptions=True)
-                for (param, at), hit in zip(canary_combos, canary_results):
-                    if hit is True:
-                        signal_map.setdefault(at, []).append(param.get("name", ""))
+                if canary_signals_matter:
+                    canary_tasks = [
+                        _run_canary_probe(client, target, param, at, canary_baseline_text)
+                        for param, at in canary_combos
+                    ]
+                    canary_results = await asyncio.gather(*canary_tasks, return_exceptions=True)
+                    for (param, at), hit in zip(canary_combos, canary_results):
+                        if hit is True:
+                            signal_map.setdefault(at, []).append(param.get("name", ""))
 
         # ── Boolean SQLi canary ──────────────────────────────────────────────
         # The quote canary only fires on an echoed database error; a
@@ -1530,7 +1550,7 @@ class Coordinator:
         # One cheap differential pass on the first param gives the planner a
         # real signal instead of "sqli: no signal" for the most common blind
         # SQLi shape. The agent still proves the finding.
-        if "sqli" in candidate_types and "sqli" not in signal_map:
+        if canary_signals_matter and "sqli" in candidate_types and "sqli" not in signal_map:
             _bool_param = next(
                 (p for p in (target.params or [])
                  if p.get("name", "").lower() not in _AUTH_TOKEN_PARAMS),
@@ -1547,7 +1567,7 @@ class Coordinator:
         # in-band echo, so with echo canaries alone the gate excluded these classes
         # from no-LLM dispatch on every endpoint. Run capped blind probes only for
         # types that got NO echo signal, and fold hits into signal_map like echoes.
-        if candidate_types and (target.params or []):
+        if canary_signals_matter and candidate_types and (target.params or []):
             _blind_candidates = [at for at in ("sqli", "cmdi", "ssrf", "xxe")
                                  if at in candidate_types and at not in signal_map]
             if _blind_candidates:
@@ -1594,7 +1614,8 @@ class Coordinator:
             signal_lines.append(f"  {at}: SIGNAL on param(s) [{params_hit}]")
         for at in candidate_types:
             if at not in signal_map and at in _CANARY_PAYLOADS:
-                signal_lines.append(f"  {at}: no signal")
+                signal_lines.append(f"  {at}: no signal" if canary_signals_matter
+                                    else f"  {at}: not probed (dispatched without canary gate)")
         for at in no_canary_types:
             signal_lines.append(f"  {at}: (no canary — always run if relevant)")
         canary_summary = "\n".join(signal_lines) if signal_lines else "(no canary probes sent)"
@@ -1735,12 +1756,7 @@ class Coordinator:
         except Exception as exc:  # pragma: no cover - bookkeeping must not gate planning
             logger.warning("Coverage summary build failed", url=target.url, error=str(exc))
             coverage_summary = ""
-        # Targeted dispatch: a caller (the copilot acting as coordinator) may RESTRICT the scan
-        # to an exact agent set, bypassing the LLM planner. Unknown/unregistered types are
-        # filtered out here; if the caller passed types but NONE are registered, `restrict` is
-        # empty and we fall through to the normal planner — never run zero agents by accident.
-        restrict = [t for t in (getattr(target, "only_attack_types", None) or [])
-                    if t in cls._registry]
+        # `restrict` (targeted dispatch) was computed before the canary pass.
         _restricted = False
         if auth_wall:
             selected_types = ["auth_bypass"]

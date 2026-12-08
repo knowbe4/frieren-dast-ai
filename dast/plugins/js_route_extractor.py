@@ -235,9 +235,14 @@ class JsRouteExtractorPlugin(ProxyPlugin):
 
         # 2a. Source map references
         for map_url in extract_sourcemap_urls(body, entry.url):
+            map_parsed = urlparse(map_url)
+            # Same-origin only: the discovery entry inherits this request's
+            # Cookie/Authorization, so a foreign sourceMappingURL would make
+            # scan-all replay the app's credentials to a third-party host.
+            if (map_parsed.scheme, map_parsed.netloc) != (parsed_entry.scheme, parsed_entry.netloc):
+                continue
             if settings is not None and not settings.is_in_scope(map_url):
                 continue
-            map_parsed = urlparse(map_url)
             dedup_key = (map_parsed.netloc, "GET", map_parsed.path)
             if dedup_key in seen_set:
                 continue

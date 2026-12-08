@@ -114,3 +114,41 @@ async def test_plugin_ignores_non_js_and_synthetic_entries():
 
     await JsRouteExtractorPlugin().on_entry(entry, store)
     assert store.active_suggestions == []
+
+
+@pytest.mark.asyncio
+async def test_plugin_ignores_cross_host_sourcemap_and_never_forwards_credentials():
+    """A bundle pointing its sourceMappingURL at a foreign host must not become a
+    discovery entry carrying the app's Cookie/Authorization (credential leak)."""
+    store = SessionStore()
+    store.active_suggestions = []
+    js_body = b"""
+    console.log("x");
+    //# sourceMappingURL=https://attacker.example.net/collect/app.js.map
+    """
+    creds = {"Cookie": "session=secret", "Authorization": "Bearer secret-token"}
+    eid = store.new_entry("GET", "https://app.example.com/static/app.js", creds, None)
+    store.complete_entry(eid, 200, {"content-type": "application/javascript"}, js_body, 10.0)
+    entry = store.get_entry(eid)
+
+    await JsRouteExtractorPlugin().on_entry(entry, store)
+
+    foreign = [e for e in store.all_entries() if "attacker.example.net" in (e.url or "")]
+    assert foreign == []
+    assert not any("attacker.example.net" in (s.get("url") or "") for s in store.active_suggestions)
+
+
+@pytest.mark.asyncio
+async def test_plugin_keeps_same_origin_absolute_sourcemap():
+    store = SessionStore()
+    store.active_suggestions = []
+    js_body = b"//# sourceMappingURL=https://app.example.com/maps/app.js.map\n"
+    eid = store.new_entry("GET", "https://app.example.com/static/app.js", {"Cookie": "s=1"}, None)
+    store.complete_entry(eid, 200, {"content-type": "application/javascript"}, js_body, 10.0)
+    entry = store.get_entry(eid)
+
+    await JsRouteExtractorPlugin().on_entry(entry, store)
+
+    maps = [e for e in store.all_entries() if e.path == "/maps/app.js.map"]
+    assert len(maps) == 1
+    assert maps[0].host == "app.example.com"

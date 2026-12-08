@@ -1396,6 +1396,12 @@ def invoke_json(
     schema, max_tokens) tuple returns a stored decision instead of a fresh LLM
     call. Non-deterministic calls bypass the cache entirely.
     """
+    # Gate before the cache: a hit never reaches _invoke_raw, so without this a
+    # disabled purpose would still be served a stored LLM verdict.
+    from dast.ai import purpose_gate
+    if not purpose_gate.is_enabled(purpose):
+        raise purpose_gate.AiPurposeDisabledError(purpose)
+
     # Image calls are never cached: the screenshot varies per page and is not part
     # of the cache key, so caching would collide across different views.
     cache_key: Optional[str] = None

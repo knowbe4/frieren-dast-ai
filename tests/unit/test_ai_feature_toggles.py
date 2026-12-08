@@ -190,6 +190,29 @@ def test_invoke_raw_still_allows_enabled_purpose(monkeypatch):
         )
 
 
+def test_cached_response_does_not_bypass_disabled_purpose(monkeypatch):
+    """A response-cache hit returns before _invoke_raw; the purpose gate must
+    still reject a disabled purpose instead of serving a stored LLM verdict."""
+    from dast.ai import response_cache
+
+    response_cache.set_enabled(True)
+    response_cache.clear()
+    try:
+        monkeypatch.setattr(bedrock_client, "_invoke_json_uncached",
+                            lambda **kw: {"verdict": "confirmed"})
+        kwargs = dict(system="s", user="u", temperature=0, purpose="validator")
+        # Warm the cache while the validator is enabled.
+        assert bedrock_client.invoke_json(**kwargs) == {"verdict": "confirmed"}
+
+        purpose_gate.configure_from_scan_config({"llm_validator": False})
+        with pytest.raises(purpose_gate.AiPurposeDisabledError) as exc:
+            bedrock_client.invoke_json(**kwargs)
+        assert exc.value.purpose == "validator"
+    finally:
+        response_cache.clear()
+        response_cache.set_enabled(False)
+
+
 # ── coordinator planner switch ─────────────────────────────────────────────
 
 @pytest.mark.asyncio

@@ -141,3 +141,63 @@ async def test_no_llm_mode_baseline_error_still_promotes_class():
 
     assert probes.total == 0
     assert "ssti" in out.agents_ran
+
+
+# ── coverage side-channel: attempted_attack_types must mirror real probes ──
+
+@pytest.mark.asyncio
+async def test_targeted_dispatch_records_only_dispatched_types_as_attempted():
+    """A targeted idor-only scan sends zero canaries, so the coverage matrix
+    must not claim sqli/cmdi/xss were tested on this endpoint."""
+    target = _target(only_attack_types=["idor"])
+    with _Registry():
+        Coordinator.register(_agent("idor"))
+        with _Probes() as probes, \
+             patch("dast.ai.coordinator._select_attack_types_for_params",
+                   return_value=["sqli", "cmdi", "xss", "cors"]), \
+             patch.object(Coordinator, "_plan", new=AsyncMock()), \
+             patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert probes.total == 0
+    assert target.attempted_attack_types == ["idor"]
+
+
+@pytest.mark.asyncio
+async def test_no_llm_mode_records_only_dispatched_types_as_attempted():
+    """Without the planner the canaries are skipped; only the agents that
+    actually ran count as attempted (unregistered candidates do not)."""
+    target = _target()
+    with _Registry():
+        Coordinator.register(_agent("xss"))
+        with _Probes() as probes, \
+             patch("dast.ai.coordinator._select_attack_types_for_params",
+                   return_value=["sqli", "cmdi", "xss"]), \
+             patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=False,
+                                  budget_seconds=5.0)
+
+    assert probes.total == 0
+    assert target.attempted_attack_types == ["xss"]
+
+
+@pytest.mark.asyncio
+async def test_planner_mode_records_canary_probed_types_plus_dispatched():
+    """With the planner, a canary probe is a test even with no signal, so
+    probed types count; a candidate with no canary that the planner did not
+    dispatch was never exercised and must not be recorded."""
+    target = _target()
+    with _Registry():
+        Coordinator.register(_agent("sqli"))
+        with _Probes() as probes, \
+             patch("dast.ai.coordinator._select_attack_types_for_params",
+                   return_value=["sqli", "xss", "cors"]), \
+             patch.object(Coordinator, "_plan",
+                          new=AsyncMock(return_value=(["sqli"], "reason", False))), \
+             patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert probes.echo.await_count > 0
+    assert target.attempted_attack_types == ["sqli", "xss"]

@@ -1510,6 +1510,10 @@ class Coordinator:
         # that have a canary payload defined.  Collect signal map.
         signal_map: Dict[str, List[str]] = {}   # attack_type → param names with signal
         baseline_error_types: List[str] = []
+        # Attack types that actually received at least one canary request. Only
+        # these (plus the dispatched agents) count as "attempted" for coverage:
+        # a candidate type whose canary was skipped was never exercised.
+        canary_probed_types: set = set()
         if candidate_types and (target.params or []):
             canary_combos = _build_canary_combos(candidate_types, target.params)
             if canary_combos:
@@ -1540,6 +1544,7 @@ class Coordinator:
                         for param, at in canary_combos
                     ]
                     canary_results = await asyncio.gather(*canary_tasks, return_exceptions=True)
+                    canary_probed_types.update(at for _, at in canary_combos)
                     for (param, at), hit in zip(canary_combos, canary_results):
                         if hit is True:
                             signal_map.setdefault(at, []).append(param.get("name", ""))
@@ -1556,6 +1561,8 @@ class Coordinator:
                  if p.get("name", "").lower() not in _AUTH_TOKEN_PARAMS),
                 None,
             )
+            if _bool_param is not None:
+                canary_probed_types.add("sqli")
             if _bool_param is not None and await _run_boolean_sqli_canary(
                     client, target, _bool_param):
                 signal_map.setdefault("sqli", []).append(_bool_param.get("name", ""))
@@ -1585,6 +1592,7 @@ class Coordinator:
                           for param, at in blind_combos),
                         return_exceptions=True,
                     )
+                    canary_probed_types.update(at for _, at in blind_combos)
                     for (param, at), hit in zip(blind_combos, blind_results):
                         if hit is True:
                             signal_map.setdefault(at, []).append(param.get("name", ""))
@@ -1825,13 +1833,15 @@ class Coordinator:
         ]
 
         # Side-channel OUT for per-dimension coverage: record which attack types this
-        # endpoint was actually EVALUATED for — canary-probed candidates (a probe is a
-        # test, even with no signal) plus the dispatched agents. The scan worker persists
-        # this onto the ProxyEntry so the autonomous coverage gate can tell e.g. "injection
-        # tested, access-control not" instead of a single tested/untested bit.
+        # endpoint was actually EVALUATED for — canary-probed types (a probe is a test,
+        # even with no signal) plus the dispatched agents. Candidates whose canary was
+        # skipped (no LLM planner, targeted dispatch) or that have no canary and were not
+        # dispatched received zero requests and must NOT be claimed as tested. The scan
+        # worker persists this onto the ProxyEntry so the autonomous coverage gate can
+        # tell e.g. "injection tested, access-control not" instead of a single bit.
         try:
             target.attempted_attack_types = sorted(
-                set(candidate_types or [])
+                canary_probed_types
                 | {getattr(a, "attack_type", "") for a in agents if getattr(a, "attack_type", "")}
             )
         except Exception as exc:

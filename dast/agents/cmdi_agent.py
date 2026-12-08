@@ -299,9 +299,9 @@ class CmdiAgent(VulnAgent):
         """Inject `payload` into `param` at its recorded location and send. Body
         params (e.g. DVWA /exec/ `ip`, submitted as form fields) MUST be injected
         into the body, not the query string — the server reads them from the body, so
-        query injection silently misses the vulnerable code path. Falls back to query
-        injection for locations without a dedicated injector (header/cookie/multipart),
-        which preserves prior behavior for those entrypoints."""
+        query injection silently misses the vulnerable code path. Header, cookie and
+        multipart params are injected where they live too; query is the fallback only
+        for an unrecognised location."""
         return await probe_common.send_probe(
             target, client, param, payload,
             timeout=timeout, send=_send,

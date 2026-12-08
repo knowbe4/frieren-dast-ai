@@ -54,9 +54,13 @@ LOCATIONS_ALL = None
 # The historical surface of xss/discovery/ssrf/file_read — no path injection.
 LOCATIONS_NO_PATH = frozenset({"query", "body", "body_graphql", "multipart",
                                "header", "cookie"})
-# cmdi's historical surface — body-first plus path, with query as the fallback
-# for every other location (header/cookie/multipart fall through to query).
-LOCATIONS_CMDI = frozenset({"query", "body", "body_graphql", "path"})
+# cmdi injects at every recorded location. It used to route header/cookie/
+# multipart params to a query-string fallback, i.e. probe `?user-agent=;id` —
+# a parameter the server never reads — so those entrypoints cost the full cmdi
+# sweep (time-based sleeps included) while testing nothing. Query stays the
+# fallback only for an unrecognised location.
+LOCATIONS_CMDI = frozenset({"query", "body", "body_graphql", "multipart", "path",
+                            "header", "cookie"})
 
 
 def _location_family(location: str) -> str:

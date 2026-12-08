@@ -946,7 +946,15 @@ async def _send(
     source: str = "agent",
     timeout: "Optional[float]" = None,
     pace: bool = True,
+    use_cookie_jar: bool = True,
 ) -> "Optional[httpx.Response]":
+    """Send one probe through the shared client.
+
+    ``use_cookie_jar=False`` sends ONLY the cookies in ``headers``: httpx
+    otherwise attaches every cookie the target set earlier in the scan (the
+    shared client's jar) to a request that carries no Cookie header, so an
+    "unauthenticated" / "no-cookie" control would silently ride a session.
+    """
     from urllib.parse import urlparse as _up
     hostname = _up(url).hostname or url
 
@@ -1013,13 +1021,25 @@ async def _send(
                 request_timeout = (
                     httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT
                 )
-                resp = await client.request(
-                    method=method,
-                    url=url,
-                    headers=forward_headers,
-                    content=content,
-                    timeout=request_timeout,
-                )
+                if use_cookie_jar:
+                    resp = await client.request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                else:
+                    request = client.build_request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                    if not any(k.lower() == "cookie" for k in forward_headers):
+                        request.headers.pop("cookie", None)
+                    resp = await client.send(request)
                 # Feed the server round-trip to the adaptive limiter. A time-based
                 # SLEEP probe legitimately runs long, so it is not a congestion signal;
                 # exclude it (the caller passes an explicit timeout for those).

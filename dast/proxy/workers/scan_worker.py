@@ -209,7 +209,10 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 except Exception as exc:
                     logger.warning("Active plugins failed", url=entry.url, error=str(exc))
 
-            target = _entry_to_check_target(entry, store=runner._store)
+            # Read the live listener port at build time: a runtime rebind can
+            # move it after the worker started.
+            target = _entry_to_check_target(entry, store=runner._store,
+                                            proxy_port=runner._proxy_port)
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:

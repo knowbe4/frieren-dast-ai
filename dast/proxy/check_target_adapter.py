@@ -152,8 +152,14 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
     return extra_params
 
 
-def _entry_to_check_target(entry: "ProxyEntry", store=None):
-    """Convert a ProxyEntry into a CheckTarget for the active scanner."""
+def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional[int] = None):
+    """Convert a ProxyEntry into a CheckTarget for the active scanner.
+
+    ``proxy_port`` is the proxy's ACTUAL listening port (it can differ from the
+    requested one after a busy-port fallback or a runtime rebind). Agents that
+    drive a browser through the MITM proxy (XSS confirmation) dial it; without
+    it the CheckTarget default of 8080 is used.
+    """
     from urllib.parse import parse_qs, urlparse
     import json as _json
     from dast.scanners.active_checks import CheckTarget, ServiceContext
@@ -461,4 +467,5 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None):
         focus_attack_types=list(getattr(entry, "focus_attack_types", None) or []) or None,
         only_attack_types=list(getattr(entry, "only_attack_types", None) or []) or None,
         cookie_samesite=cookie_samesite or None,
+        proxy_port=int(proxy_port) if proxy_port else 8080,
     )

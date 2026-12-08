@@ -680,3 +680,81 @@ def test_check_target_path_property():
     root = CheckTarget(method="GET", url="https://app.test",
                        headers={}, body=None, params=[])
     assert root.path == "/"
+
+
+# ── proxy_port wiring: XssAgent must drive the browser through the live listener ──
+
+class TestProxyPortWiring:
+    def test_adapter_carries_the_given_proxy_port(self):
+        entry = _fake_entry(method="GET", url="https://example.com/search?q=1")
+        target = _entry_to_check_target(entry, proxy_port=18555)
+        assert target is not None
+        assert target.proxy_port == 18555
+
+    def test_adapter_falls_back_to_8080_without_a_port(self):
+        entry = _fake_entry(method="GET", url="https://example.com/search?q=1")
+        assert _entry_to_check_target(entry).proxy_port == 8080
+        assert _entry_to_check_target(entry, proxy_port=None).proxy_port == 8080
+
+    def test_coordinator_builds_xss_agent_with_target_proxy_port(self):
+        import dast.agents  # noqa: F401  (registers the real XssAgent)
+        from dast.ai.coordinator import Coordinator
+
+        entry = _fake_entry(method="GET", url="https://example.com/search?q=1")
+        target = _entry_to_check_target(entry, proxy_port=18555)
+        agent = Coordinator._instantiate_agent("xss", target)
+        assert agent._proxy_port == 18555
+
+
+@pytest.mark.asyncio
+async def test_scan_worker_passes_live_proxy_port_to_check_target():
+    """The scan worker must hand the runner's ACTUAL listening port (which can
+    differ from the requested one after a busy-port fallback or a runtime
+    rebind) to the CheckTarget, or XSS browser confirmation dials :8080."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from dast.proxy.workers.scan_worker import run_scan_worker
+
+    entry = MagicMock()
+    entry.id = "e1"
+    entry.method = "GET"
+    entry.url = "https://app.test/search?q=1"
+    entry.host = "app.test"
+    entry.source = "proxy"
+    entry.ai_queued = False
+    entry.skip_dedup = False
+
+    finished = asyncio.Event()
+    qs = MagicMock()
+    qs.wait_if_paused = AsyncMock()
+    qs.is_cancelled = MagicMock(return_value=False)
+    qs.finish = MagicMock(side_effect=lambda *a, **k: finished.set())
+
+    runner = MagicMock()
+    runner._scan_queue_state = qs
+    runner._scan_queue = asyncio.Queue()
+    runner._workers = 1
+    runner._proxy_port = 18555
+    runner._engine_config = {"active_enabled": True}
+    runner._settings.is_in_scope = MagicMock(return_value=True)
+    runner._store.get_entry = MagicMock(return_value=entry)
+    runner._store.ai_mode = False
+    runner._plugin_manager.dispatch_active = AsyncMock()
+
+    adapter = MagicMock(return_value=None)
+    with patch("dast.proxy.plugin_manager.log_event"), \
+         patch("dast.proxy.workers.scan_worker._entry_to_check_target", new=adapter):
+        task = asyncio.create_task(run_scan_worker(runner, MagicMock(), MagicMock()))
+        await runner._scan_queue.put("e1")
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=5.0)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    adapter.assert_called_once()
+    assert adapter.call_args.kwargs.get("proxy_port") == 18555

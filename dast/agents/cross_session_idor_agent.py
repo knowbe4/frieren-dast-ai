@@ -279,6 +279,19 @@ def _deterministic_idor_proof(
     )
 
 
+def _serves_same_resource(
+    baseline_text: str,
+    other_text: str,
+    resource_ids: Set[str],
+) -> bool:
+    """True when ``other_text`` demonstrably is the baseline's resource: an
+    identical non-empty body, or the same requested resource ID plus identical
+    owner/PII JSON fields (the same oracle as the deterministic IDOR proof)."""
+    if baseline_text and baseline_text.strip() and other_text == baseline_text:
+        return True
+    return _deterministic_idor_proof(baseline_text, other_text, resource_ids) is not None
+
+
 _SYSTEM_CROSS_SESSION = """\
 You are a web application security analyst reviewing a potential horizontal privilege escalation (IDOR).
 Two HTTP responses are shown for the exact same URL:
@@ -416,10 +429,16 @@ class CrossSessionIdorAgent(VulnAgent):
         baseline_text = baseline_resp.text
         baseline_len = len(baseline_resp.content)
 
+        resource_ids = _extract_resource_ids(target)
+
         # Unauthenticated control on safe reads (GET): if the endpoint serves
-        # the exact same response with no credentials at all, it is a public
+        # the owner's SAME resource with no credentials at all, it is a public
         # resource — NOT a cross-session IDOR. Conversely, 401/403 proves an
-        # authentication boundary exists.
+        # authentication boundary exists. A similar-size 200 that does not carry
+        # the owner's data (a 200 {"error": ...} reply, an SPA shell) proves
+        # neither: continue with unauth_denied=False (LLM path). The control is
+        # sent without the shared client's cookie jar, or a cookie the target
+        # set earlier would ride along and make it authenticated.
         unauth_status: Optional[int] = None
         unauth_denied = False
         if method == "GET":
@@ -427,7 +446,9 @@ class CrossSessionIdorAgent(VulnAgent):
                 k: v for k, v in (target.headers or {}).items()
                 if k.lower() not in _AUTH_KEYS
             }
-            unauth_resp = await _send(client, "GET", target.url, stripped_headers, None)
+            unauth_resp = await _send(
+                client, "GET", target.url, stripped_headers, None, use_cookie_jar=False,
+            )
             if unauth_resp is not None:
                 unauth_status = unauth_resp.status_code
                 if unauth_resp.status_code in (401, 403):
@@ -435,10 +456,8 @@ class CrossSessionIdorAgent(VulnAgent):
                 elif _responses_similar(
                     baseline_status, baseline_len,
                     unauth_resp.status_code, len(unauth_resp.content),
-                ):
+                ) and _serves_same_resource(baseline_text, unauth_resp.text, resource_ids):
                     return []
-
-        resource_ids = _extract_resource_ids(target)
 
         # Identify which named session matches the current request headers
         # (Session A). When no session matches exactly, the owner is unknown: keep
@@ -456,8 +475,12 @@ class CrossSessionIdorAgent(VulnAgent):
             if not _credentials_differ(target.headers, probe_headers):
                 continue
 
+            # Jar-less: the probe must carry ONLY the alternate session's
+            # credentials (a bearer-only session would otherwise pick up the
+            # owner's session cookie from the shared client's jar).
             probe_resp = await _send(
-                client, method, target.url, probe_headers, target.body
+                client, method, target.url, probe_headers, target.body,
+                use_cookie_jar=False,
             )
             if probe_resp is None:
                 continue

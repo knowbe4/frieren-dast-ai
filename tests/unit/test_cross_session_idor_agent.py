@@ -262,3 +262,74 @@ def test_owner_matched_by_custom_credential_header_but_not_csrf_header():
     bob = _FakeSession(name="bob", auth_headers={"X-Session-Token": "B", "X-CSRF-Token": "same"})
     assert _identify_owner({"x-session-token": "A", "x-csrf-token": "same"}, [bob, alice]) is alice
     assert _identify_owner({"x-csrf-token": "same"}, [bob, alice]) is None
+
+
+# ── unauthenticated control (review regressions) ─────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unauth_body", [
+    # 200-with-error API reply of similar size to the baseline.
+    '{"error": "unauthenticated", "code": "AUTH_REQUIRED", "ok": 0}',
+    # SPA shell served to everyone at the same URL.
+    "<html><body><div id=root></div></body></html>",
+])
+async def test_unauth_200_without_the_owners_data_does_not_drop_the_endpoint(unauth_body):
+    """A 200 unauth control of similar size that does NOT carry the baseline's
+    resource ID / owner PII is not proof the endpoint is public: continue to the
+    LLM evaluator (unauth_denied=False) instead of returning []."""
+    alice_order = json.dumps({"id": 42, "email": "alice@example.com", "total": 199})
+    unauth_body = unauth_body.ljust(len(alice_order))
+    llm_spy = AsyncMock(return_value=(True, "bob reads alice's order"))
+
+    async def fake_send(client, method, url, headers, body=None, **kw):
+        auth = {k.lower(): v for k, v in (headers or {}).items()}.get("authorization", "")
+        if not auth:
+            return _resp(200, unauth_body)
+        return _resp(200, alice_order)
+
+    with patch("dast.scanners.active_checks._send", side_effect=fake_send), \
+         patch("dast.agents.cross_session_idor_agent._llm_evaluate", new=llm_spy):
+        findings = await CrossSessionIdorAgent().run(_target(), MagicMock())
+
+    llm_spy.assert_awaited_once()
+    assert len(findings) == 1
+    assert findings[0].bypass_validation is False
+
+
+@pytest.mark.asyncio
+async def test_unauth_control_is_sent_without_the_client_cookie_jar():
+    alice_order = json.dumps({"id": 42, "email": "alice@example.com", "total": 199})
+    unauth_kwargs = []
+
+    async def fake_send(client, method, url, headers, body=None, **kw):
+        auth = {k.lower(): v for k, v in (headers or {}).items()}.get("authorization", "")
+        if not auth:
+            unauth_kwargs.append(kw)
+            return _resp(401, '{"error": "unauthorized"}')
+        return _resp(200, alice_order)
+
+    with patch("dast.scanners.active_checks._send", side_effect=fake_send), \
+         patch("dast.agents.cross_session_idor_agent._llm_evaluate", new=AsyncMock()):
+        await CrossSessionIdorAgent().run(_target(), MagicMock())
+
+    assert unauth_kwargs and unauth_kwargs[0].get("use_cookie_jar") is False
+
+
+@pytest.mark.asyncio
+async def test_alternate_session_probe_is_sent_without_the_client_cookie_jar():
+    alice_order = json.dumps({"id": 42, "email": "alice@example.com", "total": 199})
+    probe_kwargs = []
+
+    async def fake_send(client, method, url, headers, body=None, **kw):
+        auth = {k.lower(): v for k, v in (headers or {}).items()}.get("authorization", "")
+        if not auth:
+            return _resp(401, '{"error": "unauthorized"}')
+        if "bob-tok" in auth:
+            probe_kwargs.append(kw)
+        return _resp(200, alice_order)
+
+    with patch("dast.scanners.active_checks._send", side_effect=fake_send), \
+         patch("dast.agents.cross_session_idor_agent._llm_evaluate", new=AsyncMock()):
+        await CrossSessionIdorAgent().run(_target(), MagicMock())
+
+    assert probe_kwargs and probe_kwargs[0].get("use_cookie_jar") is False

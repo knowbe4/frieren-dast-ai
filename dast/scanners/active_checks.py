@@ -22,7 +22,9 @@ Checks implemented:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
+import socket
 import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -146,11 +148,24 @@ def _fmt_http_pair(resp: httpx.Response, max_body: int = 4000) -> tuple[str, str
 
 # ── Anti-self-targeting guard ──────────────────────────────────────────────
 # Prevent active probes (or 3xx redirects followed by a client) from ever
-# hitting Frieren's own dashboard API or proxy listener ports on loopback.
+# hitting Frieren's own dashboard API or proxy listener ports on this machine.
 # Legitimate local targets on other ports (e.g. Juice Shop :3000, DVWA :8081,
-# VAmPI :5001) remain completely unaffected.
+# VAmPI :5001) remain completely unaffected: the block is port-scoped.
+#
+# Hosts are normalised (case, trailing dot, brackets, IPv4-mapped IPv6, legacy
+# integer/hex/short IPv4 spellings) and names are resolved, so ``localhost.``,
+# ``[::ffff:127.0.0.1]``, ``2130706433`` or a DNS name pointing at 127.0.0.1 /
+# this host's own LAN IP (dashboard bound to 0.0.0.0) cannot slip through.
+# Resolution only happens when the port is reserved, results are cached, and a
+# resolution failure fails OPEN (an unresolvable name cannot reach a local
+# socket, and failing closed would break scans on flaky DNS).
 _RESERVED_LOCAL_PORTS: set[int] = set()
-_LOOPBACK_HOSTS = frozenset({"localhost", "::1", "0.0.0.0"})
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_LEGACY_IPV4_CHARS = frozenset("0123456789abcdefx.")
+_RESOLVE_TTL_S = 300.0
+_RESOLVE_CACHE_MAX = 1024
+_resolve_cache: Dict[str, "tuple[float, frozenset[str]]"] = {}
+_local_ips_cache: "Optional[frozenset[str]]" = None
 
 
 class _SelfTargetingBlockedError(RuntimeError):
@@ -165,35 +180,138 @@ def register_local_reserved_ports(*ports: Optional[int]) -> None:
 
 
 def reset_local_reserved_ports() -> None:
-    """Clear registered reserved ports (tests)."""
+    """Clear registered reserved ports and resolution caches (tests)."""
+    global _local_ips_cache
     _RESERVED_LOCAL_PORTS.clear()
+    _resolve_cache.clear()
+    _local_ips_cache = None
 
 
-def _is_loopback_host(hostname: str) -> bool:
-    h = (hostname or "").strip().lower().strip("[]")
-    return h in _LOOPBACK_HOSTS or h.startswith("127.")
+def _normalise_host(hostname: str) -> str:
+    return (hostname or "").strip().lower().strip("[]").rstrip(".")
+
+
+def _parse_ip(host: str) -> "Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]":
+    """Parse ``host`` as an IP literal, unwrapping IPv4-mapped IPv6 and accepting
+    the legacy IPv4 spellings the OS resolver honours (``2130706433``,
+    ``0x7f000001``, ``127.1``, ``0177.0.0.1``)."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        if not host or not set(host) <= _LEGACY_IPV4_CHARS:
+            return None
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _discover_local_interface_ips() -> "set[str]":
+    """Best-effort addresses of this host's outbound interfaces. A connected UDP
+    socket sends no packet and needs no DNS; it just reports the routed source IP."""
+    ips: "set[str]" = set()
+    for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe, 9))
+                ips.add(sock.getsockname()[0])
+        except OSError:
+            continue
+    return ips
+
+
+def _local_interface_ips() -> "frozenset[str]":
+    global _local_ips_cache
+    if _local_ips_cache is None:
+        normalised = set()
+        for raw in _discover_local_interface_ips():
+            ip = _parse_ip(raw)
+            if ip is not None:
+                normalised.add(str(ip))
+        _local_ips_cache = frozenset(normalised)
+    return _local_ips_cache
+
+
+def _is_local_ip(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    return ip.is_loopback or ip.is_unspecified or str(ip) in _local_interface_ips()
+
+
+def _cached_resolution(host: str) -> "Optional[frozenset[str]]":
+    hit = _resolve_cache.get(host)
+    if hit is not None and time.monotonic() - hit[0] < _RESOLVE_TTL_S:
+        return hit[1]
+    return None
+
+
+def _resolve_host_ips(host: str) -> "frozenset[str]":
+    """Resolve ``host`` (cached). Fails open: errors yield an empty set."""
+    cached = _cached_resolution(host)
+    if cached is not None:
+        return cached
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        ips = frozenset(str(info[4][0]) for info in infos)
+    except (OSError, UnicodeError, ValueError):
+        ips = frozenset()
+    if len(_resolve_cache) >= _RESOLVE_CACHE_MAX:
+        _resolve_cache.clear()
+    _resolve_cache[host] = (time.monotonic(), ips)
+    return ips
+
+
+def _reserved_target_host(url: str) -> Optional[str]:
+    """Normalised host of ``url`` when it targets a reserved port, else None."""
+    if not _RESERVED_LOCAL_PORTS or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    if port not in _RESERVED_LOCAL_PORTS:
+        return None
+    return _normalise_host(parsed.hostname or "")
+
+
+def _needs_dns(host: str) -> bool:
+    return bool(host) and host not in _LOOPBACK_NAMES and not host.endswith(".localhost") \
+        and _parse_ip(host) is None
 
 
 def is_self_targeting_url(url: str) -> bool:
-    """True when ``url`` points to loopback on one of Frieren's reserved local ports."""
-    if not _RESERVED_LOCAL_PORTS or not url:
+    """True when ``url`` points to this machine on one of Frieren's reserved local ports."""
+    host = _reserved_target_host(url)
+    if not host:
         return False
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    host = parsed.hostname or ""
-    if not _is_loopback_host(host):
-        return False
-    port = parsed.port
-    if port is None:
-        port = 443 if parsed.scheme == "https" else 80
-    return port in _RESERVED_LOCAL_PORTS
+    if host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return True
+    ip = _parse_ip(host)
+    if ip is not None:
+        return _is_local_ip(ip)
+    for raw in _resolve_host_ips(host):
+        resolved = _parse_ip(raw)
+        if resolved is not None and _is_local_ip(resolved):
+            return True
+    return False
+
+
+async def is_self_targeting_url_async(url: str) -> bool:
+    """Event-loop-safe :func:`is_self_targeting_url`: an uncached DNS lookup for a
+    reserved-port URL runs in a worker thread instead of blocking the loop."""
+    host = _reserved_target_host(url)
+    if host and _needs_dns(host) and _cached_resolution(host) is None:
+        await asyncio.to_thread(_resolve_host_ips, host)
+    return is_self_targeting_url(url)
 
 
 async def _guard_self_targeting_request(request: httpx.Request) -> None:
     """httpx request hook: blocks direct or redirected requests to Frieren's own ports."""
-    if is_self_targeting_url(str(request.url)):
+    if await is_self_targeting_url_async(str(request.url)):
         raise _SelfTargetingBlockedError(
             f"Blocked self-targeting request to reserved local port: {request.url}"
         )
@@ -833,8 +951,8 @@ async def _send(
     hostname = _up(url).hostname or url
 
     # Deterministic self-targeting boundary: never allow a probe to hit
-    # Frieren's own dashboard API or proxy listener ports on loopback.
-    if is_self_targeting_url(url):
+    # Frieren's own dashboard API or proxy listener ports on this machine.
+    if await is_self_targeting_url_async(url):
         logger.warning("Blocked self-targeting probe", url=url)
         return None
 

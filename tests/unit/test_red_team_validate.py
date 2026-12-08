@@ -594,3 +594,28 @@ async def test_closed_question_judge_missing_ambiguous_key_held_for_review(monke
     assert confirmed is False
     assert finding.needs_review is True
     assert "ambiguous" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_judge_rejection_preserves_agent_needs_review(monkeypatch):
+    """An agent that already flagged its finding for human review (e.g. a
+    host-header OOB callback that may be a CDN artifact) must stay in the
+    review bucket even when the judge rejects it — the judge verdict only
+    adds review flags, it never wipes the agent's own."""
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": _all_yes_judge(concrete_impact_evidenced=False),
+        "confirmed": False,
+        "confidence": 0.2,
+        "exploit_scenario": "",
+        "reasoning": "callback may be the CDN edge resolver",
+    })
+    finding = _FakeFinding(
+        attack_type="host_header", parameter="X-Forwarded-Host",
+        confirmed=False, needs_review=True, confidence=0.3,
+    )
+    confirmed, _, _ = await red_team.validate(
+        finding, _FakeTarget(), confidence_threshold=0.5,
+    )
+    assert confirmed is False
+    assert finding.needs_review is True

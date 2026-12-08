@@ -223,6 +223,11 @@ async def validate(
     """
     from dast.ai import bedrock_client, fp_filter, purpose_gate
 
+    # An agent may already have flagged its own finding for human review (e.g.
+    # a host-header OOB callback that may be a CDN artifact). Every verdict
+    # below can only ADD the review flag, never wipe the agent's own.
+    agent_needs_review = bool(getattr(finding, "needs_review", False))
+
     # Stage 1: deterministic FP filter — no LLM needed
     fp_reason = fp_filter.check(finding, target)
     if fp_reason:
@@ -240,7 +245,7 @@ async def validate(
     # construction / code lookups / provider calls completely.
     if not llm_enabled or not purpose_gate.is_enabled("validator"):
         finding.ai_validated = False
-        finding.needs_review = pattern_conf >= confidence_threshold
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
         finding.confidence = pattern_conf
         logger.debug(
             "Red-team: LLM validator disabled — held for review (not confirmed)",
@@ -349,7 +354,7 @@ async def validate(
     # Leave finding.ai_validated False so it is never mislabeled "AI validated".
     if not bedrock_client.is_ai_available():
         finding.ai_validated = False
-        finding.needs_review = pattern_conf >= confidence_threshold
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
         finding.confidence = pattern_conf
         logger.debug(
             "Red-team: AI unavailable — held for review (not confirmed)",
@@ -402,7 +407,7 @@ async def validate(
             confirmed, judge_needs_review, judge_note = _decide_from_judge(
                 judge_answers, final_confidence, confidence_threshold, llm_verdict,
             )
-            finding.needs_review = judge_needs_review
+            finding.needs_review = judge_needs_review or agent_needs_review
 
             base_reason = f"{reasoning} [{judge_note}]" if reasoning else f"[{judge_note}]"
             if confirmed and exploit_scenario:
@@ -451,7 +456,7 @@ async def validate(
         # branch, do NOT auto-confirm on pattern confidence: hold plausible
         # findings for human review and drop the weak ones.
         finding.ai_validated = False
-        finding.needs_review = pattern_conf >= confidence_threshold
+        finding.needs_review = agent_needs_review or pattern_conf >= confidence_threshold
         finding.confidence = pattern_conf
         logger.warning(
             "Red-team LLM call failed — held for review (not AI validated)",

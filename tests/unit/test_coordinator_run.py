@@ -959,3 +959,54 @@ async def test_baseline_template_error_signature_becomes_ssti_dispatch_signal():
     assert "ssti" in captured["signal"]
     assert "ssti: no signal" not in captured["summary"]
     assert "ssti" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_agent_flagged_review_finding_survives_judge_rejection(monkeypatch):
+    # The host-header agent emits CDN-artifact callbacks as needs_review=True
+    # (confirmed=False). When the real red-team judge rejects it, the finding
+    # must still land in the coordinator's held-for-review bucket instead of
+    # being silently dropped.
+    from dast.ai import bedrock_client
+
+    finding = _finding(
+        title="Host Header OOB Callback (possible CDN artifact)",
+        attack_type="_e2e_review_keep_test", cwe="CWE-918",
+        parameter="X-Forwarded-Host", payload="marker.oob.example",
+        confirmed=False, needs_review=True, confidence=0.3,
+    )
+
+    class _HitAgent(VulnAgent):
+        name = "Hit"
+        attack_type = "_e2e_review_keep_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [finding]
+
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": {
+            "payload_reached_sink": True,
+            "response_context_allows_impact": False,
+            "differs_from_clean_or_safe_behavior": True,
+            "no_visible_mitigation": True,
+            "concrete_impact_evidenced": False,
+            "ambiguous_evidence": False,
+        },
+        "confirmed": False,
+        "confidence": 0.2,
+        "exploit_scenario": "",
+        "reasoning": "callback likely from the CDN edge",
+    })
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["_e2e_review_keep_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=5.0)
+
+    assert len(result) == 1
+    assert result[0] is finding
+    assert result[0].needs_review is True

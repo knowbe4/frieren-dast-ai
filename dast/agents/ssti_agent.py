@@ -43,16 +43,22 @@ _INTROSPECTION_PROBES = [
      "detect": re.compile(r"\b(os|sys|builtins|subprocess|_thread)\b", re.I)},
     {"payload": "{{''.__class__.__mro__}}", "engine": "jinja2",
      "detect": re.compile(r"<class '(str|object)'>", re.I)},
-    # Twig — env reflection
+    # Twig — env reflection. The class name is IN the payload, so only the
+    # rendering of the resolved object counts ("Object of class
+    # Twig\Extension\CoreExtension could not be converted to string"); a page
+    # that echoes the payload (SQL error, JSON with doubled backslashes) must not.
     {"payload": "{{_self.env.getExtension('Twig\\\\Extension\\\\CoreExtension')}}", "engine": "twig",
-     "detect": re.compile(r"Twig.*Extension|CoreExtension", re.I)},
+     "detect": re.compile(r"Object of class Twig(?:\\+|_)Extension(?:\\+|_)Core(?:Extension)?\b", re.I)},
     # Freemarker — built-in reflection. The version detector is bounded so a
     # generic "12.2.1"/"2.1.0.5" in the page is not mistaken for the engine
     # version; the class detector never matches the ordinary word "runtime".
     {"payload": "${.version}", "engine": "freemarker",
      "detect": re.compile(r"(?<![\d.])2\.\d+\.\d+(?![\d.])", re.I)},
+    # FreeMarker renders a Class as "class java.lang.Runtime". The bare class
+    # name is IN the payload, so a page that merely reflects part of it (a SQL
+    # error quoting the input from its first quote on) must not match.
     {"payload": "<#assign classloader=object.class.forName('java.lang.Runtime')>${classloader}", "engine": "freemarker",
-     "detect": re.compile(r"java\.lang\.Runtime|ProcessBuilder", re.I)},
+     "detect": re.compile(r"\bclass java\.lang\.Runtime\b|ProcessBuilder", re.I)},
     # EL (Java) — class access
     {"payload": "${T(java.lang.System).getProperty('os.name')}", "engine": "el",
      "detect": re.compile(r"\b(Linux|Windows|Mac OS)\b", re.I)},
@@ -107,6 +113,26 @@ _ENGINE_ERROR_RE = re.compile(
     r"velocity.*exception)",
     re.I,
 )
+
+
+def _first_unechoed_match(pattern: re.Pattern, body: str, payload: str) -> Optional[re.Match]:
+    """First ``pattern`` match in ``body`` whose text is NOT part of ``payload``.
+
+    ``payload in body`` only catches a verbatim echo. Pages routinely reflect a
+    FRAGMENT instead (a SQL error quotes the input from its first ``'`` on, a
+    sanitiser drops the braces), and a detector token that lives inside the
+    payload then "matches" with nothing evaluated: observed on DVWA /sqli/,
+    where the MySQL error echoed ``java.lang.Runtime')>${classloader}`` and the
+    FreeMarker introspection probe reported critical SSTI on a PHP app."""
+    def _norm(text: str) -> str:
+        # Reflections re-escape: JSON doubles backslashes, SQL errors drop them.
+        return text.replace("\\", "").lower()
+
+    payload_n = _norm(payload)
+    for match in pattern.finditer(body):
+        if _norm(match.group(0)) not in payload_n:
+            return match
+    return None
 
 
 def _contains_result(body: str, expected: str) -> bool:
@@ -200,7 +226,9 @@ class SstiAgent(VulnAgent):
                 known_engines.append("jinja2")
             if "twig" in tech_lower or "symfony" in tech_lower or "laravel" in tech_lower:
                 known_engines.append("twig")
-            if "freemarker" in tech_lower or "spring" in tech_lower or "java" in tech_lower:
+            # Whole word: "javascript" (on every web stack) is not Java, and the
+            # substring match pinned PHP apps to jinja2/freemarker/el, skipping twig.
+            if "freemarker" in tech_lower or "spring" in tech_lower or re.search(r"\bjava\b", tech_lower):
                 known_engines.extend(["freemarker", "el"])
             if "pebble" in tech_lower:
                 known_engines.append("pebble")
@@ -432,7 +460,7 @@ class SstiAgent(VulnAgent):
         """Template-engine error disclosure — only when the payload CAUSED it:
         a page that already shows a template error on the clean request (or
         whose baseline could not be fetched) is not attributable."""
-        engine_error = _ENGINE_ERROR_RE.search(body)
+        engine_error = _first_unechoed_match(_ENGINE_ERROR_RE, body, payload)
         if not engine_error:
             return None
         param_name = param.get("name", "")
@@ -487,7 +515,7 @@ class SstiAgent(VulnAgent):
         if payload in body:
             return None
 
-        match = detect_re.search(body)
+        match = _first_unechoed_match(detect_re, body, payload)
         if not match:
             return None
         # A marker the clean page already contains is not attributable to the

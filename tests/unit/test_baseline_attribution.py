@@ -393,7 +393,9 @@ def test_introspection_detectors_need_whole_words_and_bounded_versions():
     real_outputs = [
         "['app', 'builtins', 'os', 'sys', '_thread']",
         "<class 'str'>",
-        "Twig_Extension_CoreExtension",
+        # The resolved object rendered (PHP's string-conversion error) — the bare
+        # class name is in the payload itself, so an echo must not count.
+        "Object of class Twig_Extension_Core could not be converted to string",
         "2.3.32",
         "class java.lang.Runtime",
         "Linux",

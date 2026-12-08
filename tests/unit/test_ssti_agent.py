@@ -330,3 +330,110 @@ async def test_structured_discovery_context_does_not_crash(monkeypatch):
 
     findings = await SstiAgent().run(target, MagicMock())
     assert findings == []
+
+
+# ── partial payload reflection is not evaluation ───────────────────────────
+
+_FM_CLASSLOADER = "<#assign classloader=object.class.forName('java.lang.Runtime')>${classloader}"
+
+
+def _sql_error_echo(payload: str) -> str:
+    """MySQL quotes the input from its first ``'`` on — a FRAGMENT of the payload,
+    so the verbatim ``payload in body`` guard does not fire."""
+    tail = payload[payload.index("'"):] if "'" in payload else payload
+    return ("<pre>You have an error in your SQL syntax; check the manual that "
+            f"corresponds to your MariaDB server version for the right syntax to use "
+            f"near '{tail}'' at line 1</pre>")
+
+
+@pytest.mark.asyncio
+async def test_introspection_marker_reflected_from_payload_fragment_not_confirmed():
+    """Live FP on DVWA /sqli/ (PHP): the SQL error echoed
+    ``java.lang.Runtime')>${classloader}`` and the FreeMarker probe reported
+    critical SSTI. A detector token that is part of the payload proves nothing."""
+    from dast.agents.ssti_agent import _INTROSPECTION_PROBES
+    responses = {p["payload"]: _sql_error_echo(p["payload"]) for p in _INTROSPECTION_PROBES}
+    fake_send = _scripted_send(responses)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_freemarker_class_render_still_confirmed():
+    """The real FreeMarker output of ``${classloader}`` is ``class java.lang.Runtime``,
+    which is not text from the payload — still a confirmed finding."""
+    fake_send = _scripted_send({_FM_CLASSLOADER: "<p>Hello class java.lang.Runtime</p>"})
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].payload == _FM_CLASSLOADER
+    assert findings[0].bypass_validation is True
+
+
+@pytest.mark.asyncio
+async def test_engine_error_name_reflected_from_payload_not_reported(monkeypatch):
+    """``freemarker.template`` echoed back from the payload is not an engine error."""
+    payload = '${"freemarker.template.utility.Execute"?new()(\'id\')}'
+    monkeypatch.setattr("dast.agents.ssti_agent.get_payloads",
+                        lambda category, group: [payload] if group == "detection" else [])
+    fake_send = _scripted_send({payload: _sql_error_echo('"freemarker.template.utility.Execute"?new()')})
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_javascript_tech_does_not_pin_java_engines():
+    """"javascript" contains "java": the substring check pinned every web stack to
+    jinja2/freemarker/el and skipped twig probes on PHP apps."""
+    class _Ctx:
+        technologies = ["PHP", "Apache", "JavaScript"]
+
+    seen = []
+
+    async def fake_send(client, method, url, headers, body, payload=None):
+        seen.append(payload)
+        return _resp(200, "<p>Hello alice</p>")
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        await SstiAgent().run(_target(discovery_context=_Ctx()), MagicMock())
+
+    assert any(p and "_self.env" in p for p in seen)  # twig introspection probed
+
+
+@pytest.mark.asyncio
+async def test_introspection_payload_json_echo_not_confirmed():
+    """Live FP on Juice Shop /rest/products/reviews: the API echoed the payload in
+    JSON, doubling its backslashes, so neither the verbatim echo guard nor a raw
+    substring check recognised ``Twig\\\\Extension\\\\CoreExtension`` as reflection."""
+    import json
+    from dast.agents.ssti_agent import _INTROSPECTION_PROBES
+    responses = {p["payload"]: json.dumps({"status": "success", "data": {"message": p["payload"]}})
+                 for p in _INTROSPECTION_PROBES}
+    fake_send = _scripted_send(responses, baseline='{"status":"success","data":{"message":"ok"}}',
+                               default='{"status":"success","data":{"message":"ok"}}')
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_twig_resolved_extension_render_confirmed():
+    from dast.agents.ssti_agent import _INTROSPECTION_PROBES
+    twig = next(p["payload"] for p in _INTROSPECTION_PROBES if p["engine"] == "twig")
+    fake_send = _scripted_send({twig: "Object of class Twig\\Extension\\CoreExtension "
+                                      "could not be converted to string"})
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1 and findings[0].payload == twig

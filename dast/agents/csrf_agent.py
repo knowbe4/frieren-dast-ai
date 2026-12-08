@@ -14,15 +14,18 @@ Targets: POST/PUT/PATCH/DELETE requests with form bodies or JSON bodies.
 CSRF on JSON endpoints is real when the server accepts text/plain content-type
 or lacks CORS restrictions.
 
-bypass_validation=True for Check 4 — it fires only when every affirmative
-precondition is proven (ambient cookie auth + no token + no SameSite +
-forged cross-origin request accepted), which is deterministic. Checks 1-3
+bypass_validation=True for Check 4 only when every affirmative precondition is
+proven (ambient cookie auth + no token + no SameSite + forged cross-origin
+request accepted with the baseline's body + a no-cookie control rejected);
+if any of those guards cannot be established the finding goes to the Red
+Team validator instead. Checks 1-3
 still go through the Red Team validator: acceptance alone does not prove
 cross-site exploitability.
 """
 
 from __future__ import annotations
 
+import difflib
 import re
 import secrets
 from typing import TYPE_CHECKING, List, Optional
@@ -97,11 +100,32 @@ _SIMPLE_CONTENT_TYPES = frozenset({
     "text/plain",
 })
 
-# Non-ambient auth headers that a browser never attaches automatically on a
-# cross-site request. Must be stripped from Check 4's forged cross-origin probe
-# so a Bearer/API-key endpoint that also happens to carry a tracking/language
-# cookie is not misclassified as cookie-authenticated CSRF.
-_NON_AMBIENT_AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
+# ALLOWLIST of request headers a cross-site HTML <form> POST can carry. Every
+# other header (Authorization, X-Api-Key, X-Auth-Token, X-Session-Id, any custom
+# credential header) is something the attacker's page cannot attach, so Check 4's
+# forged replay drops it; a blocklist would let an unknown custom auth header
+# survive and misclassify a header-authenticated endpoint as cookie-CSRF.
+# Content-Type is re-added (downgraded to a simple type) and Origin/Referer are
+# forged separately.
+_FORM_SENDABLE_HEADERS = frozenset({
+    "cookie", "accept", "accept-language", "content-language", "user-agent", "host",
+})
+
+# Body markers of an application-level rejection served with a 2xx status
+# ({"success": false}, {"error": "..."}, "invalid csrf token", ...). A forged
+# replay whose body gains one of these vs the baseline was NOT accepted.
+_ERROR_MARKER_RE = re.compile(
+    r'"(?:success|ok)"\s*:\s*false'
+    r'|"(?:error|errors)"\s*:\s*(?!null\b|false\b|""|\[\s*\]|\{\s*\})'
+    r'|\b(?:invalid\s+(?:csrf|token|origin|referr?er|request)|csrf|forbidden'
+    r'|access\s+denied|unauthori[sz]ed|not\s+authenticated|login\s+required)\b',
+    re.IGNORECASE,
+)
+
+# Minimum content similarity (difflib ratio over the first _SIMILARITY_CHARS)
+# for a forged replay to count as "the same accepted response" as the baseline.
+_CONTENT_SIMILARITY_MIN = 0.75
+_SIMILARITY_CHARS = 4000
 
 
 def _is_simple_content_type(headers: dict) -> bool:
@@ -115,19 +139,46 @@ def _is_simple_content_type(headers: dict) -> bool:
 
 def _build_forged_cross_origin_headers(headers: dict) -> dict:
     """Build headers that faithfully model a cross-site browser <form> POST:
-    strip non-ambient auth headers (Authorization / X-Api-Key), downgrade any
-    non-simple Content-Type (e.g. application/json) to text/plain, and attach
-    forged Origin/Referer."""
-    forged = {
-        k: v for k, v in (headers or {}).items()
-        if k.lower() not in _NON_AMBIENT_AUTH_HEADERS
-    }
-    if not _is_simple_content_type(forged):
-        forged = {k: v for k, v in forged.items() if k.lower() != "content-type"}
+    keep ONLY form-sendable headers (allowlist: Cookie, Accept*, Content-Language,
+    User-Agent), keep a simple Content-Type or downgrade a non-simple one (e.g.
+    application/json) to text/plain, and attach forged Origin/Referer."""
+    headers = headers or {}
+    forged = {k: v for k, v in headers.items() if k.lower() in _FORM_SENDABLE_HEADERS}
+    content_type = next(
+        ((k, v) for k, v in headers.items() if k.lower() == "content-type"), None,
+    )
+    if content_type is not None and _is_simple_content_type({content_type[0]: content_type[1]}):
+        forged[content_type[0]] = content_type[1]
+    elif content_type is not None:
         forged["Content-Type"] = "text/plain"
     forged["Origin"] = "https://evil.example.com"
     forged["Referer"] = "https://evil.example.com/attack.html"
     return forged
+
+
+def _resp_text(resp: "httpx.Response") -> str:
+    text = getattr(resp, "text", None)
+    if isinstance(text, str):
+        return text
+    content = getattr(resp, "content", b"") or b""
+    return content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
+
+
+def _body_accepted_like_baseline(baseline_text: str, probe_text: str) -> bool:
+    """True when a 2xx probe body is the same accepted response as the baseline:
+    it gains no application-error marker AND its content is similar (not just its
+    size). Guards against a same-size 200 error page / login shell."""
+    def _markers(text: str) -> set:
+        return {m.group(0).lower() for m in _ERROR_MARKER_RE.finditer(text or "")}
+    if _markers(probe_text) - _markers(baseline_text):
+        return False
+    if not baseline_text and not probe_text:
+        return True
+    ratio = difflib.SequenceMatcher(
+        None, baseline_text[:_SIMILARITY_CHARS], probe_text[:_SIMILARITY_CHARS],
+        autojunk=False,
+    ).ratio()
+    return ratio >= _CONTENT_SIMILARITY_MIN
 
 
 def _request_carries_cookie_auth(target: "CheckTarget") -> bool:
@@ -449,9 +500,16 @@ class CsrfAgent(VulnAgent):
         #   - the request carries an ambient cookie, AND
         #   - the session cookie is not SameSite=Strict/Lax, AND
         #   - the state-changing request is accepted (2xx), AND
-        #   - a faithful cross-site <form> replay (Authorization/X-Api-Key
-        #     stripped, non-simple Content-Type downgraded to text/plain, forged
-        #     Origin/Referer) is STILL accepted.
+        #   - a faithful cross-site <form> replay (allowlisted form-sendable
+        #     headers only, non-simple Content-Type downgraded to text/plain,
+        #     forged Origin/Referer) is STILL accepted.
+        # The finding is auto-confirmed (bypass_validation=True) only when two
+        # more guards hold; otherwise the Red Team validator decides:
+        #   - the forged replay's body is the baseline's accepted response (no new
+        #     error marker, similar content — not merely a same-size 2xx), AND
+        #   - a no-cookie control (same forged request, no Cookie, no client jar)
+        #     is REJECTED, proving the authority really is cookie-borne (a
+        #     tracking cookie such as _ga on an unauthenticated endpoint is not).
         if (target.method == "POST"
                 and not csrf_params and not csrf_headers and not findings
                 and _request_carries_cookie_auth(target)
@@ -468,26 +526,58 @@ class CsrfAgent(VulnAgent):
                 baseline_status, baseline_len,
                 probe_resp.status_code, len(probe_resp.content),
             ):
+                baseline_text = _resp_text(baseline_resp)
+                unproven: List[str] = []
+                if not _body_accepted_like_baseline(baseline_text, _resp_text(probe_resp)):
+                    unproven.append(
+                        "the forged response body differs from the baseline or carries "
+                        "an error marker"
+                    )
+                else:
+                    no_cookie_headers = {
+                        k: v for k, v in cross_origin_headers.items()
+                        if k.lower() != "cookie"
+                    }
+                    control_resp = await _send(
+                        client, target.method, target.url, no_cookie_headers,
+                        target.body, use_cookie_jar=False,
+                    )
+                    if control_resp is None:
+                        unproven.append("the no-cookie control request failed")
+                    elif _responses_similar(
+                        baseline_status, baseline_len,
+                        control_resp.status_code, len(control_resp.content),
+                    ) and _body_accepted_like_baseline(baseline_text, _resp_text(control_resp)):
+                        unproven.append(
+                            "the same request is also accepted WITHOUT any cookie, so "
+                            "its authority may not be cookie-borne"
+                        )
+                deterministic = not unproven
                 baseline_req, baseline_resp_text = _fmt_http_pair(baseline_resp)
                 probe_req, probe_resp_text = _fmt_http_pair(probe_resp)
+                evidence = (
+                    f"State-changing {target.method} is authenticated by an ambient "
+                    f"cookie, carries no anti-CSRF token, its session cookie is not "
+                    f"SameSite=Strict/Lax, and the server does not validate "
+                    f"Origin/Referer (a forged cross-origin request still returned "
+                    f"{probe_resp.status_code}). A cross-site page can forge this "
+                    f"request with the victim's cookie."
+                )
+                if not deterministic:
+                    evidence += (
+                        " Not deterministically confirmed: " + "; ".join(unproven) + "."
+                    )
                 findings.append(AgentFinding(
                     title="CSRF — Cookie-Authenticated State Change Without Token or SameSite",
                     severity="medium",
                     cwe="CWE-352",
                     attack_type="csrf",
-                    evidence=(
-                        f"State-changing {target.method} is authenticated by an ambient "
-                        f"cookie, carries no anti-CSRF token, its session cookie is not "
-                        f"SameSite=Strict/Lax, and the server does not validate "
-                        f"Origin/Referer (a forged cross-origin request still returned "
-                        f"{probe_resp.status_code}). A cross-site page can forge this "
-                        f"request with the victim's cookie."
-                    ),
+                    evidence=evidence,
                     payload="(no CSRF token; cross-site forgeable)",
                     parameter="(request)",
                     url=target.url,
                     request_method=target.method,
-                    bypass_validation=True,
+                    bypass_validation=deterministic,
                     raw_request=baseline_req,
                     raw_response=baseline_resp_text,
                     probe_request=probe_req,

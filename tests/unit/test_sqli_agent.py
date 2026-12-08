@@ -692,3 +692,89 @@ async def test_boolean_blind_status_oracle_still_requires_true_status_to_match_b
         findings = await SqliAgent().run(_target(), MagicMock())
 
     assert findings == []
+
+
+# ── boolean oracle vs. the block detector's size-collapse rule ──────────────
+
+_RICH_JSON = '{"data":[' + ",".join(
+    '{"id":%d,"name":"product %d","description":"%s"}' % (i, i, "d" * 60)
+    for i in range(50)
+) + "]}"
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_detects_empty_json_false_branch_against_large_baseline():
+    """The classic oracle: a ~5 KB result set on the true branch, ``{"data":[]}``
+    on the false branch. A short false branch is the signal, not a WAF stub."""
+    assert len(_RICH_JSON) > 4096
+    empty = '{"data":[]}'
+    pages = {
+        "__clean__": (200, _RICH_JSON),
+        "' AND 1=1-- -": (200, _RICH_JSON),
+        "' AND 1=2-- -": (200, empty),
+        "' AND 2=2-- -": (200, _RICH_JSON),
+        "' AND 2=3-- -": (200, empty),
+        "1 AND 1=1-- -": (200, _RICH_JSON),
+        "1 AND 1=2-- -": (200, empty),
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].title == "SQL Injection — Boolean-Based Blind"
+    assert findings[0].bypass_validation is True
+
+
+@pytest.mark.asyncio
+async def test_boolean_blind_detects_status_oracle_with_short_404_against_large_baseline():
+    """200 with a rich page vs a short ``404 Not Found`` is a status oracle."""
+    page = "<html><body>" + "<p>row</p>" * 500 + "</body></html>"
+    not_found = (404, "404 Not Found")
+    pages = {
+        "__clean__": (200, page),
+        "' AND 1=1-- -": (200, page),
+        "' AND 1=2-- -": not_found,
+        "' AND 2=2-- -": (200, page),
+        "' AND 2=3-- -": not_found,
+        "1 AND 1=1-- -": (200, page),
+        "1 AND 1=2-- -": not_found,
+    }
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].title == "SQL Injection — Boolean-Based Blind"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waf_resp", [
+    (403, "Request blocked. Incident ID: 123"),
+    (200, "<html>Your request has been blocked by the web application firewall</html>"),
+])
+async def test_boolean_blind_still_rejects_waf_stub_false_branch_against_large_baseline(waf_resp):
+    """Dropping the size-collapse rule must keep status/content block signatures:
+    a WAF stub on the false branch is a block differential, not SQLi."""
+    pages = {
+        "__clean__": (200, _RICH_JSON),
+        "' AND 1=1-- -": (200, _RICH_JSON),
+        "' AND 1=2-- -": waf_resp,
+        "' AND 2=2-- -": (200, _RICH_JSON),
+        "' AND 2=3-- -": waf_resp,
+        "1 AND 1=1-- -": (200, _RICH_JSON),
+        "1 AND 1=2-- -": waf_resp,
+    }
+    for prefix in ("'", "')", "'))", '"', ")", "))"):
+        pages[f"{prefix} AND 2=2-- -"] = (200, _RICH_JSON)
+        pages[f"{prefix} AND 2=3-- -"] = waf_resp
+        pages[f"{prefix} AND 3=3-- -"] = (200, _RICH_JSON)
+        pages[f"{prefix} AND 3=4-- -"] = waf_resp
+    calls = []
+    with patch("dast.agents.sqli_agent._send",
+               side_effect=_boolean_fake(pages, calls)):
+        findings = await SqliAgent().run(_target(), MagicMock())
+
+    assert not [f for f in findings if f.title == "SQL Injection — Boolean-Based Blind"]

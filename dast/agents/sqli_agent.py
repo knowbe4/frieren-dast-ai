@@ -254,11 +254,12 @@ class SqliAgent(VulnAgent):
         if baseline_resp is None:
             return None
         baseline_attrs = _extract_attrs(baseline_resp, clean_value)
-        baseline_len = baseline_attrs.length
 
         def _blocked(resp) -> bool:
-            return detect_block(resp.status_code, resp.text,
-                                baseline_len=baseline_len).is_block
+            # No baseline_len: the size-collapse rule would discard the oracle
+            # itself (a rich true page vs a short `{"data":[]}` / `404 Not Found`
+            # false page). Status and block-page signatures still apply.
+            return detect_block(resp.status_code, resp.text).is_block
 
         def _make_finding(true_payload: str, false_payload: str,
                           proof: str, false_resp) -> AgentFinding:

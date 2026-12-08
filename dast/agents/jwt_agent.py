@@ -17,15 +17,23 @@ this agent — fulfilling the 2-C roadmap note.
 
 Method: capture the clean baseline, verify the endpoint actually ENFORCES the
 token (an unauthenticated replay that looks like the baseline means no
-enforcement — testing forgery there is noise), then replay forged variants
-(alg:none headers from the yaml, weak-HMAC re-signs, escalated claims, kid
-injection) and apply jwt_tester's ``_accepted`` acceptance heuristic (same
-success status — or 401/403→200 auth-bypass — non-trivial body, size within
-±30% of baseline). First accepted forgery wins.
+enforcement — testing forgery there is noise), then send ONE negative control:
+the original header and claims with a corrupted signature. A server that
+accepts the corrupted signature does not verify signatures at all — that is
+reported as a single "JWT Signature Not Verified" finding and no forged
+variant is tested (otherwise the first alg:none / weak-secret variant would be
+falsely credited as the specific flaw). Only when the control is rejected are
+the forged variants replayed (alg:none headers from the yaml, weak-HMAC
+re-signs, escalated claims, kid injection), each judged by jwt_tester's
+``_accepted`` acceptance heuristic (same success status — or 401/403→200
+auth-bypass — non-trivial body, size within ±30% of baseline). First accepted
+forgery wins.
 """
 
 from __future__ import annotations
 
+import binascii
+import hashlib
 import re
 from typing import Optional, TYPE_CHECKING, Dict, List, Tuple
 
@@ -34,7 +42,7 @@ from dast.ai.coordinator import Coordinator
 from dast.payloads.loader import get_payloads
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _send as _SEND
-from dast.utils.jwt import decode_jwt, build_token
+from dast.utils.jwt import b64url_decode, b64url_encode, decode_jwt, build_token
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -49,6 +57,17 @@ _MAX_VARIANTS = 24       # forged-token sends per token, hard cap
 _WEAK_SECRETS_CAP = 8
 
 _ESCALATION_KEYS = ("role", "roles", "is_admin", "admin", "privilege", "scope", "group")
+
+# Negative control: how many trailing signature BYTES are bit-flipped. Working
+# on decoded bytes (not characters) keeps the corrupted signature canonical
+# base64url, so a server that strictly parses the segment still reaches the
+# verification step instead of rejecting on a decoding error.
+_CONTROL_CORRUPT_BYTES = 4
+# Stand-in signature for a captured token whose signature segment is empty —
+# a well-formed 32-byte (HS256-sized) base64url value that no key produced.
+_EMPTY_SIGNATURE_FILLER = b64url_encode(hashlib.sha256(b"dast-jwt-signature-control").digest())
+_B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_SCHEME_RE = re.compile(r"(?i)^(bearer\s+)")
 
 def _find_jwts(target: "CheckTarget") -> List[Tuple[str, Dict]]:
     """Locate JWT-shaped tokens in the target request. Returns (source, param)
@@ -86,6 +105,55 @@ def _find_jwts(target: "CheckTarget") -> List[Tuple[str, Dict]]:
 def has_jwt_target(target: "CheckTarget") -> bool:
     """Dispatch-side check (coordinator rule): the request carries a JWT."""
     return bool(_find_jwts(target))
+
+
+def _corrupt_signature(token: str) -> Optional[str]:
+    """Negative-control token: the ORIGINAL header and payload segments verbatim,
+    with the trailing bytes of the signature bit-flipped. The result is always
+    valid base64url and always differs from the original signature. An empty
+    signature is replaced by a fixed well-formed filler. Returns None when the
+    token is not a 3-segment JWT."""
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[0] or not parts[1]:
+        return None
+    header_segment, payload_segment, signature = parts
+
+    if not signature:
+        corrupted = _EMPTY_SIGNATURE_FILLER
+    else:
+        raw_signature: Optional[bytearray] = None
+        try:
+            raw_signature = bytearray(b64url_decode(signature))
+        except (binascii.Error, ValueError) as exc:
+            logger.debug("jwt: signature is not decodable base64url — rotating characters",
+                         error=str(exc))
+        if raw_signature:
+            for index in range(max(0, len(raw_signature) - _CONTROL_CORRUPT_BYTES),
+                               len(raw_signature)):
+                raw_signature[index] ^= 0xFF
+            corrupted = b64url_encode(bytes(raw_signature))
+        else:
+            # Undecodable signature: rotate the trailing characters within the
+            # base64url alphabet (half-alphabet shift — never a no-op).
+            tail_length = min(len(signature), _CONTROL_CORRUPT_BYTES)
+            head, tail = signature[:-tail_length], signature[-tail_length:]
+            rotated = "".join(
+                _B64URL_ALPHABET[(_B64URL_ALPHABET.index(char) + 32) % 64]
+                if char in _B64URL_ALPHABET else "A"
+                for char in tail
+            )
+            corrupted = head + rotated
+
+    if corrupted == signature:
+        return None
+    return f"{header_segment}.{payload_segment}.{corrupted}"
+
+
+def _scheme_prefix(param: Dict) -> str:
+    """Captured auth scheme to preserve on replays: an "Authorization: Bearer
+    <jwt>" source must send "Bearer <forged>", not the bare token."""
+    match = _SCHEME_RE.match(str(param.get("value", "")))
+    return match.group(1) if match else ""
 
 
 def _accepted(resp, baseline_status: int, baseline_len: int) -> bool:
@@ -243,13 +311,18 @@ class JwtAgent(VulnAgent):
                             url=target.url)
                 continue
 
+            scheme = _scheme_prefix(param)
+
+            # NEGATIVE CONTROL: original header + claims, corrupted signature.
+            # Accepted -> the server does not verify signatures at all; report
+            # that once and stop, so no forged variant is falsely credited as
+            # the specific flaw. Rejected -> variant attribution is differential.
+            control_finding = await self._run_signature_control(
+                target, client, token, param, scheme, baseline_status, baseline_len)
+            if control_finding is not None:
+                return [control_finding]
+
             for label, forged in _forged_variants(token, hs_secrets=hs_secrets):
-                # Preserve the captured scheme: an "Authorization: Bearer <jwt>"
-                # source must send "Bearer <forged>", not the bare token.
-                scheme = ""
-                m_scheme = re.match(r"(?i)^(bearer\s+)", str(param.get("value", "")))
-                if m_scheme:
-                    scheme = m_scheme.group(1)
                 forged_value = f"{scheme}{forged}"
                 resp = await probe_common.send_probe(
                     target, client, {**param, "value": forged_value}, forged_value,
@@ -281,6 +354,74 @@ class JwtAgent(VulnAgent):
                                         "forged_token": forged},
                     )]
         return []
+
+    async def _run_signature_control(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        token: str,
+        param: Dict,
+        scheme: str,
+        baseline_status: int,
+        baseline_len: int,
+    ) -> Optional[AgentFinding]:
+        """Send the corrupted-signature control once. Returns the deterministic
+        "JWT Signature Not Verified" finding when the server accepts it, else
+        None (control rejected, unbuildable, or no response — the forged
+        variants then run as before)."""
+        from dast.agents import probe_common
+
+        control_token = _corrupt_signature(token)
+        if control_token is None:
+            logger.debug("jwt: token not 3-segment — skipping signature control",
+                         url=target.url)
+            return None
+        control_value = f"{scheme}{control_token}"
+        control_resp = await probe_common.send_probe(
+            target, client, {**param, "value": control_value}, control_value, send=_SEND)
+        if control_resp is None:
+            logger.debug("jwt: signature control got no response — continuing with variants",
+                         url=target.url)
+            return None
+        # The control must be SERVED, not merely look like the baseline: when the
+        # captured token is itself rejected (baseline 401/403, e.g. expired), a
+        # same-sized error page for the corrupted token proves nothing.
+        if control_resp.status_code >= 400 or not _accepted(
+                control_resp, baseline_status, baseline_len):
+            logger.debug("jwt: corrupted-signature control rejected — signature is verified",
+                         url=target.url, status=control_resp.status_code)
+            return None
+
+        logger.info("jwt: corrupted-signature control ACCEPTED — signature not verified",
+                    url=target.url, parameter=param.get("name", ""))
+        log_event("agent", "finding",
+                  f"JWT signature not verified on {target.url} (corrupted-signature control accepted)",
+                  url=target.url, finding="JWT signature not verified", source="agent")
+        return AgentFinding(
+            title="JWT Signature Not Verified",
+            severity="critical",
+            cwe="CWE-347",
+            attack_type="jwt",
+            evidence=(
+                "Negative control: the ORIGINAL token's header and claims were replayed "
+                "unchanged with the trailing bytes of the signature corrupted, and the server "
+                "ACCEPTED it. The endpoint enforces the token (an unauthenticated replay was "
+                "rejected) but never verifies its signature, so any claims can be forged with "
+                "any signature. No forged variant (alg:none / weak secret / kid / key "
+                f"confusion) was tested — they would all pass for the same root cause. "
+                f"Control token: {control_token[:120]}…\n\n"
+                f"Baseline: {baseline_status} ({baseline_len}B) — control response: "
+                f"{control_resp.status_code} ({len(control_resp.text)}B)"
+            ),
+            confirmed=True,
+            payload=control_token[:200],
+            parameter=param.get("name", ""),
+            url=target.url,
+            request_method=target.method,
+            bypass_validation=True,
+            extracted_data={"variant": "corrupted signature (negative control)",
+                            "forged_token": control_token},
+        )
 
 
 Coordinator.register(JwtAgent)

@@ -59,15 +59,19 @@ def _finding_path(f: dict) -> str:
     path component of ``url`` for callers that only have the full URL. The
     query string is deliberately ignored: the same parameter on the same
     endpoint is one finding, but the same parameter name on a DIFFERENT
-    endpoint (DVWA's ``/sqli/`` vs ``/sqli_blind/``) is not.
+    endpoint (DVWA's ``/sqli/`` vs ``/sqli_blind/``) is not. The path is
+    normalised to its endpoint template (numeric / UUID / long-hex segments
+    become ``:id``) so ``/api/users/1`` and ``/api/users/2`` are one endpoint.
     """
+    from dast.proxy.session_store import normalise_endpoint_path
+
     path = f.get("path")
     if path:
-        return str(path)
+        return normalise_endpoint_path(str(path))
     url = f.get("url") or ""
     if url:
         try:
-            return urlparse(str(url)).path or "/"
+            return normalise_endpoint_path(urlparse(str(url)).path or "/")
         except Exception:
             return ""
     return ""
@@ -88,13 +92,16 @@ def semantic_finding_key(f: dict) -> tuple:
     The endpoint path is part of the identity: two distinct endpoints on the
     same host can expose the same parameter name to the same attack class
     (``/vulnerabilities/sqli/`` and ``/vulnerabilities/sqli_blind/``) and must
-    both be reported. Omitting it silently collapsed one of them.
+    both be reported. Omitting it silently collapsed one of them. Passive
+    findings (``attack_type == "passive"``: missing headers, banners) are the
+    exception: a rule fires on every endpoint of a host, so they stay keyed per
+    host or one issue explodes into one row per endpoint.
 
     ``/api/overview`` imports this so the dashboard and the tool agree on counts.
     """
     host = f.get("host", "")
-    path = _finding_path(f)
     attack_type = f.get("attack_type", "")
+    path = "" if attack_type == "passive" else _finding_path(f)
     cwe = (f.get("cwe") or "").strip().upper()
     param = (f.get("parameter") or "").strip().lower()
     if cwe and param:

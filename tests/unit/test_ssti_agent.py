@@ -478,3 +478,43 @@ async def test_stored_ssti_confirmed_with_baseline_taken_before_first_payload():
     assert findings[0].confirmed is True
     assert calls[0] is None  # clean baseline sent before any payload
     assert calls.count(None) == 1
+
+
+# ── jinja2 globals probe: match the rendered list item, not the bare word ───
+
+def _only_jinja2_globals(monkeypatch):
+    import dast.agents.ssti_agent as ssti_mod
+    probe = next(p for p in ssti_mod._INTROSPECTION_PROBES if "__globals__" in p["payload"])
+    monkeypatch.setattr(ssti_mod, "get_payloads", lambda category, group: [])
+    monkeypatch.setattr(ssti_mod, "_INTROSPECTION_PROBES", [probe])
+    return probe
+
+
+@pytest.mark.asyncio
+async def test_jinja2_globals_confirmed_when_clean_page_has_bare_word_os(monkeypatch):
+    """A clean page with the bare word "os" (a Portuguese article, "Mac OS")
+    must not mask the rendered globals list."""
+    probe = _only_jinja2_globals(monkeypatch)
+    page = "<p>Veja os detalhes do pedido para alice</p>"
+    fake_send = _scripted_send(
+        {probe["payload"]: page + "<p>[&#39;app&#39;, &#39;os&#39;, &#39;sys&#39;]</p>"},
+        baseline=page, default=page,
+    )
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert len(findings) == 1
+    assert findings[0].title == "Server-Side Template Injection — jinja2 introspection"
+
+
+@pytest.mark.asyncio
+async def test_jinja2_globals_bare_words_on_probe_only_not_confirmed(monkeypatch):
+    """Prose that merely gains the words "os"/"sys" is not a rendered globals list."""
+    probe = _only_jinja2_globals(monkeypatch)
+    fake_send = _scripted_send(
+        {probe["payload"]: "<p>Mac OS and sys admins welcome</p>"},
+    )
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(_target(), MagicMock())
+
+    assert findings == []

@@ -37,10 +37,13 @@ logger = get_logger(__name__)
 # Engine-specific probes — introspection payloads that confirm execution
 # without needing arithmetic (WAF-friendly)
 _INTROSPECTION_PROBES = [
-    # Jinja2 — access class hierarchy. Whole-word matching: "posts"/"those"
-    # contain "os" and ordinary prose must never confirm code execution.
+    # Jinja2 — access class hierarchy. Matches a module name as a rendered
+    # list item (quoted, possibly HTML-escaped), never a bare word: "os" is
+    # ordinary prose (a Portuguese article, "Mac OS") on the clean page or
+    # the probe and must neither confirm nor mask code execution.
     {"payload": "{{cycler.__init__.__globals__.keys()|list}}", "engine": "jinja2",
-     "detect": re.compile(r"\b(os|sys|builtins|subprocess|_thread)\b", re.I)},
+     "detect": re.compile(
+         r"(?:'|&#39;|&#x27;)(os|sys|builtins|subprocess|_thread)(?:'|&#39;|&#x27;)", re.I)},
     {"payload": "{{''.__class__.__mro__}}", "engine": "jinja2",
      "detect": re.compile(r"<class '(str|object)'>", re.I)},
     # Twig — env reflection. The class name is IN the payload, so only the

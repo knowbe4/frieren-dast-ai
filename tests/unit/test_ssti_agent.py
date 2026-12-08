@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dast.agents.ssti_agent import SstiAgent
+from dast.agents.ssti_agent import SstiAgent, _derive_confirmation
 from dast.scanners.active_checks import CheckTarget
 
 
@@ -41,14 +41,34 @@ def _detection_payloads(monkeypatch):
 
 # ── positive: arithmetic canary evaluated ───────────────────────────────────
 
+_CONFIRM_PAYLOAD = "{{9109*9127}}"
+_CONFIRM_RESULT = "83137843"
+
+
+def _scripted_send(responses, baseline="<p>Hello alice</p>", default="<p>Hello alice</p>", calls=None):
+    """Transport keyed on the forwarded ``payload`` kwarg. The clean baseline is
+    sent WITHOUT a payload kwarg, so ``payload is None`` identifies it."""
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        if calls is not None:
+            calls.append(payload)
+        if payload is None:
+            return None if baseline is None else _resp(200, baseline)
+        return _resp(200, responses.get(payload, default))
+
+    return fake_send
+
+
 @pytest.mark.asyncio
 async def test_arithmetic_canary_evaluated_detected():
+    """Both the canary and the derived second expression evaluate, neither result
+    is on the clean baseline -> deterministic confirmation."""
     target = _target()
-
-    async def fake_send(client, method, url, headers, body, payload=None):
-        if payload == "{{8887*8893}}":
-            return _resp(200, "<p>Result: 79032091</p>")
-        return _resp(200, "<p>Hello alice</p>")
+    calls = []
+    fake_send = _scripted_send({
+        "{{8887*8893}}": "<p>Result: 79032091</p>",
+        _CONFIRM_PAYLOAD: f"<p>Result: {_CONFIRM_RESULT}</p>",
+    }, calls=calls)
 
     with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
         findings = await SstiAgent().run(target, MagicMock())
@@ -58,6 +78,106 @@ async def test_arithmetic_canary_evaluated_detected():
     assert findings[0].cwe == "CWE-1336"
     assert findings[0].confirmed is True
     assert findings[0].bypass_validation is True
+    assert _CONFIRM_PAYLOAD in findings[0].evidence
+    # Exactly: canary + one baseline + one confirmation request.
+    assert calls == ["{{8887*8893}}", None, _CONFIRM_PAYLOAD]
+
+
+@pytest.mark.asyncio
+async def test_expected_value_already_on_baseline_not_confirmed():
+    """The page already shows 79032091 (an order number, a counter) — the probe
+    'matching' it proves nothing."""
+    target = _target()
+    page = "<p>Order 79032091 for alice</p>"
+    fake_send = _scripted_send({
+        "{{8887*8893}}": page,
+        _CONFIRM_PAYLOAD: f"<p>{_CONFIRM_RESULT}</p>",
+    }, baseline=page, default=page)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_second_expression_not_evaluated_not_confirmed():
+    """The first result appears (coincidence / stale stored value) but the fresh
+    second expression does not evaluate -> no confirmed finding."""
+    target = _target()
+    calls = []
+    fake_send = _scripted_send({"{{8887*8893}}": "<p>Result: 79032091</p>"}, calls=calls)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+    assert _CONFIRM_PAYLOAD in calls
+    assert calls.count(None) == 1  # baseline still fetched only once per param
+
+
+@pytest.mark.asyncio
+async def test_second_expression_echoed_literally_not_confirmed():
+    """The second expression comes back verbatim next to its 'result' — the page
+    stores/echoes input rather than evaluating it."""
+    target = _target()
+    fake_send = _scripted_send({
+        "{{8887*8893}}": "<p>Result: 79032091</p>",
+        _CONFIRM_PAYLOAD: f"<p>You sent {_CONFIRM_PAYLOAD} = {_CONFIRM_RESULT}</p>",
+    })
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_baseline_unavailable_not_confirmed():
+    target = _target()
+    fake_send = _scripted_send({
+        "{{8887*8893}}": "<p>Result: 79032091</p>",
+        _CONFIRM_PAYLOAD: f"<p>Result: {_CONFIRM_RESULT}</p>",
+    }, baseline=None)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_expected_value_inside_longer_number_not_detected():
+    """79032091 embedded in a longer number is not an evaluation result."""
+    target = _target()
+    calls = []
+    fake_send = _scripted_send({"{{8887*8893}}": "<p>Tracking 1790320915</p>"}, calls=calls)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+    assert _CONFIRM_PAYLOAD not in calls  # no hit -> no confirmation request
+
+
+def test_derive_confirmation_keeps_delimiter_syntax():
+    assert _derive_confirmation("{{8887*8893}}", "79032091") == ("{{9109*9127}}", "83137843")
+    assert _derive_confirmation("${8887*8893}", "79032091") == ("${9109*9127}", "83137843")
+    assert _derive_confirmation("{{8887*'8893'}}", "79032091") == ("{{9109*'9127'}}", "83137843")
+    assert _derive_confirmation("%7B%7B8887*8893%7D%7D", "79032091") == (
+        "%7B%7B9109*9127%7D%7D", "83137843")
+    assert _derive_confirmation("{% raw %}{{8887*8893}}{% endraw %} and {{8887*8893}}", "79032091") == (
+        "{% raw %}{{9109*9127}}{% endraw %} and {{9109*9127}}", "83137843")
+    assert _derive_confirmation("{{9173*9181}}", "84217313") == ("{{9109*9127}}", "83137843")
+    assert _derive_confirmation("{{'dast'~'ssti'}}", "dastssti") == ("{{'frnq'~'zvtx'}}", "frnqzvtx")
+
+
+def test_derive_confirmation_avoids_reusing_operands_and_rejects_mismatch():
+    # A payload already using the first confirmation pair falls back to the second.
+    assert _derive_confirmation("{{9109*9127}}", "83137843") == ("{{9137*9151}}", "83612687")
+    # Operands that do not produce the expected result -> cannot reproduce faithfully.
+    assert _derive_confirmation("{{8887*8893}}", "12345") is None
+    assert _derive_confirmation("{{request|attr('x')}}", "") is None
 
 
 # ── negative: payload echoed, not evaluated ─────────────────────────────────
@@ -92,12 +212,14 @@ async def test_clean_response_no_finding():
 
 # ── positive: template engine error disclosure ──────────────────────────────
 
+_ENGINE_ERROR_PAGE = "jinja2.exceptions.UndefinedError: 'x' is undefined"
+
+
 @pytest.mark.asyncio
 async def test_engine_error_disclosure_detected():
+    """The error appears only when the payload is sent — attributable."""
     target = _target()
-
-    async def fake_send(client, method, url, headers, body, payload=None):
-        return _resp(500, "jinja2.exceptions.UndefinedError: 'x' is undefined")
+    fake_send = _scripted_send({}, baseline="<p>Hello alice</p>", default=_ENGINE_ERROR_PAGE)
 
     with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
         findings = await SstiAgent().run(target, MagicMock())
@@ -105,6 +227,21 @@ async def test_engine_error_disclosure_detected():
     assert len(findings) == 1
     assert "Error Disclosure" in findings[0].title
     assert findings[0].severity == "medium"
+    assert findings[0].bypass_validation is False
+
+
+@pytest.mark.asyncio
+async def test_engine_error_already_on_baseline_suppressed():
+    """The clean page already shows the template error — not caused by the payload."""
+    target = _target()
+    calls = []
+    fake_send = _scripted_send({}, baseline=_ENGINE_ERROR_PAGE, default=_ENGINE_ERROR_PAGE, calls=calls)
+
+    with patch("dast.agents.ssti_agent._send", side_effect=fake_send):
+        findings = await SstiAgent().run(target, MagicMock())
+
+    assert findings == []
+    assert calls.count(None) == 1  # baseline fetched once, reused across probes
 
 
 # ── engine fingerprint from tech stack restricts probes ─────────────────────
@@ -149,7 +286,11 @@ async def test_body_param_injection_reaches_body_not_query(monkeypatch):
 
     async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
         seen.append((url, body))
-        return _resp(200, "79032091")
+        if "8887*8893" in (body or ""):
+            return _resp(200, "79032091")
+        if "9109*9127" in (body or ""):
+            return _resp(200, "83137843")
+        return _resp(200, "greeting")
 
     monkeypatch.setattr("dast.agents.ssti_agent._send", fake_send)
 
@@ -166,6 +307,7 @@ async def test_body_param_injection_reaches_body_not_query(monkeypatch):
     assert url == "https://app.test/api/report"          # URL untouched
     assert "8887*8893" in (body or "")                    # payload went into the body
     assert "8887*8893" not in url
+    assert any("9109*9127" in (sent_body or "") for _, sent_body in seen)  # confirmation also in body
 
 
 # ── discovery context: structured TechStack, not a flat technologies list ────

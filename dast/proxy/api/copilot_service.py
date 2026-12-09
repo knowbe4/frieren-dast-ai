@@ -108,6 +108,11 @@ _MAX_COMPLETE_REJECTIONS = 8
 # normalized call) before the coordinator KILLS the run instead of re-prompting it.
 _MAX_STUCK_LOOPS = 3
 
+# Escalation fan-out: how many times a subagent may be dispatched for the SAME
+# candidate when the run keeps failing. A failed run releases the candidate's
+# marker so a later turn retries it; past this many attempts it is parked.
+_ESCALATE_MAX_ATTEMPTS = 2
+
 # GraphQL schema buckets, matching the compact schema stored by graphql_introspection.
 _GQL_BUCKETS = {"query": "queries", "mutation": "mutations"}
 
@@ -1943,7 +1948,7 @@ class CopilotService:
         from dast.ai.attack_subagent import AttackSubagent, is_escalatable
 
         bare_hosts = {str(h).split(":")[0] for h in hosts}
-        candidates = []
+        eligible = []  # (stored finding, candidate copy) — NOT yet marked
         try:
             for entry in store.all_entries():
                 host = (urlparse(entry.url).hostname or "")
@@ -1954,24 +1959,27 @@ class CopilotService:
                         continue
                     if finding.get("_escalated"):
                         continue  # already spawned for this candidate
-                    finding["_escalated"] = True  # idempotency marker on the stored dict
                     candidate = {**finding, "url": entry.url, "method": entry.method}
                     if is_escalatable(candidate):
-                        candidates.append(candidate)
+                        eligible.append((finding, candidate))
         except Exception as exc:  # noqa: BLE001
             logger.debug("escalate: candidate scan failed", error=str(exc))
             return
-        if not candidates:
+        if not eligible:
             return
 
         todo = auto.get("todo")
         if todo is not None:
             todo.mark("escalate", "in_progress",
                       detail=f"{auto.get('escalations_run', 0)} run so far")
-        budget = min(2, run_cap - auto.get("escalations_run", 0), len(candidates))
-        for candidate in candidates[:budget]:
+        budget = min(2, run_cap - auto.get("escalations_run", 0), len(eligible))
+        for finding, candidate in eligible[:budget]:
             if stop_event.is_set():
                 return
+            # Mark only what is actually dispatched. Marking during the scan above
+            # consumed every eligible candidate on the first turn, so the ones past
+            # the per-turn budget never ran.
+            finding["_escalated"] = True  # idempotency marker on the stored dict
             try:
                 result = await asyncio.wait_for(
                     AttackSubagent(ctx, candidate).run(), timeout=300)
@@ -1984,7 +1992,15 @@ class CopilotService:
                     "run_total": auto["escalations_run"],
                 })
             except Exception as exc:  # noqa: BLE001
-                logger.debug("escalation run failed", error=str(exc))
+                # No verdict was produced, so the candidate is NOT resolved: release
+                # the marker so a later turn retries it — a bounded number of times,
+                # then park it.
+                attempts = finding.get("_escalate_attempts", 0) + 1
+                finding["_escalate_attempts"] = attempts
+                if attempts < _ESCALATE_MAX_ATTEMPTS:
+                    finding.pop("_escalated", None)
+                logger.debug("escalation run failed",
+                             attempts=attempts, error=str(exc))
         if auto.get("escalations_run", 0) >= run_cap and todo is not None:
             todo.mark("escalate", "done", detail="run escalation cap reached")
 

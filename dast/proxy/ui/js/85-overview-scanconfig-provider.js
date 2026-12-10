@@ -412,9 +412,12 @@ async function saveAiModel() {
 }
 
 // ── Local model provider ──────────────────────────────────────────────
-// "Local model" is a UI-level provider: the backend stores it as the "openai"
-// provider with a non-public base URL, which is exactly what it treats as local
-// (bedrock_client.is_local_provider). Mirrors providers.is_public_openai.
+// "Local model" is saved as the "ollama" provider (the same as
+// AI_PROVIDER=ollama): the backend runs it as the "openai" provider with a
+// non-public base URL, which is exactly what it treats as local
+// (bedrock_client.is_local_provider), and never sends the OpenAI key to it.
+// An older config saved as "openai" + a local URL still shows as Local.
+// Mirrors providers.is_public_openai.
 const DEFAULT_LOCAL_URL = 'http://localhost:11434/v1';
 
 // ── GLM provider ──────────────────────────────────────────────────────
@@ -451,6 +454,7 @@ function isPublicOpenAiUrl(url) {
 // Which dropdown entry represents a saved backend config.
 function uiProviderFor(config) {
   const provider = config.ai_provider || 'bedrock';
+  if (provider === 'ollama') return 'local';
   if (provider === 'openai' && !isPublicOpenAiUrl(config.openai_base_url || '')) return 'local';
   return provider;
 }
@@ -528,8 +532,8 @@ async function saveProvider() {
     return;
   }
   const body = {
-    // Local is the openai provider pointed at a non-public URL (see uiProviderFor).
-    ai_provider: isLocal ? 'openai' : provider,
+    // Local is the ollama provider: openai pointed at a non-public URL (see uiProviderFor).
+    ai_provider: isLocal ? 'ollama' : provider,
     anthropic_base_url: g('sc-anthropic-url') ? g('sc-anthropic-url').value.trim() : '',
     openai_base_url:    isLocal ? localUrl : (g('sc-openai-url') ? g('sc-openai-url').value.trim() : ''),
     glm_base_url:       g('sc-glm-url')       ? g('sc-glm-url').value.trim()      : '',
@@ -580,6 +584,57 @@ async function saveProvider() {
     }
   } catch(e) {
     console.error('saveProvider:', e);
+  }
+}
+
+// ── Test connection ───────────────────────────────────────────────────
+// POST /api/ai/test sends one tiny request to the APPLIED provider/model and
+// returns a classified result (never the provider's error text).
+const AI_TEST_HINTS = {
+  auth: 'credentials rejected: check the API key, AWS login or CLI login',
+  not_found: 'model or endpoint not found: check the model name and base URL',
+  rate_limited: 'rate limited by the provider: wait and try again',
+  unreachable: 'server unreachable: check the base URL, network or VPN, and that a local server is running',
+  timeout: 'no answer in time: a local server may still be loading the model, try again',
+  refused: 'the provider declined the request content',
+  bad_request: 'request rejected: check the model name for this provider',
+  server_error: 'the provider returned a server error: try again later',
+  bad_response: 'unexpected reply: check that the base URL points at a compatible API',
+  not_configured: 'no usable credentials or model for this provider: set them and click Apply Provider',
+  failed_over: 'calls are being served by a fallback provider: fix the configured one and click Apply Provider',
+  busy: 'a test is already running',
+  error: 'the test failed: see the server log',
+};
+
+async function testAiConnection() {
+  const msg = document.getElementById('ai-test-msg');
+  const btn = document.getElementById('ai-test-btn');
+  if (!msg) return;
+  msg.textContent = 'Testing…';
+  msg.style.color = 'var(--txt2)';
+  msg.style.display = 'inline';
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/ai/test', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ tier: 'active' }),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      msg.textContent = `OK · ${d.model} · ${d.latency_ms} ms`;
+      msg.style.color = 'var(--green)';
+    } else {
+      const kind = d.error_kind || 'error';
+      const where = [d.provider, d.model].filter(Boolean).join(' · ');
+      msg.textContent = `${kind}${d.status ? ` (HTTP ${d.status})` : ''}${where ? ` · ${where}` : ''}: ${AI_TEST_HINTS[kind] || AI_TEST_HINTS.error}`;
+      msg.style.color = 'var(--red)';
+    }
+  } catch (e) {
+    msg.textContent = 'Test failed: the dashboard did not answer';
+    msg.style.color = 'var(--red)';
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

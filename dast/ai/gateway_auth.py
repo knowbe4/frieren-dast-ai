@@ -198,15 +198,17 @@ class GatewayTransport:
                 self._refresh_token()
             return self._token
 
-    def send(self, body: Dict[str, Any], timeout: int = 300) -> Dict[str, Any]:
+    def send(self, body: Dict[str, Any], timeout: float = 300,
+             max_retries: int = 4) -> Dict[str, Any]:
         """POST a pre-built Anthropic Messages body and return the parsed response.
 
         The body must already be Anthropic-shaped (``model``, ``messages``,
         ``max_tokens``, optional ``system``/``tools``/``tool_choice``/``thinking``).
         Handles token refresh on 401 and exponential backoff on throttling/5xx.
+        ``max_retries`` is the number of attempts (1 = a single attempt).
         """
         encoded = json.dumps(body).encode()
-        max_retries = 4
+        max_retries = max(1, int(max_retries))
         retry_delay = 2.0
         force_refresh = False
 

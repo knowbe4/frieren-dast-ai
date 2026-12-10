@@ -60,6 +60,14 @@ _totals: Dict[str, Any] = {
 }
 _by_purpose: Dict[str, int] = {}
 _by_model: Dict[str, int] = {}
+# Refusals per purpose. Cache hits are excluded (no provider call).
+# One alert per purpose when its safety_block rate crosses the threshold over
+# at least _REFUSAL_MIN_CALLS real calls — a refusing purpose silently turns
+# into "no signal" otherwise.
+_REFUSAL_MIN_CALLS = 10
+_REFUSAL_ALERT_RATE = 0.2
+_refusals: Dict[str, Dict[str, int]] = {}
+_refusal_alerted: set = set()
 # The safety-classifier refusal excerpt, captured at the raise site in
 # bedrock_client._invoke_external (the generic AiContentBlockedError message
 # replaces the provider body otherwise).
@@ -155,13 +163,56 @@ def record_call(*, purpose: str = "", provider: str = "", model: str = "",
         _by_purpose[entry["purpose"]] = _by_purpose.get(entry["purpose"], 0) + 1
         model_key = entry["model"] or "unknown"
         _by_model[model_key] = _by_model.get(model_key, 0) + 1
+        alert = _note_refusal(entry["purpose"], outcome, cache_hit)
         try:
             _calls_dir()
             with (_CALLS_DIR / _CALLS_FILE).open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry) + "\n")
         except OSError as exc:
             logger.warning("could not append llm call record", error=str(exc))
+    if alert:
+        logger.warning("LLM refusal rate high for purpose", **alert)
+        try:
+            from dast.proxy.plugin_manager import log_event
+            log_event("ai", "warn",
+                      f"LLM refused {alert['refused']}/{alert['calls']} '{alert['purpose']}' calls "
+                      f"({alert['rate']:.0%}) — that step is running blind",
+                      source="system")
+        except Exception:  # noqa: BLE001 — the alert is additive
+            pass
     return entry
+
+
+def _note_refusal(purpose: str, outcome: str, cache_hit: bool) -> Optional[Dict[str, Any]]:
+    """Update per-purpose refusal counters (caller holds _lock). Returns the
+    alert payload the first time a purpose crosses the threshold, else None."""
+    if cache_hit or outcome == "cache_hit":
+        return None
+    row = _refusals.setdefault(purpose, {"calls": 0, "refused": 0})
+    row["calls"] += 1
+    if outcome == "safety_block":
+        row["refused"] += 1
+    if (purpose not in _refusal_alerted and row["calls"] >= _REFUSAL_MIN_CALLS
+            and row["refused"] / row["calls"] >= _REFUSAL_ALERT_RATE):
+        _refusal_alerted.add(purpose)
+        return {"purpose": purpose, "calls": row["calls"], "refused": row["refused"],
+                "rate": row["refused"] / row["calls"]}
+    return None
+
+
+def refusal_summary() -> Dict[str, Any]:
+    """Per-purpose refusal rates, worst first. Never raises."""
+    with _lock:
+        rows = {k: dict(v) for k, v in _refusals.items()}
+        alerted = set(_refusal_alerted)
+    out = []
+    for purpose, row in rows.items():
+        rate = row["refused"] / row["calls"] if row["calls"] else 0.0
+        out.append({"purpose": purpose, "calls": row["calls"], "refused": row["refused"],
+                    "rate": round(rate, 3), "alert": purpose in alerted})
+    out.sort(key=lambda r: (-r["rate"], -r["calls"], r["purpose"]))
+    return {"by_purpose": out, "min_calls": _REFUSAL_MIN_CALLS,
+            "alert_rate": _REFUSAL_ALERT_RATE}
 
 
 def usage_snapshot() -> Dict[str, Any]:
@@ -180,6 +231,7 @@ def usage_snapshot() -> Dict[str, Any]:
             "by_model": dict(_by_model),
             "recent": list(_ring)[-100:],
         }
+    snapshot["refusals"] = refusal_summary()
     try:
         from dast.ai import response_cache
         snapshot["response_cache"] = response_cache.stats()
@@ -235,6 +287,8 @@ def clear() -> None:
         _totals["latency_ms_total"] = 0.0
         _by_purpose.clear()
         _by_model.clear()
+        _refusals.clear()
+        _refusal_alerted.clear()
         global _last_safety_block
         _last_safety_block = ""
 

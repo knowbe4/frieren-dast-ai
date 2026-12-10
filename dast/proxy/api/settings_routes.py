@@ -167,7 +167,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def get_match_replace():
         if settings is None:
             return []
-        return settings.get_match_replace()
+        from dast.proxy.proxy_settings import masked_rule
+        return [masked_rule(r) for r in settings.get_match_replace()]
 
     @router.post("/api/settings/match-replace")
     async def add_match_replace(body: dict):
@@ -178,7 +179,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         except ValueError as exc:
             # invalid enum/regex/cap (3-I) — a 400 instead of the old silent fallback
             return JSONResponse({"error": str(exc)}, status_code=400)
-        return {"ok": True, "rule": rule}
+        from dast.proxy.proxy_settings import masked_rule
+        return {"ok": True, "rule": masked_rule(rule)}
 
     @router.delete("/api/settings/match-replace")
     async def remove_match_replace(body: dict):

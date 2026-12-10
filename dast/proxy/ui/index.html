@@ -1379,10 +1379,11 @@
             </div>
             <div>
               <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Type</label>
-              <select id="mr-type" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+              <select id="mr-type" onchange="onMrTypeChange()" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
                 <option value="header">Header</option>
                 <option value="body">Body</option>
                 <option value="url">URL</option>
+                <option value="hmac">HMAC re-sign</option>
               </select>
             </div>
             <div>
@@ -1403,6 +1404,31 @@
             <div>
               <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">URL matcher (optional regex over path+query)</label>
               <input id="mr-url-regex" placeholder="e.g. ^/api/v2/" spellcheck="false"
+                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
+            </div>
+          </div>
+          <!-- Re-sign the final request (match = header, replace = message template) -->
+          <div id="mr-hmac-fields" style="display:none;grid-template-columns:2fr 1fr 1fr 1fr;gap:8px;margin-bottom:8px">
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Signing key (stored 0600, never shown again)</label>
+              <input id="mr-hmac-key" type="password" autocomplete="off" spellcheck="false"
+                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Algorithm</label>
+              <select id="mr-hmac-alg" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+                <option value="sha256">SHA-256</option><option value="sha512">SHA-512</option><option value="sha1">SHA-1</option>
+              </select>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Encoding</label>
+              <select id="mr-hmac-enc" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+                <option value="hex">hex</option><option value="base64">base64</option>
+              </select>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Value prefix</label>
+              <input id="mr-hmac-prefix" placeholder="e.g. sha256=" spellcheck="false"
                      style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
             </div>
           </div>

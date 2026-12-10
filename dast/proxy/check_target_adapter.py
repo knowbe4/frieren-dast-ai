@@ -114,6 +114,8 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
     like any other entrypoint. Structural/auth headers and session cookies are
     skipped (fuzzing them corrupts the request or ends the session).
     """
+    from dast.scanners.control_cookies import is_control_cookie
+
     extra_params: list = []
 
     header_count = 0
@@ -146,10 +148,38 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
             cookie_name = cookie_name.strip()
             if not cookie_name or cookie_name.lower() in _SESSION_COOKIE_NAMES:
                 continue
+            if is_control_cookie(entry.url, cookie_name):
+                continue  # The app resets any fuzzed value
             extra_params.append({"name": cookie_name, "location": "cookie", "value": cookie_value})
             cookie_count += 1
 
     return extra_params
+
+
+# Form/query CSRF token parameter names (exact, case-insensitive).
+_CSRF_PARAM_NAMES = frozenset({
+    "csrf", "_csrf", "csrf_token", "csrftoken", "csrfmiddlewaretoken", "_token",
+    "authenticity_token", "user_token", "__requestverificationtoken", "xsrf_token",
+    "_xsrf", "anticsrf", "csrf-token", "token_csrf", "form_token", "formkey",
+})
+
+
+def _csrf_form_spec(entry: "ProxyEntry", params: list) -> Optional[dict]:
+    """Which param carries a form CSRF token and where a fresh one is served:
+    the same-host Referer (the page with the form) or the URL itself."""
+    from urllib.parse import urlparse
+
+    param = next((p for p in params
+                  if p.get("location") in ("query", "body")
+                  and str(p.get("name", "")).lower() in _CSRF_PARAM_NAMES
+                  and str(p.get("value", "")).strip()), None)
+    if param is None:
+        return None
+    referer = next((v for k, v in entry.request_headers.items() if k.lower() == "referer"), "")
+    source = entry.url
+    if referer and urlparse(referer).netloc == urlparse(entry.url).netloc:
+        source = referer
+    return {"param": param["name"], "location": param["location"], "source_url": source}
 
 
 def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional[int] = None):
@@ -449,6 +479,32 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
                 inject_csrf(target_headers, _host_jar, refresh=True)
         except Exception as exc:
             logger.debug("Cookie jar inspection / CSRF refresh failed", url=entry.url, error=str(exc))
+        # Proactive Bearer refresh: a captured entry replays the token
+        # it was recorded with. When that JWT is expired or about to expire, swap
+        # in the freshest one the app has used since, instead of probing with a
+        # dead token (every probe 401s and every agent reports "no signal").
+        try:
+            from dast.session.auth_provider import bearer_needs_swap, collect_host_bearer, rec_is_fresh
+            _auth_key = next((k for k in target_headers if k.lower() == "authorization"), None)
+            _swapped = False
+            if _auth_key and bearer_needs_swap(target_headers[_auth_key]):
+                from urllib.parse import urlparse as _urlparse_bearer
+                _rec = collect_host_bearer(store, _urlparse_bearer(entry.url).hostname or "")
+                if rec_is_fresh(_rec) and f"Bearer {_rec['token']}" != target_headers[_auth_key]:
+                    target_headers[_auth_key] = f"Bearer {_rec['token']}"
+                    _swapped = True
+                    logger.info("Scan target Bearer refreshed before expiry", url=entry.url)
+            # Nothing fresher in history — use the token the OIDC refresh grant
+            # obtained for the flow that issued this Bearer (the scan worker ran the grant
+            # just before building the target; this lookup sends nothing).
+            if _auth_key and not _swapped:
+                from dast.session.sso_keepalive import replacement_bearer
+                _fresh = replacement_bearer(store, target_headers[_auth_key])
+                if _fresh:
+                    target_headers[_auth_key] = f"Bearer {_fresh}"
+                    logger.info("Scan target Bearer replaced by OIDC refresh", url=entry.url)
+        except Exception as exc:
+            logger.debug("Bearer refresh for scan target failed", url=entry.url, error=str(exc))
 
     return CheckTarget(
         method=entry.method,
@@ -468,4 +524,5 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         only_attack_types=list(getattr(entry, "only_attack_types", None) or []) or None,
         cookie_samesite=cookie_samesite or None,
         proxy_port=int(proxy_port) if proxy_port else 8080,
+        csrf_form=_csrf_form_spec(entry, params),
     )

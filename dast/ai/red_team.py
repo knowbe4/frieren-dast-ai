@@ -232,7 +232,7 @@ async def validate(
     fp_reason = fp_filter.check(finding, target)
     if fp_reason:
         logger.debug("Red-team: deterministic FP", attack=finding.attack_type, reason=fp_reason)
-        return False, 0.0, fp_reason
+        return False, 0.0, f"Deterministic FP filter: {fp_reason}"
 
     # Stage 2: pattern-based confidence estimate
     pattern_conf = _pattern_confidence(finding)

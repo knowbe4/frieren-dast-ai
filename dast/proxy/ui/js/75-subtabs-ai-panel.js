@@ -272,6 +272,7 @@ async function loadAiPanel() {
       }
     }
     renderCoverage(covData);
+    renderValidatorVerdicts();
 
   } catch(e) {
     console.error('loadAiPanel:', e);
@@ -285,6 +286,46 @@ async function clearAiUsage() {
 }
 
 // ── Coverage ledger (3-H) ─────────────────────────────────────────────────────
+async function renderValidatorVerdicts() {
+  const el = document.getElementById('ai-validator-verdicts');
+  if (!el) return;
+  let data = {};
+  try {
+    const r = await fetch('/api/ai/validator-verdicts?limit=50');
+    data = r.ok ? await r.json() : {};
+  } catch (_) { return; }
+  const rows = data.verdicts || [];
+  if (!rows.length) {
+    el.innerHTML = '<div style="color:var(--txt2);font-size:11px">No rejected or held candidates yet.</div>';
+    return;
+  }
+  const _vc = {rejected:'var(--txt2)', held_for_review:'var(--orange)', error:'var(--red)'};
+  const chips = Object.entries(data.counts || {}).map(([k, v]) =>
+    `<span style="background:var(--bg3);border:1px solid var(--bdr);border-radius:3px;padding:1px 6px;margin-right:4px">${esc(k)}: ${v}</span>`).join('');
+  const body = rows.map(v => `<tr>
+      <td style="padding:2px 6px;color:var(--txt3)">${esc(new Date(v.ts * 1000).toLocaleTimeString())}</td>
+      <td style="padding:2px 6px;color:${_vc[v.verdict] || 'var(--txt)'}">${esc(v.verdict)}</td>
+      <td style="padding:2px 6px">${esc(v.attack_type)}</td>
+      <td style="padding:2px 6px">${esc(v.category)}</td>
+      <td style="padding:2px 6px">${Number(v.confidence).toFixed(2)}</td>
+      <td style="padding:2px 6px;font-family:monospace">${esc(v.method)} ${esc(v.url)}</td>
+      <td style="padding:2px 6px;color:var(--txt2)" title="${esc(v.reason)}">${esc(v.title)}</td>
+    </tr>`).join('');
+  el.innerHTML = `<div style="margin-bottom:6px;font-size:11px">${chips}</div>
+    <table style="width:100%;font-size:11px;border-collapse:collapse">
+      <thead><tr style="color:var(--txt2);text-align:left">
+        <th style="padding:2px 6px">time</th><th style="padding:2px 6px">verdict</th>
+        <th style="padding:2px 6px">class</th><th style="padding:2px 6px">reason</th>
+        <th style="padding:2px 6px">conf</th><th style="padding:2px 6px">endpoint</th>
+        <th style="padding:2px 6px">title</th></tr></thead>
+      <tbody>${body}</tbody></table>`;
+}
+
+async function clearValidatorVerdicts() {
+  await fetch('/api/ai/validator-verdicts/clear', {method: 'POST'});
+  renderValidatorVerdicts();
+}
+
 async function renderCoverage(covData) {
   const covEl = document.getElementById('ai-coverage');
   if (!covEl || !covData || !covData.hosts) return;

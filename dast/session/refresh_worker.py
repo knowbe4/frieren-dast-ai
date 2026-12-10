@@ -80,6 +80,14 @@ _SCANNER_SOURCES = ("agent", "copilot")
 _COALESCED = object()
 
 
+class _ReauthRequest:
+    """Queued by :meth:`SessionRefreshWorker.request_reauth`: a component that KNOWS the
+    session ended (SSO expiry) rather than a heuristic entry signal."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
 def _is_expiry_signal(entry: "ProxyEntry") -> bool:
     """Return True if the entry carries a session-expiry signal."""
     if entry.source in _SCANNER_SOURCES:
@@ -141,6 +149,7 @@ class SessionRefreshWorker:
         self._pending_signal: bool = False
         self._last_success_ts: float = 0.0  # wall-clock, for the dashboard
         self._last_failure_reason: str = ""
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     # ── wiring ─────────────────────────────────────────────────────────────
 
@@ -151,6 +160,35 @@ class SessionRefreshWorker:
                 self._signal_queue.put_nowait(entry)
             except asyncio.QueueFull:
                 pass  # already queued — cooldown will handle it
+
+    def request_reauth(self, reason: str) -> bool:
+        """Queue a re-login because a component knows the session ended (SSO expiry, a
+        rejected refresh token). Honors the breaker (False when tripped) and the cooldown
+        (handled by the run loop like any signal). Safe to call from any thread — the SSO
+        tracker runs on the store's background analyser thread."""
+        if self._gave_up:
+            logger.info("Session refresh: re-auth request ignored — breaker tripped",
+                        reason=reason)
+            return False
+        item = _ReauthRequest(reason)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if self._loop is not None and running is not self._loop:
+            self._loop.call_soon_threadsafe(self._enqueue, item)
+        else:
+            self._enqueue(item)
+        log_event("session_refresh", "warn", f"Re-authentication requested: {reason}",
+                  source="plugin")
+        logger.info("Session refresh: re-auth requested", reason=reason)
+        return True
+
+    def _enqueue(self, item: object) -> None:
+        try:
+            self._signal_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            pass  # a re-check is already queued — the cooldown coalesces it
 
     # ── breaker control / observability ────────────────────────────────────
 
@@ -195,6 +233,7 @@ class SessionRefreshWorker:
             auth_url=self._auth_url,
             username=self._username,
         )
+        self._loop = asyncio.get_running_loop()
         while True:
             item = await self._signal_queue.get()
             now = time.monotonic()

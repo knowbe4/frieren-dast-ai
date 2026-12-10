@@ -174,6 +174,7 @@
         Intercept<span id="intercept-badge"></span>
       </div>
       <div class="stab"    id="st-sitemap"   onclick="switchProxySub('sitemap')">Site map</div>
+      <div class="stab"    id="st-websockets" onclick="switchProxySub('websockets')">WebSockets</div>
       <div class="sp"></div>
       <button id="intercept-toggle-btn" class="intercept-btn" onclick="interceptToggle()"
               title="Pause matching requests for manual review">Intercept</button>
@@ -196,6 +197,7 @@
         <div id="filterbar">
           <input id="filter" type="search" placeholder="Search history: URL, headers, bodies..." title="Searches method, URL, status, request/response headers and full bodies of every entry" oninput="onHistorySearchInput()" onkeydown="if(event.key==='Escape'){this.value='';onHistorySearchInput()}">
           <span id="filter-count" style="font-size:10px;color:var(--txt2);white-space:nowrap"></span>
+          <button class="tbtn" onclick="openArchiveSearch()" title="Search every past run in the durable traffic archive (~/.dast-ai/traffic.db)" style="padding:1px 6px;font-size:10px">Past runs</button>
           <span style="font-size:10px;color:var(--txt2);margin-left:2px">Show:</span>
           <label title="Manual browser traffic"><input type="checkbox" id="chk-src-proxy"   checked onchange="applyFilter()"> <span class="src-tag src-proxy"  >proxy</span></label>
           <label title="Headless browse session"><input type="checkbox" id="chk-src-browse"  checked onchange="applyFilter()"> <span class="src-tag src-browse" >browse</span></label>
@@ -363,6 +365,45 @@
       </div>
     </div>
 
+    <!-- WebSockets: captured WS connections (relayed by the proxy) + replay/tamper -->
+    <div id="proxy-websockets" style="display:none;flex:1;overflow:hidden;">
+      <div class="hosts-col" id="ws-conn-col" style="width:280px">
+        <div class="hosts-hdr" style="display:flex;align-items:center;gap:6px">
+          <span style="flex:1">Connections</span>
+          <button class="tbtn" style="font-size:10px;padding:1px 6px" onclick="wsLoadConnections()" title="Refresh">Refresh</button>
+          <button class="tbtn" style="font-size:10px;padding:1px 6px" onclick="wsClearConnections()" title="Clear captured WebSocket traffic">Clear</button>
+        </div>
+        <div class="hosts-list" id="ws-conn-list" style="overflow:auto;flex:1">
+          <div class="empty">No WebSocket traffic captured yet.</div>
+        </div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0">
+        <div id="ws-conn-meta" style="padding:6px 10px;border-bottom:1px solid var(--bdr);font-size:11px;color:var(--txt2)"></div>
+        <div style="flex:1;overflow:auto">
+          <table style="width:100%">
+            <thead><tr><th style="width:44px">#</th><th style="width:54px">Dir</th><th style="width:60px">Type</th><th style="width:70px">Length</th><th>Data</th></tr></thead>
+            <tbody id="ws-msg-tbody"></tbody>
+          </table>
+        </div>
+        <div style="height:42%;min-height:140px;display:flex;flex-direction:column;border-top:1px solid var(--bdr);overflow:hidden">
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 10px;background:var(--bg2);font-size:11px;flex-shrink:0">
+            <strong>Replay / tamper</strong>
+            <label style="display:flex;align-items:center;gap:4px;color:var(--txt2)"
+                   title="Re-send the client messages captured before the selected one first (setup / auth / join exchange)">
+              <input type="checkbox" id="ws-replay-preamble" checked style="accent-color:var(--acc)"> include earlier client messages
+            </label>
+            <div class="sp" style="flex:1"></div>
+            <button class="tbtn" id="ws-replay-btn" onclick="wsReplay()" disabled>Send</button>
+          </div>
+          <div style="flex:1;display:flex;overflow:hidden">
+            <textarea id="ws-replay-input" class="code-area" spellcheck="false" aria-label="WebSocket message to send"
+                      style="flex:1;resize:none;border:0;border-right:1px solid var(--bdr);padding:8px;background:var(--bg);color:var(--txt);font-size:11px"
+                      placeholder="Select a client message to edit and replay it on a fresh socket"></textarea>
+            <pre id="ws-replay-output" class="detail-body" style="flex:1;margin:0;padding:8px;overflow:auto;font-size:11px;white-space:pre-wrap"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
 
   </div><!-- /panel-proxy -->
 
@@ -406,6 +447,26 @@
   </div>
 
   <!-- ══ IMPORT FINDINGS MODAL ══ -->
+  <div id="archive-search-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);
+       z-index:1000;align-items:center;justify-content:center;">
+    <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
+                width:960px;max-width:96vw;height:80vh;display:flex;flex-direction:column;
+                box-shadow:0 8px 40px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--bdr);">
+        <span style="font-size:13px;font-weight:600">Traffic archive — all runs</span>
+        <input id="archive-q" type="search" placeholder="Search URL, headers, bodies across every run..."
+               style="flex:1" onkeydown="if(event.key==='Enter')runArchiveSearch()">
+        <button class="tbtn" onclick="runArchiveSearch()">Search</button>
+        <span id="archive-stats" style="font-size:10px;color:var(--txt2)"></span>
+        <button class="tbtn" onclick="closeArchiveSearch()" style="padding:2px 8px">✕</button>
+      </div>
+      <div style="display:flex;flex:1;min-height:0">
+        <div id="archive-results" style="flex:1;overflow-y:auto;font-size:11px;border-right:1px solid var(--bdr)"></div>
+        <pre id="archive-detail" style="flex:1;overflow:auto;margin:0;padding:10px;font-size:11px;white-space:pre-wrap"></pre>
+      </div>
+    </div>
+  </div>
+
   <div id="import-findings-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);
        z-index:1000;align-items:center;justify-content:center;">
     <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
@@ -1116,6 +1177,29 @@
           </div>
         </div>
         <div style="margin-bottom:14px">
+          <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Out-of-band Collaborator</p>
+          <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">Where blind-vuln callbacks (command injection, SSRF, XXE, deserialization) are received. The built-in listener runs on this machine, which a remote target usually cannot reach; interactsh gives the target a public callback domain instead.</p>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <select id="sc-oob-backend"
+                    style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:340px">
+              <option value="local">local — built-in listener on this host (default)</option>
+              <option value="interactsh">interactsh — external OOB server (opt-in)</option>
+            </select>
+            <input id="sc-interactsh-url" type="text" placeholder="interactsh server URL (empty = ProjectDiscovery public servers)"
+                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:340px">
+            <input id="sc-interactsh-token" type="password" placeholder="interactsh auth token (optional)" autocomplete="off"
+                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:220px">
+            <span id="sc-interactsh-token-set" style="display:none;color:var(--green);font-size:10px">token set</span>
+          </div>
+          <p style="color:var(--yellow,#ff9800);font-size:10px;margin:6px 0 0 0;line-height:1.4">
+            ⚠ interactsh sends traffic to a third-party server: the scanner registers with it and polls it,
+            and the target's DNS/HTTP callbacks (which include the probe hostnames and, for HTTP, the full
+            request the target sent) are stored there. With an empty URL that is ProjectDiscovery's public
+            servers. Self-host interactsh for engagements where that data must stay private.
+          </p>
+          <p id="sc-oob-status" style="color:var(--txt2);font-size:10px;margin-top:4px"></p>
+        </div>
+        <div style="margin-bottom:14px">
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Target Noise (egress pacing)</p>
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">Proactively pace scanner probes against fragile targets (per-host token bucket, in-flight caps, whole-host pause on 429/503). Applies to agent probes, SQLi tools and copilot requests — never to your own browsing. Takes effect on the next request.</p>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -1131,6 +1215,13 @@
           </div>
           <div id="noise-status" style="margin-top:8px">
             <span style="color:var(--txt3);font-size:10px">Governor off — probes run at full speed.</span>
+          </div>
+          <!-- Aggression decided with numbers — LLM budget on the same screen -->
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">
+            <label for="sc-llm-call-budget" title="A run (the window this budget covers) starts when an autonomous run begins with no other autonomous run already active (concurrent runs share it), or when you change this limit; ambient scanning between runs counts toward the current window; 0 = unlimited" style="color:var(--txt2);font-size:11px">LLM call budget for this run</label>
+            <input id="sc-llm-call-budget" type="number" min="0" step="50" placeholder="0 = unlimited"
+                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
+            <span id="llm-budget-status" style="color:var(--txt3);font-size:10px">Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.</span>
           </div>
         </div>
         <div style="margin-bottom:14px">
@@ -1205,6 +1296,16 @@
       </div>
       <div id="ai-coverage" style="margin-bottom:20px">
         <div style="color:var(--txt2);font-size:11px">No coverage recorded yet — run a scan.</div>
+      </div>
+
+      <!-- Validator audit trail (9b) -->
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+        <h3 style="margin:0">Validator verdicts</h3>
+        <span style="font-size:10px;color:var(--txt2)">candidates the validator did not confirm — audit only, never findings</span>
+        <button class="tbtn" onclick="clearValidatorVerdicts()" style="margin-left:auto">Clear</button>
+      </div>
+      <div id="ai-validator-verdicts" style="margin-bottom:20px">
+        <div style="color:var(--txt2);font-size:11px">No rejected or held candidates yet.</div>
       </div>
 
     </div>
@@ -1341,10 +1442,11 @@
             </div>
             <div>
               <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Type</label>
-              <select id="mr-type" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+              <select id="mr-type" onchange="onMrTypeChange()" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
                 <option value="header">Header</option>
                 <option value="body">Body</option>
                 <option value="url">URL</option>
+                <option value="hmac">HMAC re-sign</option>
               </select>
             </div>
             <div>
@@ -1365,6 +1467,31 @@
             <div>
               <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">URL matcher (optional regex over path+query)</label>
               <input id="mr-url-regex" placeholder="e.g. ^/api/v2/" spellcheck="false"
+                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
+            </div>
+          </div>
+          <!-- Re-sign the final request (match = header, replace = message template) -->
+          <div id="mr-hmac-fields" style="display:none;grid-template-columns:2fr 1fr 1fr 1fr;gap:8px;margin-bottom:8px">
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Signing key (stored 0600, never shown again)</label>
+              <input id="mr-hmac-key" type="password" autocomplete="off" spellcheck="false"
+                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Algorithm</label>
+              <select id="mr-hmac-alg" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+                <option value="sha256">SHA-256</option><option value="sha512">SHA-512</option><option value="sha1">SHA-1</option>
+              </select>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Encoding</label>
+              <select id="mr-hmac-enc" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+                <option value="hex">hex</option><option value="base64">base64</option>
+              </select>
+            </div>
+            <div>
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Value prefix</label>
+              <input id="mr-hmac-prefix" placeholder="e.g. sha256=" spellcheck="false"
                      style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
             </div>
           </div>
@@ -2283,6 +2410,7 @@
 <script src="/ui/js/70-logs-scan-plugins-crawl.js"></script>
 <script src="/ui/js/75-subtabs-ai-panel.js"></script>
 <script src="/ui/js/76-extras-decoder-jwt.js"></script>
+<script src="/ui/js/77-proxy-websockets.js"></script>
 <script src="/ui/js/80-setup-status-sessions.js"></script>
 <script src="/ui/js/85-overview-scanconfig-provider.js"></script>
 <script src="/ui/js/90-interactions.js"></script>

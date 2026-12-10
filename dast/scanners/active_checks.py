@@ -113,6 +113,10 @@ class CheckTarget:
     # know when the session cookie set at /login already enforces SameSite even
     # though the POST response does not re-emit Set-Cookie.
     cookie_samesite: Optional[Dict[str, str]] = None
+    # A form CSRF token that may rotate per request. Set by the
+    # adapter: {"param", "location", "source_url"}; probe_common keeps the
+    # runtime state ("state": unknown|rotating|static, "token") in it.
+    csrf_form: Optional[Dict[str, str]] = None
 
     @property
     def path(self) -> str:
@@ -1675,8 +1679,13 @@ async def _inject_and_send(
         headers = _inject_header(target.headers, param["name"], value)
         return await _send(client, target.method, target.url, headers, target.body)
     if location == "cookie":
+        from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+        if is_control_cookie(target.url, param["name"]):
+            return None
         headers = _inject_cookie(target.headers, param["name"], value)
-        return await _send(client, target.method, target.url, headers, target.body)
+        resp = await _send(client, target.method, target.url, headers, target.body)
+        observe_cookie_probe(target.url, param["name"], value, resp)
+        return resp
     return None
 
 
@@ -1746,7 +1755,7 @@ async def run_active_checks(
     unavailable.
     """
     import dast.agents  # noqa: F401 — triggers all Coordinator.register() calls
-    from dast.scanners.collaborator import CollaboratorService
+    from dast.scanners.oob_backend import open_collaborator
     from dast.ai.coordinator import Coordinator, ScanOutcome
 
     # Skip the entire pipeline (canary probes, LLM planner, agents) if this host
@@ -1775,7 +1784,9 @@ async def run_active_checks(
                 await seed_taint_markers(target, client, taint_store)
             except Exception as exc:
                 logger.warning("Taint seeding failed", url=target.url, error=str(exc))
-        async with CollaboratorService() as collaborator:
+        # Local listener by default; the opt-in interactsh backend (5c) when the
+        # operator selected it in scan config (see dast/scanners/oob_backend.py).
+        async with open_collaborator() as collaborator:
             return await Coordinator.run(
                 target, client, collaborator,
                 model_id=model_id,

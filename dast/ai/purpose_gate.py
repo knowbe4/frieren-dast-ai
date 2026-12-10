@@ -15,7 +15,8 @@ scan keep working exactly as before.
 
 from __future__ import annotations
 
-from typing import Dict, FrozenSet, Optional, Set, Tuple
+import threading
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
 # scan-config flag -> LLM purposes it disables when false.
 # Every scan-pipeline purpose must be classified here so disabling AI features
@@ -104,6 +105,64 @@ class AiPurposeDisabledError(RuntimeError):
         )
 
 
+class AiBudgetExhaustedError(AiPurposeDisabledError):
+    """The run's LLM call budget is spent. A subclass of the
+    disabled-purpose error on purpose: callers already fall back to their
+    deterministic path for it, and it must never pause the scan queue."""
+
+    def __init__(self, purpose: str, limit: int):
+        self.limit = limit
+        RuntimeError.__init__(
+            self, f"LLM call budget exhausted ({limit} calls) — '{purpose}' runs deterministic"
+        )
+        self.purpose = purpose
+
+
+# Per-run cap on LLM calls that reach a provider (cache hits are free and never
+# counted). 0 = unlimited. A "run" (the window the count covers) starts when an
+# autonomous run begins with no other autonomous run already active — concurrent
+# runs share the one window — or when the limit itself changes. Ambient scanning
+# between runs counts toward the current window. Setting a NEW limit starts a
+# fresh count; re-applying the same config does not.
+_MAX_CALL_BUDGET = 1_000_000
+_budget_lock = threading.Lock()
+_budget = {"limit": 0, "used": 0, "refused": 0}
+
+
+def set_call_budget(limit: Any) -> int:
+    try:
+        value = max(0, min(_MAX_CALL_BUDGET, int(limit or 0)))
+    except (TypeError, ValueError):
+        value = 0
+    with _budget_lock:
+        if value != _budget["limit"]:
+            _budget.update(limit=value, used=0, refused=0)
+    return value
+
+
+def consume_call(purpose: str) -> None:
+    """Count one provider call; raise AiBudgetExhaustedError once spent."""
+    with _budget_lock:
+        limit = _budget["limit"]
+        if limit and _budget["used"] >= limit:
+            _budget["refused"] += 1
+            raise AiBudgetExhaustedError(purpose, limit)
+        _budget["used"] += 1
+
+
+def budget_status() -> dict:
+    with _budget_lock:
+        status = dict(_budget)
+    status["remaining"] = max(0, status["limit"] - status["used"]) if status["limit"] else None
+    return status
+
+
+def reset_call_budget() -> None:
+    """Start a new run's count under the same limit."""
+    with _budget_lock:
+        _budget.update(used=0, refused=0)
+
+
 def configure_from_scan_config(config: Optional[dict]) -> Set[str]:
     """Recompute the disabled-purpose set from a scan-config dict.
 
@@ -117,6 +176,8 @@ def configure_from_scan_config(config: Optional[dict]) -> Set[str]:
                 disabled.update(purposes)
     _DISABLED.clear()
     _DISABLED.update(disabled)
+    if config and "llm_call_budget" in config:
+        set_call_budget(config.get("llm_call_budget"))
     return set(_DISABLED)
 
 
@@ -132,3 +193,5 @@ def disabled_purposes() -> Set[str]:
 def reset() -> None:
     """Restore the all-enabled default (tests / CLI lifecycles)."""
     _DISABLED.clear()
+    with _budget_lock:
+        _budget.update(limit=0, used=0, refused=0)

@@ -29,7 +29,7 @@ from contextlib import nullcontext
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 
 # Minimum number of DISTINCT paths on which an attack type must produce no signal
@@ -38,6 +38,15 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 # on a search field — must never blacklist the type, or a later endpoint where it
 # IS the real vulnerability gets silently skipped.
 _CONSISTENT_INEFFECTIVE_MIN_PATHS = 2
+
+# Once a type is suppressed it is never dispatched again, so it can never collect
+# the evidence that would clear the suppression — a single early streak of
+# non-injectable endpoints would blind the rest of the session. Every
+# _SUPPRESSED_RETEST_EVERY distinct endpoints on which the type was skipped, one
+# endpoint gets it back as a candidate (the normal canary-first path), capped at
+# _SUPPRESSED_RETEST_MAX re-tests per type so a truly dead type stays cheap.
+_SUPPRESSED_RETEST_EVERY = 4
+_SUPPRESSED_RETEST_MAX = 2
 
 
 # ── WAF fingerprints ──────────────────────────────────────────────────────
@@ -152,6 +161,21 @@ class HostIntel:
     # consistently_ineffective_types(): one non-injectable param on a single
     # endpoint must not veto the type on the endpoint where it is the real vuln.
     ineffective_paths: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+    # Distinct paths on which a consistently-ineffective type was SKIPPED, and how
+    # many re-tests it has been granted. Drive allow_suppressed_retest().
+    suppressed_skip_paths: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    suppressed_retests: Dict[str, int] = field(default_factory=dict)
+
+    # Param names (lowercased) each attack type was tested against without a
+    # signal. Suppression is PARAM-SCOPED: a consistently-ineffective type is
+    # still tested on an endpoint offering a param it never saw on this host
+    # (DVWA: cmdi failing on `id`/`name` must not veto it on /exec/'s `ip`).
+    ineffective_params: Dict[str, Set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
 
@@ -294,6 +318,9 @@ class HostIntel:
         self.effective_attack_types.add(attack_type)
         self.ineffective_attack_types.discard(attack_type)
         self.ineffective_paths.pop(attack_type, None)
+        self.ineffective_params.pop(attack_type, None)
+        self.suppressed_skip_paths.pop(attack_type, None)
+        self.suppressed_retests.pop(attack_type, None)
         self.ts = time.time()
 
     def record_scan_result(
@@ -304,6 +331,7 @@ class HostIntel:
         operation: str = "",
         structural_error: Optional[str] = None,
         waf_signal: Optional[Tuple[str, str]] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         if structural_error:
             self.structural_errors[(path, operation)].append(structural_error)
@@ -316,7 +344,19 @@ class HostIntel:
             self.ineffective_attack_types.add(attack_type)
             if path:
                 self.ineffective_paths[attack_type].add(path)
+            for name in params or ():
+                if name:
+                    self.ineffective_params[attack_type].add(str(name).lower())
         self.ts = time.time()
+
+    def has_untested_params(self, attack_type: str, param_names: Iterable[str]) -> bool:
+        """True when ``param_names`` includes one ``attack_type`` was never
+        tested against on this host — suppression must not apply then."""
+        with self._shared_lock or nullcontext():
+            tested = set(self.ineffective_params.get(attack_type, ()))
+        if not tested:
+            return False  # misses recorded without param info: host-wide, as before
+        return any(str(n).lower() not in tested for n in param_names if n)
 
     def consistently_ineffective_types(self) -> Set[str]:
         """
@@ -333,6 +373,28 @@ class HostIntel:
             if attack_type not in self.effective_attack_types
             and len(paths) >= _CONSISTENT_INEFFECTIVE_MIN_PATHS
         }
+
+    def allow_suppressed_retest(self, attack_type: str, path: str) -> bool:
+        """
+        Called when a consistently-ineffective type is about to be skipped on
+        ``path``. Records the skip and returns True when this endpoint should
+        re-test the type instead: once per _SUPPRESSED_RETEST_EVERY distinct
+        skipped paths, at most _SUPPRESSED_RETEST_MAX times per type. A re-test
+        that fails just adds another ineffective path; one that confirms clears
+        the suppression via record_confirmed_vuln().
+        """
+        with self._shared_lock or nullcontext():
+            skipped = self.suppressed_skip_paths[attack_type]
+            if path in skipped:
+                return False  # same endpoint again — no new evidence of breadth
+            skipped.add(path)
+            granted = self.suppressed_retests.get(attack_type, 0)
+            if granted >= _SUPPRESSED_RETEST_MAX:
+                return False
+            if len(skipped) < _SUPPRESSED_RETEST_EVERY * (granted + 1):
+                return False
+            self.suppressed_retests[attack_type] = granted + 1
+            return True
 
     def record_bypass(self, attack_type: str, payload: str) -> None:
         """
@@ -611,11 +673,13 @@ class SessionIntelligence:
         auth_headers: Optional[Dict[str, str]] = None,
         rate_limited: bool = False,
         bypass_payload: Optional[str] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         intel = self.get(host)
         with self._lock:
             intel.record_scan_result(
-                attack_type, found, path, operation, structural_error, waf_signal
+                attack_type, found, path, operation, structural_error, waf_signal,
+                params=params,
             )
             if found and confirmed_param:
                 intel.record_confirmed_vuln(path, confirmed_param, attack_type)

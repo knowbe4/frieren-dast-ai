@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from dast.proxy.service_graph import ServiceGraph
+from dast.proxy.ws_capture import WebSocketCaptureStore
 from dast.discovery.engine import DiscoveryEngine
 # Re-exported for backward compatibility: raw HTTP evidence formatting now lives
 # in dast.proxy.http_format. Existing callers still import these names from here.
@@ -256,6 +257,8 @@ class SessionStore:
     """
 
     def __init__(self) -> None:
+        # Durable archive — set by the runner; None = in-memory only.
+        self.traffic_store = None
         self._entries: Dict[str, ProxyEntry] = {}
         self._order: List[str] = []
         # Guards _entries, _order, _cookies and every mutation of ProxyEntry.findings.
@@ -346,11 +349,17 @@ class SessionStore:
 
         # service graph — auto-detects multi-host application boundaries
         self.service_graph = ServiceGraph()
+        # Bounded per-connection capture of relayed WebSocket messages
+        # (dast/proxy/ws_relay.py); in-memory only, reset by clear().
+        self.ws_capture = WebSocketCaptureStore()
         # discovery engine — enriches CheckTarget with tech stack, JS endpoints, call chains
         self.discovery_engine = DiscoveryEngine()
         # Session-wide scan intelligence — accumulated across all endpoints/hosts.
         # The Coordinator reads and writes this on every scan.
         self.session_intelligence = SessionIntelligence()
+        # SAML/OIDC flows seen in traffic — in memory only, never persisted (tokens).
+        from dast.session.sso_tracker import SsoTracker
+        self.sso_tracker = SsoTracker()
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -505,6 +514,40 @@ class SessionStore:
         self._notify(entry)
         return entry_id
 
+    def observe_hidden_script(
+        self,
+        url: str,
+        request_headers: Dict[str, str],
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        """A JS bundle on a hidden extension never becomes a history entry, but
+        it is where an SPA's API routes live. Hand a transient (unstored) entry
+        to the JS route extractor only. Non-blocking: scheduled on the store loop."""
+        plugin_manager = getattr(self, "_plugin_manager", None)
+        loop = self._loop
+        if plugin_manager is None or loop is None or not body:
+            return
+        parsed = urlparse(url)
+        entry = ProxyEntry(
+            id=f"hidden-{uuid.uuid4().hex[:12]}",
+            method="GET",
+            url=url,
+            host=parsed.netloc,
+            path=parsed.path or "/",
+            request_headers=dict(request_headers),
+            request_body=None,
+            response_status=status,
+            response_body=body,
+            content_type=content_type,
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                plugin_manager.dispatch_hidden_script(entry, self), loop)
+        except Exception as exc:  # noqa: BLE001 — passive, never break the proxy
+            logger.debug("hidden script dispatch failed", url=url, error=str(exc))
+
     def set_plugin_manager(self, plugin_manager: "PluginManager") -> None:
         self._plugin_manager = plugin_manager
 
@@ -531,11 +574,19 @@ class SessionStore:
         # Notify dashboard immediately — response is already stored
         self._notify(entry)
 
+        # Durable archive: enqueue only (never blocks the proxy thread).
+        if self.traffic_store is not None:
+            try:
+                self.traffic_store.archive(entry)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Traffic archive enqueue failed", error=str(exc))
+
         # Run all passive analysis in the background so the proxy thread is never blocked.
         # Captures everything needed by value; entry fields are set before we hand off.
         service_graph = self.service_graph
         discovery_engine = self.discovery_engine
         session_intelligence = self.session_intelligence
+        sso_tracker = getattr(self, "sso_tracker", None)
         loop = self._loop
         plugin_manager = getattr(self, "_plugin_manager", None)
         store_ref = self
@@ -554,6 +605,11 @@ class SessionStore:
                 discovery_engine.observe_entry(entry)
             except Exception as exc:
                 logger.warning("Background discovery analysis failed", host=entry.host, error=str(exc))
+            if sso_tracker is not None:
+                try:
+                    sso_tracker.observe(entry)
+                except Exception as exc:
+                    logger.warning("Background SSO flow analysis failed", host=entry.host, error=str(exc))
             # Feed every completed in-scope entry into session intelligence.
             # Extracts deterministic signals (auth headers, WAF, rate limits,
             # endpoint inventory) so the coordinator has context before the
@@ -1127,6 +1183,7 @@ class SessionStore:
             # those findings could never be reported again in this session.
             self.passive_fired_hosts = {}
             self.passive_fired_endpoints = {}
+        self.ws_capture.clear()
         # Give previously-unreachable hosts a fresh chance after a clear —
         # the network may have changed (VPN up, DNS propagated).
         try:

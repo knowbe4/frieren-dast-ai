@@ -18,7 +18,6 @@ read defensively so partial findings still score.
 from __future__ import annotations
 
 import shlex
-from typing import List, Optional, Tuple
 
 _POE_LABELS = {
     0: "POE-0 narrative (no verifiable evidence)",
@@ -49,6 +48,11 @@ def derive_poe(finding: dict) -> int:
         return 4
     if isinstance(finding.get("steps"), list) and finding["steps"]:
         return 4
+    # The agent's own proof-ladder level, when it declared one, is
+    # the deterministic answer (urldns=2, time=3, canary-file=3, echo/OOB=4).
+    ladder = finding.get("proof_level")
+    if isinstance(ladder, int) and not isinstance(ladder, bool) and 0 <= ladder <= 4:
+        return ladder
     # 3 — validated by an oracle: agent confirmation, OOB callback, browser
     # execution, or the red-team validator passing.
     if finding.get("confirmed") or finding.get("bypass_validation") \
@@ -65,7 +69,7 @@ def derive_poe(finding: dict) -> int:
     return 0
 
 
-def _parse_raw_request(raw: str) -> Optional[Tuple[str, str, List[Tuple[str, str]], str]]:
+def _parse_raw_request(raw: str) -> tuple[str, str, list[tuple[str, str]], str] | None:
     """Parse raw HTTP request text into (method, path, headers, body)."""
     if not raw or "\n" not in raw and len(raw) < 8:
         return None
@@ -76,7 +80,7 @@ def _parse_raw_request(raw: str) -> Optional[Tuple[str, str, List[Tuple[str, str
         return None
     method = parts[0].upper()
     path = parts[1]
-    headers: List[Tuple[str, str]] = []
+    headers: list[tuple[str, str]] = []
     body_start = None
     for i, line in enumerate(lines[1:], start=1):
         if line.strip() == "":

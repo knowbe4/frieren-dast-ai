@@ -8,7 +8,7 @@ SARIF spec: https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List
+from typing import Any
 
 
 _SEVERITY_TO_LEVEL = {
@@ -60,15 +60,15 @@ def _cwe_uri(cwe: str) -> str:
     return "https://owasp.org/www-project-top-ten/"
 
 
-def build_sarif(entries: list) -> Dict[str, Any]:
+def build_sarif(entries: list) -> dict[str, Any]:
     """
     Build a SARIF 2.1.0 document from a list of ProxyEntry objects (with findings).
 
     entries: list of ProxyEntry (from store.all_entries())
     Returns a dict ready for json.dumps().
     """
-    rules: Dict[str, dict] = {}
-    results: List[dict] = []
+    rules: dict[str, dict] = {}
+    results: list[dict] = []
 
     for entry in entries:
         for finding in getattr(entry, "findings", []):
@@ -203,7 +203,7 @@ def build_sarif(entries: list) -> Dict[str, Any]:
 
             # relatedLocations — one entry per HTTP pair so tooling that parses
             # SARIF structurally (not just markdown) also gets the raw HTTP.
-            related: List[dict] = []
+            related: list[dict] = []
             loc_id = 1
             if raw_request:
                 related.append({
@@ -249,7 +249,7 @@ def build_sarif(entries: list) -> Dict[str, Any]:
 
             results.append(result)
 
-    sarif: Dict[str, Any] = {
+    sarif: dict[str, Any] = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
         "runs": [

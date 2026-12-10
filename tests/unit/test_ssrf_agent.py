@@ -340,6 +340,75 @@ async def test_metadata_hit_attaches_redacted_impact(monkeypatch):
     assert "AccessKeyId" in body                     # structure still readable
 
 
+def _metadata_setup(monkeypatch):
+    monkeypatch.setattr(
+        "dast.agents.ssrf_agent.get_filtered_payloads",
+        lambda *a, **k: ["http://169.254.169.254/latest/meta-data/iam/security-credentials/web"],
+    )
+    monkeypatch.setattr("dast.agents.ssrf_agent.get_payloads", lambda category, group: [])
+    monkeypatch.setattr(
+        "dast.agents.ssrf_agent.get_value",
+        lambda category, key, *a, **k: (
+            ["url"] if key == "url_param_keywords"
+            else (["AccessKeyId"] if key == "internal_response_signatures" else None)
+        ),
+    )
+
+
+_IMDS_CREDS = (
+    '{"Code": "Success", "Type": "AWS-HMAC", "AccessKeyId": "ASIAIOSFODNN7EXAMPLE",'
+    ' "SecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",'
+    ' "Token": "IQoJb3JpZ2luX2VjEXAMPLETOKENVALUE", "Expiration": "2026-12-10T00:00:00Z"}'
+)
+
+
+@pytest.mark.asyncio
+async def test_structural_metadata_absent_from_baseline_is_deterministic(monkeypatch):
+    """A full IMDS credentials document that the original request does
+    not return proves the fetch — bypass_validation, structure recorded, redacted."""
+    _metadata_setup(monkeypatch)
+
+    async def fake_send(client, method, url, headers, body):
+        return _resp(200, _IMDS_CREDS if "169.254.169.254" in url else '{"ok": true}')
+
+    with patch("dast.agents.ssrf_agent._send", side_effect=fake_send):
+        findings = await SsrfAgent().run(_target(), MagicMock(),
+                                         collaborator=_FakeCollaborator(hit_tokens=set()))
+    (f,) = findings
+    assert f.bypass_validation is True
+    assert f.extracted_data["structure"] == "aws_iam_credentials"
+    assert "wJalrXUtnFEMI/K7MDENG" not in f.extracted_data["metadata_body"]
+    assert "aws_iam_credentials" in f.evidence
+
+
+@pytest.mark.asyncio
+async def test_structure_already_in_baseline_is_not_proof(monkeypatch):
+    _metadata_setup(monkeypatch)
+
+    async def fake_send(client, method, url, headers, body):
+        return _resp(200, _IMDS_CREDS)  # a page that always shows this document
+
+    with patch("dast.agents.ssrf_agent._send", side_effect=fake_send):
+        findings = await SsrfAgent().run(_target(), MagicMock(),
+                                         collaborator=_FakeCollaborator(hit_tokens=set()))
+    (f,) = findings
+    assert f.bypass_validation is False
+    assert "structure" not in f.extracted_data
+
+
+def test_metadata_structure_shapes() -> None:
+    from dast.agents.ssrf_agent import _metadata_structure
+    assert _metadata_structure(_IMDS_CREDS) == "aws_iam_credentials"
+    assert _metadata_structure("ami-id\nhostname\ninstance-id\nlocal-ipv4\n") == "aws_metadata_index"
+    assert _metadata_structure("instance/\nproject/\n") == "gcp_metadata_index"
+    assert _metadata_structure(
+        '{"compute": {"azEnvironment": "AzurePublicCloud", "vmId": "v", "subscriptionId": "s"}}'
+    ) == "azure_instance_metadata"
+    # A lone signature or an echoed URL is not a document.
+    assert _metadata_structure('{"AccessKeyId": "x"}') is None
+    assert _metadata_structure("could not fetch http://169.254.169.254/latest/meta-data/") is None
+
+
 @pytest.mark.asyncio
 async def test_batch_oob_polling_sleeps_once_and_skips_mutator_on_200(monkeypatch):
     """Multiple OOB templates must use ONE consolidated settle sleep per param

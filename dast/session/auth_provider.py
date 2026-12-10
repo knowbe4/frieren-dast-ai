@@ -12,6 +12,7 @@ overwrite another's; selection is by request path instead (``by_app`` index).
 
 from __future__ import annotations
 
+import re as _re
 import time as _time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -94,12 +95,57 @@ def decode_jwt_exp(token: str) -> Optional[float]:
         return None
 
 
+# Refresh this long BEFORE exp: a token that expires while the
+# request is in flight fails exactly like an expired one. Capped at 10% of the
+# token's lifetime so short-lived tokens are never treated as always-stale.
+EXPIRY_MARGIN_S = 30.0
+
+
+def expiry_margin(exp: Optional[float], captured_at: Optional[float]) -> float:
+    if exp is None:
+        return 0.0
+    if captured_at:
+        lifetime = float(exp) - float(captured_at)
+        if lifetime > 0:
+            return min(EXPIRY_MARGIN_S, lifetime * 0.1)
+    return EXPIRY_MARGIN_S
+
+
 def rec_is_fresh(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
-    """A Bearer record is usable when it has a token and is not past its ``exp``."""
+    """A Bearer record is usable when it has a token and is not within the
+    expiry margin of its ``exp``."""
     if not isinstance(rec, dict) or not rec.get("token"):
         return False
     exp = rec.get("exp")
-    return exp is None or exp > (now if now is not None else _time.time())
+    if exp is None:
+        return True
+    now = now if now is not None else _time.time()
+    # Lifetime from the token's own iat when it has one: collectors stamp
+    # captured_at with the collection time, which says nothing about lifetime.
+    issued = _jwt_iat(str(rec.get("token", ""))) or rec.get("captured_at")
+    return float(exp) - expiry_margin(exp, issued) > now
+
+
+def _jwt_iat(token: str) -> Optional[float]:
+    try:
+        from dast.utils.jwt import decode_jwt_claims
+        iat = (decode_jwt_claims(token) or {}).get("iat")
+        return float(iat) if isinstance(iat, (int, float)) else None
+    except Exception:
+        return None
+
+
+def bearer_needs_swap(authorization: str, now: Optional[float] = None) -> bool:
+    """True when an ``Authorization: Bearer <jwt>`` value is expired or inside
+    the expiry margin (no lifetime known → full margin). Non-JWT tokens: False."""
+    value = (authorization or "").strip()
+    if not value.lower().startswith("bearer "):
+        return False
+    exp = decode_jwt_exp(value[7:].strip())
+    if exp is None:
+        return False
+    now = now if now is not None else _time.time()
+    return exp - EXPIRY_MARGIN_S <= now
 
 
 def _field(entry: Any, name: str) -> Any:
@@ -236,6 +282,10 @@ def collect_host_bearer(store: Any, host: str, *,
         except Exception:
             continue
     if host_level is None:
+        # SPAs that keep the token in localStorage/sessionStorage and
+        # have not sent it yet (or send it from a context the proxy never saw).
+        host_level = storage_bearer(store, host, now)
+    if host_level is None:
         # No same-apex token — fall back to a service-group sibling's token whose aud allows host.
         host_level = _cross_host_bearer(store, host, now, exclude_source)
         if host_level is None:
@@ -243,6 +293,119 @@ def collect_host_bearer(store: Any, host: str, *,
     if by_app:
         host_level["by_app"] = by_app
     return host_level
+
+
+_STORAGE_TOKEN_KEYS = ("access_token", "accessToken", "token", "id_token", "idToken",
+                       "jwt", "authToken", "auth_token", "bearer")
+_JWT_SHAPE = _re.compile(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
+
+
+def _jwt_fields_in_storage_value(value: str) -> List[tuple]:
+    """(JWT, JSON field name) pairs held by one storage value: the value itself
+    (field ""), or (one level of) JSON with token-named fields — never a
+    free-text scan."""
+    value = (value or "").strip().strip('"')
+    if _JWT_SHAPE.match(value):
+        return [(value, "")]
+    if not value.startswith("{"):
+        return []
+    try:
+        import json as _json
+        doc = _json.loads(value)
+    except ValueError:
+        return []
+    found: List[tuple] = []
+    holders = [doc] + [v for v in doc.values() if isinstance(v, dict)] if isinstance(doc, dict) else []
+    for holder in holders:
+        for key in _STORAGE_TOKEN_KEYS:
+            v = holder.get(key)
+            if isinstance(v, str) and _JWT_SHAPE.match(v.strip()):
+                found.append((v.strip(), key))
+    return found
+
+
+def _jwts_in_storage_value(value: str) -> List[str]:
+    """JWTs held by one storage value (see :func:`_jwt_fields_in_storage_value`)."""
+    return [token for token, _field_name in _jwt_fields_in_storage_value(value)]
+
+
+# "refresh" anywhere in the key/field name; an ID token only as a whole word
+# (the negative look-behind keeps `paid_token`/`valid_token` out of the match)
+# but still catches `id_token` and `app.idToken`.
+_REFRESH_NAME = _re.compile(r"refresh", _re.IGNORECASE)
+_ID_TOKEN_NAME = _re.compile(r"(?<![a-z])id_?token", _re.IGNORECASE)
+
+
+def _token_kind(token: str, hint: str) -> str:
+    """Classify a stored JWT as ``"refresh"``, ``"id"`` or ``"access"`` — by the
+    storage key / JSON field it sits under, or by its own ``typ`` (Keycloak:
+    ID/Refresh/Offline) or ``token_use`` (Cognito: id) claim. Refresh and ID
+    tokens sit next to the access token and often outlive it; a refresh token
+    must never be used as a Bearer (nor sprayed into probe requests), and an API
+    rejects an ID token as a Bearer, so it is only a last-resort fallback."""
+    hint = hint or ""
+    if _REFRESH_NAME.search(hint):
+        return "refresh"
+    if _ID_TOKEN_NAME.search(hint):
+        return "id"
+    try:
+        from dast.utils.jwt import decode_jwt_claims
+        claims = decode_jwt_claims(token) or {}
+    except Exception:
+        return "access"
+    kind = str(claims.get("typ") or claims.get("token_use") or "").lower()
+    if kind in ("refresh", "offline"):
+        return "refresh"
+    if kind == "id":
+        return "id"
+    return "access"
+
+
+def storage_bearer(store: Any, host: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Freshest unexpired JWT kept in the browser's localStorage/sessionStorage
+    for *host*'s registrable domain. Source: the Browse login's
+    Playwright storage_state (``store.auth_storage_state``). Never raises."""
+    try:
+        from urllib.parse import urlparse
+        state = getattr(store, "auth_storage_state", None) or {}
+        origins = state.get("origins") if isinstance(state, dict) else None
+        if not origins or not host:
+            return None
+        now = now if now is not None else _time.time()
+        parts = host.lower().split(".")
+        domain_suffix = ".".join(parts[-2:]) if len(parts) >= 2 else host.lower()
+        best: Optional[Dict[str, Any]] = None
+        best_rank: tuple = ()
+        for origin in origins:
+            origin_host = (urlparse(str(origin.get("origin", ""))).hostname or "").lower()
+            if not origin_host or not (origin_host == domain_suffix or origin_host.endswith("." + domain_suffix)
+                                       or origin_host == host.lower()):
+                continue
+            items = list(origin.get("localStorage") or []) + list(origin.get("sessionStorage") or [])
+            for item in items:
+                item_name = str(item.get("name", ""))
+                for token, field_name in _jwt_fields_in_storage_value(str(item.get("value", ""))):
+                    exp = decode_jwt_exp(token)
+                    if exp is not None and exp < now:
+                        continue
+                    kind = _token_kind(token, f"{item_name} {field_name}")
+                    # A refresh token is never a usable Bearer — drop it entirely,
+                    # even when it is the only stored JWT.
+                    if kind == "refresh":
+                        continue
+                    rec = {"token": token, "exp": exp, "auth_endpoint": "",
+                           "captured_at": now, "source_entry_id": "",
+                           "matched_host": origin_host,
+                           "source": f"storage:{item_name[:60]}"}
+                    # An access token beats an ID token whatever their lifetimes
+                    # (an ID token stays only as a lower-ranked fallback); among
+                    # equals the latest exp wins.
+                    rank = (kind != "id", exp or float("inf"))
+                    if best is None or rank > best_rank:
+                        best, best_rank = rec, rank
+        return best
+    except Exception:
+        return None
 
 
 def select_bearer(record: Optional[Dict[str, Any]], path: str) -> Optional[Dict[str, Any]]:

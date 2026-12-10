@@ -13,7 +13,7 @@ Safety: max 5s delay, detection only (id/whoami), no destructive commands.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
@@ -21,6 +21,7 @@ from dast.ai.coordinator import Coordinator
 from dast.payloads.loader import get_payloads
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send, scaled_delay_variant, serialize_time_probe, zero_delay_variant
+from dast.scanners import collaborator as collab_api
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -53,6 +54,72 @@ _SHELL_ERROR_RE = re.compile(
 )
 
 # Time-based blind threshold — server must respond >3s slower than baseline
+# Blind RCE proven by a callback. CLOSED allowlist — the
+# command is built here from these templates only (never operator/LLM text),
+# its sole effect is one HTTP request (or DNS lookup) to OUR collaborator with a per-payload
+# token: no pipe, no redirection, no download-and-execute, nothing written
+# (wget --spider fetches headers only). Every built payload still passes the
+# triage/payload_safety gate before it is sent.
+_OOB_WRAPPERS = (
+    ";{cmd};",        # unix sequence
+    "$({cmd})",       # unix command substitution
+    "`{cmd}`",        # unix backticks
+    "\n{cmd}\n",    # newline-separated (form fields, line-oriented shells)
+    "& {cmd} &",      # windows/unix separator
+)
+# curl in every wrapper; wget (images without curl) only in the two most
+# common unix contexts — 7 probes per param keeps the phase cheap.
+_OOB_COMMANDS = (
+    ("curl -s {url}", _OOB_WRAPPERS),
+    ("wget -q --spider {url}", _OOB_WRAPPERS[:2]),
+)
+# DNS-only callback (5c): only when the collaborator SEES DNS (interactsh) — the
+# local HTTP listener never would. Reaches targets whose HTTP egress is blocked
+# but whose resolver still recurses; the token is a label of the queried name.
+_OOB_DNS_COMMANDS = (
+    ("nslookup {dns_host}", _OOB_WRAPPERS[:2]),
+)
+_OOB_SETTLE_S = 2.0
+
+
+def build_oob_payloads(
+    host: str,
+    port: int,
+    issue_token: Callable[[], str],
+    url_for: Optional[Callable[[str], str]] = None,
+    dns_host_for: Optional[Callable[[str], str]] = None,
+) -> List[tuple]:
+    """(payload, token) pairs from the closed allowlist. Payloads the safety
+    gate flags are dropped (none should be — the gate is the backstop).
+
+    ``url_for(token)`` builds the callback URL (default ``http://host:port/token``);
+    ``dns_host_for(token)`` enables the nslookup templates with that hostname."""
+    from dast.triage.payload_safety import classify
+
+    def default_url(token: str) -> str:
+        return f"http://{host}:{port}/{token}"
+
+    build_url = url_for or default_url
+    out: List[tuple] = []
+    for template, wrappers in _OOB_COMMANDS:
+        for wrapper in wrappers:
+            token = issue_token()
+            cmd = template.format(url=build_url(token))
+            payload = wrapper.format(cmd=cmd)
+            if classify(payload, "cmdi").is_destructive:
+                continue
+            out.append((payload, token))
+    if dns_host_for is not None:
+        for template, wrappers in _OOB_DNS_COMMANDS:
+            for wrapper in wrappers:
+                token = issue_token()
+                payload = wrapper.format(cmd=template.format(dns_host=dns_host_for(token)))
+                if classify(payload, "cmdi").is_destructive:
+                    continue
+                out.append((payload, token))
+    return out
+
+
 _TIME_THRESHOLD_S = 3.0
 _SLEEP_DURATION = 4
 # Read timeout for time-based blind probes: the injected sleep stacks on ambient
@@ -66,6 +133,11 @@ _TIME_PROBE_TIMEOUT_S = 30.0
 _CONFIRM_SLEEP_DURATION = 2
 _CONFIRM_FLOOR_S = 1.2
 _SCALING_MARGIN_S = 1.0
+
+
+def _protocol_note(collaborator: "CollaboratorService", token: str) -> str:
+    protocols = collab_api.hit_protocols(collaborator, token)
+    return f" via {'/'.join(sorted(protocols))}" if protocols else ""
 
 
 class CmdiAgent(VulnAgent):
@@ -136,6 +208,16 @@ class CmdiAgent(VulnAgent):
             if finding:
                 return [finding]
 
+        oob_unconfirmed: Optional[AgentFinding] = None
+        if collaborator is not None:
+            finding = await self._probe_oob(
+                target, client, [p for p in probe_params if p.get("name")], collaborator)
+            if finding and finding.bypass_validation:
+                return [finding]
+            # DNS-only interaction (left to the validator): not proof on its own —
+            # the time-based phase still runs and wins if it confirms.
+            oob_unconfirmed = finding
+
         for param in probe_params:
             if not param.get("name"):
                 continue
@@ -145,7 +227,7 @@ class CmdiAgent(VulnAgent):
             if finding:
                 return [finding]
 
-        return findings
+        return [oob_unconfirmed] if oob_unconfirmed is not None else findings
 
     async def _probe_output(
         self,
@@ -179,6 +261,8 @@ class CmdiAgent(VulnAgent):
                           url=target.url, finding="Command Injection", source="agent")
                 return AgentFinding(
                     title="OS Command Injection — Output Reflected",
+                    proof_level=4,
+                    proof_step="command_output",
                     severity="critical",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -202,6 +286,8 @@ class CmdiAgent(VulnAgent):
                 raw_req, raw_resp = _fmt_http_pair(resp)
                 return AgentFinding(
                     title="OS Command Injection — Shell Error Disclosure",
+                    proof_level=2,
+                    proof_step="shell_error",
                     severity="high",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -251,6 +337,8 @@ class CmdiAgent(VulnAgent):
                           url=target.url, finding="Command Injection", source="agent")
                 return AgentFinding(
                     title="OS Command Injection — WAF Bypass",
+                    proof_level=4,
+                    proof_step="command_output",
                     severity="critical",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -308,6 +396,121 @@ class CmdiAgent(VulnAgent):
             locations=probe_common.LOCATIONS_CMDI, query_fallback=True,
             forward_payload=True,
         )
+
+    async def _probe_oob(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        params: List[dict],
+        collaborator: "CollaboratorService",
+    ) -> Optional[AgentFinding]:
+        """Blind RCE by callback: send every allowlisted OOB payload into every
+        param, settle ONCE for the endpoint, then check each payload's OWN token
+        (concurrent agents cannot attribute each other's callbacks). A token
+        hit = the command ran."""
+        import asyncio
+
+        def url_for(token: str) -> str:
+            return collab_api.callback_url(collaborator, token)
+
+        def dns_host_for(token: str) -> str:
+            return collab_api.callback_host(collaborator, token)
+
+        dns_capable = collab_api.supports(collaborator, "dns")
+
+        def proven(payload: str, token: str) -> bool:
+            # A hit is proof of execution only when it is more than a bare DNS
+            # lookup on a curl/wget payload (a resolver/WAF/log pipeline resolves
+            # hosts it merely sees). An nslookup payload's whole point IS the DNS
+            # lookup, so for it DNS alone counts. hit_protocols is None on the
+            # local listener (HTTP-only), so != {"dns"} and behaviour is unchanged.
+            return collaborator.was_hit(token) and (
+                "nslookup" in payload
+                or collab_api.hit_protocols(collaborator, token) != {"dns"})
+
+        sent: List[tuple] = []
+        for param in params:
+            for payload, token in build_oob_payloads(
+                    collaborator.host, collaborator.port, collaborator.issue_token,
+                    url_for=url_for, dns_host_for=dns_host_for if dns_capable else None):
+                resp = await self._send_probe(target, client, param, payload)
+                sent.append((param, payload, token, resp))
+                if proven(payload, token):
+                    break
+            if sent and proven(sent[-1][1], sent[-1][2]):
+                break
+        if not sent:
+            return None
+        if not any(proven(p, t) for _, p, t, _ in sent):
+            await asyncio.sleep(collab_api.settle_seconds(collaborator, _OOB_SETTLE_S))
+            await collab_api.sync(collaborator)
+        dns_only: Optional[tuple] = None
+        for param, payload, token, resp in sent:
+            if not collaborator.was_hit(token):
+                continue
+            if "nslookup" not in payload and \
+                    collab_api.hit_protocols(collaborator, token) == {"dns"}:
+                # A curl/wget payload whose callback host was only RESOLVED: no
+                # HTTP request arrived, so the command is not proven to have run
+                # (a URL scanner, WAF or log pipeline resolves hostnames it sees
+                # in input too — the same reason the SSRF agent does not confirm
+                # on DNS alone). Keep looking for a real callback; report this
+                # one unconfirmed if nothing stronger turns up.
+                dns_only = dns_only or (param, payload, token, resp)
+                continue
+            raw_req, raw_resp = _fmt_http_pair(resp) if resp is not None else ("", "")
+            log_event("cmdi", "finding",
+                      f"Blind command injection confirmed by OOB callback on {target.url}",
+                      url=target.url, finding="cmdi OOB", source="agent")
+            return AgentFinding(
+                title="OS Command Injection — Blind (OOB Callback)",
+                proof_level=4,
+                proof_step="oob_callback",
+                severity="critical",
+                cwe="CWE-78",
+                attack_type="cmdi",
+                evidence=(
+                    f"Parameter '{param['name']}' with payload {payload!r} made the server "
+                    f"call back to the collaborator with token {token!r}"
+                    f"{_protocol_note(collaborator, token)} — the injected command executed "
+                    f"(allowlisted callback only: one HTTP request or DNS lookup, nothing written)."
+                ),
+                confirmed=True,
+                payload=payload,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
+                extracted_data={"note": "command execution proven by token-scoped callback",
+                                "callback_token": token},
+            )
+        if dns_only is not None:
+            param, payload, token, resp = dns_only
+            raw_req, raw_resp = _fmt_http_pair(resp) if resp is not None else ("", "")
+            return AgentFinding(
+                title="External Service Interaction (DNS) — Possible Blind Command Injection",
+                proof_level=2,
+                proof_step="dns_lookup_only",
+                severity="medium",
+                cwe="CWE-78",
+                attack_type="cmdi",
+                evidence=(
+                    f"Parameter '{param['name']}' with payload {payload!r}: the collaborator "
+                    f"host for token {token!r} was resolved (DNS) but the HTTP request the "
+                    f"injected command would make never arrived — the server (or something in "
+                    f"front of it) looked the host up; command execution is not proven."
+                ),
+                payload=payload,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=False,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
+            )
+        return None
 
     async def _probe_time_based(
         self,
@@ -416,6 +619,8 @@ class CmdiAgent(VulnAgent):
                       url=target.url, finding="Blind CMDi", source="agent")
             return AgentFinding(
                 title="OS Command Injection — Time-Based Blind",
+                proof_level=3,
+                proof_step="time_scaling",
                 severity="critical",
                 cwe="CWE-78",
                 attack_type="cmdi",

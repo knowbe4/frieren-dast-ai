@@ -94,7 +94,7 @@ def _content_type(target: "CheckTarget") -> str:
 # ── Per-attack-type group selectors ────────────────────────────────────────
 
 def _lfi_groups(target: "CheckTarget", signal: str) -> List[str]:
-    groups = ["unix", "null_byte"]
+    groups = ["unix", "null_byte", "canaries"]
     if _has(_WINDOWS_RE, signal) or _has(_DOTNET_RE, signal):
         groups.append("windows")
     if _has(_PHP_RE, signal):

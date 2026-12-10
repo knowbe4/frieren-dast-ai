@@ -116,6 +116,7 @@ class FileReadAgent(VulnAgent):
     ) -> Optional[AgentFinding]:
         seed = get_filtered_payloads("lfi", target) or (
             get_payloads("lfi", "unix") + get_payloads("lfi", "null_byte")
+            + get_payloads("lfi", "canaries")
         )
         payloads_to_try = list(seed)
         tried: set = set()
@@ -170,6 +171,8 @@ class FileReadAgent(VulnAgent):
                     raw_request, raw_response = _fmt_http_pair(resp)
                     return AgentFinding(
                         title="Path Traversal / Local File Inclusion",
+                        proof_level=3,
+                        proof_step="canary_file",
                         severity="high",
                         cwe="CWE-22",
                         attack_type="lfi",
@@ -199,6 +202,8 @@ class FileReadAgent(VulnAgent):
                     raw_request, raw_response = _fmt_http_pair(baseline_resp)
                     return AgentFinding(
                         title="Path Traversal / Local File Inclusion",
+                        proof_level=3,
+                        proof_step="canary_file",
                         severity="high",
                         cwe="CWE-22",
                         attack_type="lfi",

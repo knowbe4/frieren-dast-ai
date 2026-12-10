@@ -38,12 +38,17 @@ def record_discovery_hit(store: "SessionStore", hit: dict, headers: dict, llm_at
     url = hit["url"]
     parsed = urlparse(url)
     host = parsed.hostname or ""
+    # Entries carry the netloc (host:port), like proxied traffic
+    # (SessionStore.new_entry): a bare hostname filed the discovered route under
+    # a different sitemap host and never deduplicated against real traffic on a
+    # non-default port. Suggestions keep the bare hostname.
+    entry_host = parsed.netloc or host
     path = hit["path"] or "/"
     method = hit.get("method", "GET")
 
     # ── synthetic sitemap entry (only if not already present) ──────────
     already = any(
-        e.host == host and e.path == path and e.method == method
+        e.host == entry_host and e.path == path and e.method == method
         for e in store.all_entries()
     )
     if not already:
@@ -52,7 +57,7 @@ def record_discovery_hit(store: "SessionStore", hit: dict, headers: dict, llm_at
             id=synthetic_id,
             method=method,
             url=url,
-            host=host,
+            host=entry_host,
             path=path,
             request_headers=dict(headers),
             request_body=None,

@@ -311,10 +311,14 @@ async def _run_agent_with_single_probe(probe: dict, target: CheckTarget, fake_se
 class TestBusinessLogicAgentMassAssignment:
     async def test_confirmed_without_llm(self):
         llm_spy = AsyncMock(side_effect=AssertionError("LLM must not run when the proof holds"))
+        state = {"profile": _BASELINE_PROFILE}
 
         async def fake_send(client, method, url, headers, body=None, **kw):
             if body and '"role"' in body:
+                state["profile"] = _ESCALATED_PROFILE  # a real, persisting write
                 return _http_resp(200, _ESCALATED_PROFILE)
+            if method == "GET":
+                return _http_resp(200, state["profile"])
             return _http_resp(200, _BASELINE_PROFILE)
 
         findings = await _run_agent_with_single_probe(_ma_probe(), _ma_target(), fake_send, llm_spy)
@@ -327,7 +331,64 @@ class TestBusinessLogicAgentMassAssignment:
         assert finding.severity == "high"
         assert finding.attack_type == "business_logic"
         assert 'role: "user" -> "admin"' in finding.evidence
+        assert "Persisted: re-read https://app.test/api/profile" in finding.evidence
         llm_spy.assert_not_awaited()
+
+    async def test_echo_without_persistence_held_for_review(self):
+        llm_spy = AsyncMock(side_effect=AssertionError("LLM must not run when the proof holds"))
+        gets: list = []
+
+        async def fake_send(client, method, url, headers, body=None, **kw):
+            if body and '"role"' in body:
+                return _http_resp(200, _ESCALATED_PROFILE)  # response claims admin...
+            if method == "GET":
+                gets.append((url, headers))
+                return _http_resp(200, _BASELINE_PROFILE)    # ...but the resource is unchanged
+            return _http_resp(200, _BASELINE_PROFILE)
+
+        findings = await _run_agent_with_single_probe(_ma_probe(), _ma_target(), fake_send, llm_spy)
+
+        (finding,) = findings
+        assert finding.bypass_validation is False and finding.confirmed is False
+        assert finding.needs_review is True
+        assert "echoed, not persisted" in finding.evidence
+        assert gets and "content-type" not in {k.lower() for k in gets[0][1]}
+
+    async def test_unreadable_resource_keeps_proof_and_says_so(self):
+        llm_spy = AsyncMock(side_effect=AssertionError("LLM must not run when the proof holds"))
+
+        async def fake_send(client, method, url, headers, body=None, **kw):
+            if body and '"role"' in body:
+                return _http_resp(200, _ESCALATED_PROFILE)
+            if method == "GET":
+                return _http_resp(405, "")
+            return _http_resp(200, _BASELINE_PROFILE)
+
+        findings = await _run_agent_with_single_probe(_ma_probe(), _ma_target(), fake_send, llm_spy)
+        (finding,) = findings
+        assert finding.bypass_validation is True
+        assert "Persistence not verified" in finding.evidence
+
+
+class TestPersistenceReadUrls:
+    def test_patch_rereads_same_url_and_location_first(self):
+        resp = _http_resp(200, _ESCALATED_PROFILE)
+        resp.headers = {"location": "/api/profile/7"}
+        from dast.agents.business_logic_agent import _persistence_read_urls
+        assert _persistence_read_urls(_ma_target(), resp, "role") == [
+            "https://app.test/api/profile/7", "https://app.test/api/profile"]
+
+    def test_post_uses_created_id_and_never_leaves_host(self):
+        from dast.agents.business_logic_agent import _persistence_read_urls
+        resp = _http_resp(201, json.dumps({"id": 42, "role": "admin"}))
+        resp.headers = {"location": "https://evil.test/x"}
+        assert _persistence_read_urls(_ma_target(method="POST"), resp, "role") == [
+            "https://app.test/api/profile/42"]
+
+    def test_post_without_id_has_no_read_url(self):
+        from dast.agents.business_logic_agent import _persistence_read_urls
+        resp = _http_resp(200, json.dumps({"ok": True, "role": "admin"}))
+        assert _persistence_read_urls(_ma_target(method="POST"), resp, "role") == []
 
     async def test_absent_field_confirmed_when_echo_control_not_reflected(self):
         llm_spy = AsyncMock(side_effect=AssertionError("LLM must not run when the proof holds"))

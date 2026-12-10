@@ -152,4 +152,4 @@ async def test_observer_sets_cswsh_focus_hint(monkeypatch):
         response_status=101, focus_attack_types=None,
     )
     await obs.WebsocketObserverPlugin().on_entry(entry, _Store())
-    assert entry.focus_attack_types == ["cswsh"]
+    assert entry.focus_attack_types[0] == "cswsh"  # ws_injection rides along (5a)

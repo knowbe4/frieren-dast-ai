@@ -164,6 +164,25 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             headers={"Content-Disposition": "attachment; filename=dast-ai-ca.crt"},
         )
 
+    @router.get("/api/proxy-env")
+    async def get_proxy_env(shell: str = "sh"):
+        """Env vars that route the operator's CLI tools through this proxy and
+        trust its CA (curl, requests/httpx, node, git, pip, aws)."""
+        from dast.proxy.proxy_env import proxy_env, render
+        if ctx.ca is None:
+            return JSONResponse({"error": "CA not available"}, status_code=404)
+        host = ctx.proxy_host if ctx.proxy_host not in ("0.0.0.0", "::") else "127.0.0.1"
+        try:
+            env = proxy_env(host, ctx.proxy_port, ca_cert_path=ctx.ca.ca_cert_path)
+        except FileNotFoundError as exc:
+            # Fixed message, detail only in the log: never echo the CA path back
+            # to the client (CodeQL py/stack-trace-exposure).
+            logger.warning("proxy-env: CA missing", error=str(exc))
+            return JSONResponse(
+                {"error": "CA certificate not found — start `dast-ai proxy` once to create it"},
+                status_code=404)
+        return {"env": env, "script": render(env, shell if shell in ("sh", "fish", "powershell") else "sh")}
+
     @router.post("/api/client-error")
     async def client_error(body: dict):
         from dast.utils.logger import get_logger
@@ -302,6 +321,39 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         """Full-text search over URL, headers and bodies of every history entry."""
         ids = await asyncio.to_thread(search_entries, store.all_entries(), q)
         return {"query": q, "ids": ids}
+
+    @router.get("/api/history/archive/search")
+    async def search_archive(q: str = "", host: str = "", run_id: str = "",
+                             status: Optional[int] = None, limit: int = 100):
+        """Full-text search across the durable archive — every run, not just
+        this process. Terms are matched literally (no FTS syntax)."""
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        settings = getattr(store, "_settings", None)
+        rows = await asyncio.to_thread(ts.search, q, host=host, run_id=run_id,
+                                       status=status, limit=limit)
+        if settings is not None:
+            rows = [r for r in rows if settings.is_in_scope(r["url"])]
+        return {"results": rows, "stats": ts.stats()}
+
+    @router.get("/api/history/archive/runs")
+    async def archive_runs():
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        return {"runs": await asyncio.to_thread(ts.runs), "stats": ts.stats()}
+
+    @router.get("/api/history/archive/{archive_id}")
+    async def archive_entry(archive_id: int):
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        rec = await asyncio.to_thread(ts.get, archive_id)
+        settings = getattr(store, "_settings", None)
+        if rec is None or (settings is not None and not settings.is_in_scope(rec["url"])):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return rec
 
     @router.post("/api/history/import/har")
     async def import_history_har(request: "Request"):

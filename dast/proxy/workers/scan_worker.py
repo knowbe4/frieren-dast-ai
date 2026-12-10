@@ -209,6 +209,15 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 except Exception as exc:
                     logger.warning("Active plugins failed", url=entry.url, error=str(exc))
 
+            # SSO keep-alive: refresh an OIDC access token that is about to
+            # expire before the adapter builds the target (the adapter swaps it in), and
+            # hand an expired SAML session to the re-login path.
+            try:
+                from dast.session.sso_keepalive import keep_sso_session_alive
+                await keep_sso_session_alive(runner._store, entry)
+            except Exception as exc:
+                logger.warning("SSO keep-alive failed", url=entry.url, error=str(exc))
+
             # Read the live listener port at build time: a runtime rebind can
             # move it after the worker started.
             target = _entry_to_check_target(entry, store=runner._store,
@@ -461,6 +470,10 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                         finding_dict["extracted_data"] = {
                             str(k): str(v)[:200] for k, v in extracted_data.items()
                         }
+                    proof_level = getattr(f, "proof_level", None)
+                    if isinstance(proof_level, int):
+                        finding_dict["proof_level"] = max(0, min(4, proof_level))
+                        finding_dict["proof_step"] = str(getattr(f, "proof_step", "") or "")[:40]
                     runner._store.add_finding(entry_id, finding_dict, "vulnerable")
                     log_event(
                         getattr(f, "attack_type", "agent"),

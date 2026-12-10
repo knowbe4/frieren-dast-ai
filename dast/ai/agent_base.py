@@ -76,6 +76,11 @@ class AgentFinding:
     # not merely detected. Rendered as concrete proof in the dashboard.
     extracted_data: Dict[str, str] = field(default_factory=dict)
     confidence: Optional[float] = None  # red-team final confidence (None = not validated)
+    # Proof ladder: the PoE level THIS oracle reached (0-4) and its
+    # name. Deterministic, set by the agent; derive_poe trusts it over the
+    # generic field-based inference (a URLDNS callback is PoE 2, not 3).
+    proof_level: Optional[int] = None
+    proof_step: str = ""
 
 
 class VulnAgent(ABC):

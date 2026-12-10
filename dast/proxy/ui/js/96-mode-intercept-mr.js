@@ -363,6 +363,17 @@ function showAddMrForm() {
   }
 }
 
+function onMrTypeChange() {
+  const hmac = document.getElementById('mr-type').value === 'hmac';
+  const box = document.getElementById('mr-hmac-fields');
+  if (box) box.style.display = hmac ? 'grid' : 'none';
+  const m = document.getElementById('mr-match');
+  const r = document.getElementById('mr-replace');
+  if (m) m.placeholder = hmac ? 'Signature header, e.g. X-Signature' : 'e.g. Authorization: .*';
+  if (r) r.placeholder = hmac ? 'Message: {method} {path} {query} {body} {header:X-Ts}' : 'e.g. Authorization: Bearer token123';
+  if (hmac) document.getElementById('mr-scope').value = 'request';
+}
+
 async function saveMrRule() {
   const rule = {
     enabled: true,
@@ -376,6 +387,13 @@ async function saveMrRule() {
   const u = document.getElementById('mr-url-regex');
   if (h && h.value.trim()) rule.host = h.value.trim();
   if (u && u.value.trim()) rule.url_regex = u.value.trim();
+  if (rule.type === 'hmac') {
+    rule.hmac_key = document.getElementById('mr-hmac-key').value;
+    rule.hmac_alg = document.getElementById('mr-hmac-alg').value;
+    rule.hmac_encoding = document.getElementById('mr-hmac-enc').value;
+    rule.hmac_prefix = document.getElementById('mr-hmac-prefix').value;
+    document.getElementById('mr-hmac-key').value = '';
+  }
   if (!rule.match && rule.type !== 'header') {
     showToast('Match regex is required for body/url rules'); return;
   }

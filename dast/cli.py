@@ -86,7 +86,7 @@ def scan(
     max_depth, max_pages, workers, delay_ms,
     iterations, confidence, output_dir, no_headless, attack_types,
 ):
-    """Fully automated scan: crawl then attack."""
+    """[legacy] Fully automated scan: crawl then attack. Prefer `dast-ai proxy`."""
     enabled = _parse_attack_types(attack_types)
 
     config = ScanConfig(
@@ -162,7 +162,7 @@ def browse(
     auth_url, username, password,
 ):
     """
-    Open a real browser for manual navigation.
+    [legacy] Open a real browser for manual navigation. Prefer `dast-ai proxy`.
 
     Browse the application normally — log in, click around, trigger API calls.
     Every request and response within scope is silently recorded.
@@ -283,7 +283,7 @@ def attack(
     confidence, output_dir, attack_types, auth_url, username, password,
 ):
     """
-    Attack endpoints from a previously saved browse session.
+    [legacy] Attack endpoints from a previously saved browse session. Prefer `dast-ai proxy`.
 
     Loads the session JSON file saved by 'browse', then runs the AI
     attack engine (payload generation + feedback loop) against every
@@ -601,7 +601,7 @@ def verify(
     status, workers, iterations, confidence, output_dir, dry_run,
 ):
     """
-    Dynamically verify findings from an orchestrator-ai report.
+    [legacy] Dynamically verify findings from an orchestrator-ai report.
 
     FINDINGS_FILE is a scanner-findings_*.json or security-report_*.md produced
     by the orchestrator-ai pipeline.
@@ -826,6 +826,96 @@ def proxy(
 # ---------------------------------------------------------------------------
 # mcp — expose the shared tool layer over the Model Context Protocol (stdio)
 # ---------------------------------------------------------------------------
+
+@main.group()
+def schedule():
+    """Recurring autonomous runs, fired by a running `dast-ai proxy`."""
+
+
+@schedule.command("list")
+def schedule_list():
+    """List schedules with last/next run."""
+    import datetime as _dt
+    from dast.proxy.scheduler import ScheduleBook
+
+    def _fmt(ts):
+        return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
+
+    rows = ScheduleBook().listing()
+    if not rows:
+        click.echo("No schedules.")
+        return
+    for r in rows:
+        state = "on " if r.get("enabled", True) else "off"
+        err = f"  error: {r['last_error']}" if r.get("last_error") else ""
+        click.echo(f"[{state}] {r['id']}  {r['name']}  every {r['every_minutes']}m  "
+                   f"last {_fmt(r.get('last_run_at'))}  next {_fmt(r.get('next_run_at'))}{err}")
+
+
+@schedule.command("add")
+@click.option("--name", required=True, help="Unique schedule name")
+@click.option("--every", "every_minutes", type=int, required=True, help="Interval in minutes (>= 5)")
+@click.option("--run-json", required=True,
+              help='Autonomous-run body, same as POST /api/copilot/autonomous, e.g. '
+                   '\'{"objective": "...", "focus_hosts": ["app.test"], "profile_slug": "admin"}\'')
+@click.option("--disabled", is_flag=True, default=False, help="Create it disabled")
+def schedule_add(name, every_minutes, run_json, disabled):
+    """Add a recurring autonomous run."""
+    import json as _json
+    from dast.proxy.scheduler import ScheduleBook
+    try:
+        run = _json.loads(run_json)
+    except ValueError as exc:
+        raise click.ClickException(f"--run-json is not valid JSON: {exc}") from exc
+    if not isinstance(run, dict):
+        raise click.ClickException("--run-json must be a JSON object")
+    try:
+        sched = ScheduleBook().add(name, every_minutes, run, enabled=not disabled)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Added {sched['id']} ({sched['name']}), every {sched['every_minutes']}m.")
+
+
+@schedule.command("remove")
+@click.argument("key")
+def schedule_remove(key):
+    """Remove a schedule by id or name."""
+    from dast.proxy.scheduler import ScheduleBook
+    if not ScheduleBook().remove(key):
+        raise click.ClickException(f"no schedule {key!r}")
+    click.echo(f"Removed {key}.")
+
+
+@schedule.command("enable")
+@click.argument("key")
+@click.option("--off", is_flag=True, default=False, help="Disable instead")
+def schedule_enable(key, off):
+    """Enable (or --off disable) a schedule."""
+    from dast.proxy.scheduler import ScheduleBook
+    if not ScheduleBook().set_enabled(key, not off):
+        raise click.ClickException(f"no schedule {key!r}")
+    click.echo(f"{'Disabled' if off else 'Enabled'} {key}.")
+
+
+@main.command("proxy-env")
+@click.option("--proxy-port", default=8080, show_default=True, help="Port of the running Frieren proxy")
+@click.option("--proxy-host", default="127.0.0.1", show_default=True, help="Host of the running Frieren proxy")
+@click.option("--shell", "shell_name", type=click.Choice(["sh", "fish", "powershell"]), default="sh",
+              show_default=True, help="Output syntax")
+def proxy_env_cmd(proxy_port, proxy_host, shell_name):
+    """
+    Print env vars that route your CLI tools through Frieren and trust its CA.
+
+    Covers curl, Python requests/httpx, Node, git, pip and the AWS CLI in one go
+    (each reads a different CA variable). Usage: eval "$(dast-ai proxy-env)".
+    """
+    from dast.proxy.proxy_env import proxy_env, render
+    try:
+        env = proxy_env(proxy_host, proxy_port)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(render(env, shell_name))
+
 
 @main.command()
 @click.option("--proxy-port", default=8080, show_default=True, help="Proxy port of the running Frieren instance")

@@ -674,8 +674,13 @@ async def _send_canary_payload(
         headers = _inject_header(target.headers or {}, param["name"], payload)
         return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
     if loc == "cookie":
+        from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+        if is_control_cookie(target.url, param["name"]):
+            return None
         headers = _inject_cookie(target.headers or {}, param["name"], payload)
-        return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+        resp = await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+        observe_cookie_probe(target.url, param["name"], payload, resp)
+        return resp
     if loc.startswith("multipart_") and getattr(target, "raw_body", None) is not None:
         # The adapter records the kind in ``location`` and the part name in
         # ``name``; ``_inject_multipart`` wants the combined
@@ -851,8 +856,9 @@ async def _run_blind_canary_probe(
                     and probe_ms >= _BLIND_TIME_MIN_PROBE_MS)
 
         if attack_type in ("ssrf", "xxe") and collaborator is not None:
+            from dast.scanners import collaborator as collab_api
             token = collaborator.issue_token()
-            collab_url = f"http://{collaborator.host}:{collaborator.port}/{token}"
+            collab_url = collab_api.callback_url(collaborator, token)
             if attack_type == "ssrf":
                 payload = collab_url
             else:
@@ -864,7 +870,9 @@ async def _run_blind_canary_probe(
             if resp is None:
                 return False
             import asyncio as _asyncio_canary
-            await _asyncio_canary.sleep(_BLIND_OOB_SETTLE_SECONDS)
+            await _asyncio_canary.sleep(
+                collab_api.settle_seconds(collaborator, _BLIND_OOB_SETTLE_SECONDS))
+            await collab_api.sync(collaborator)
             return bool(collaborator.was_hit(token))
 
         return False
@@ -899,6 +907,65 @@ def _waf_suppressed_attack_types(host_intel: Optional[object]) -> List[str]:
         at for at, count in counts.items()
         if count >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective
     )
+
+
+def _audit_verdict(finding: "AgentFinding", target: "CheckTarget", confidence: float,
+                   verdict: str, reason: str) -> None:
+    """Structured record of a candidate the validator did not confirm (9b).
+    Audit only — never changes the verdict; best-effort, never fails a scan."""
+    try:
+        from dast.ai.validator_audit import audit
+        audit.record(
+            url=getattr(finding, "url", "") or getattr(target, "url", ""),
+            method=getattr(target, "method", ""),
+            attack_type=getattr(finding, "attack_type", ""),
+            title=getattr(finding, "title", ""),
+            confidence=confidence or 0.0,
+            verdict=verdict,
+            reason=reason,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("validator audit record failed", error=str(exc))
+
+
+# Planner prompt budget for the parameter listing. The planner used to see only
+# the first 10 params, so with an LLM in the loop the 11th onward could never be
+# picked out as interesting. Budget by characters instead of item count: names
+# with values while the detailed budget lasts, then bare names, then a count.
+_PLANNER_PARAMS_DETAILED_CHARS = 1200
+_PLANNER_PARAMS_TOTAL_CHARS = 2400
+_PLANNER_PARAM_VALUE_CHARS = 60
+
+
+def _sessions_distinct(sessions) -> bool:
+    """Two saved sessions that carry the same identity (one login
+    saved twice) make every cross-account replay a self-replay — skip the
+    cross-session agents instead of spending the endpoint budget on noise."""
+    try:
+        from dast.session.session_diff import any_distinct_pair
+        return any_distinct_pair(list(sessions))
+    except Exception as exc:  # noqa: BLE001 — never lose coverage to a diff bug
+        logger.debug("session diff failed; assuming distinct", error=str(exc))
+        return True
+
+
+def _planner_param_listing(params: List[dict]) -> str:
+    parts: List[str] = []
+    used = 0
+    for i, p in enumerate(params):
+        name = str(p.get("name", ""))
+        val = str(p.get("value", ""))[:_PLANNER_PARAM_VALUE_CHARS]
+        detailed = f"{name}={val!r}" if val else name
+        if used + len(detailed) + 2 <= _PLANNER_PARAMS_DETAILED_CHARS:
+            part = detailed
+        elif used + len(name) + 2 <= _PLANNER_PARAMS_TOTAL_CHARS:
+            part = name
+        else:
+            parts.append(f"(+{len(params) - i} more params not shown)")
+            break
+        parts.append(part)
+        used += len(part) + 2
+    return ", ".join(parts) or "(none)"
 
 
 def _select_attack_types_for_params(
@@ -1044,7 +1111,8 @@ def _select_attack_types_for_params(
     # Cross-session IDOR needs TWO named sessions to replay between — the agent
     # hard-gates on the same prerequisite; adding it when the prerequisite exists
     # lights up the cross-tenant coverage dimension deterministically.
-    if len(getattr(target, "named_sessions", None) or []) >= 2:
+    _sessions = getattr(target, "named_sessions", None) or []
+    if len(_sessions) >= 2 and _sessions_distinct(_sessions):
         candidate_types.add("cross_session_idor")
         # bfla (4-B): admin-looking surfaces replayed with the other session —
         # GET/HEAD only (the agent hard-gates; state-changing methods never sent).
@@ -1121,9 +1189,25 @@ def _select_attack_types_for_params(
 
     # Filter by host intelligence
     result = []
-    for at in candidate_types:
+    _retest = getattr(host_intel, "allow_suppressed_retest", None) if host_intel else None
+    from urllib.parse import urlparse as _up
+    _path = _up(target.url).path or "/"
+    for at in sorted(candidate_types):
         if at in ineffective and at not in effective:
-            continue  # consistently failed, no new signal — skip
+            # Param-scoped: a param this type never saw on the host is a new
+            # test, not a repeat of the failures that suppressed it.
+            _untested = getattr(host_intel, "has_untested_params", None)
+            if callable(_untested) and _untested(
+                    at, [p.get("name", "") for p in (target.params or [])
+                         if p.get("location") not in ("header", "cookie")]):
+                result.append(at)
+                continue
+            # Consistently failed, no new signal — skip, unless the periodic
+            # re-test is due (a suppressed type can never clear itself otherwise).
+            if callable(_retest) and _retest(at, _path):
+                logger.info("Re-testing suppressed attack type %s on %s", at, _path)
+                result.append(at)
+            continue
         if waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective:
             continue  # WAF blocks everything for this type — escalated in _run_inner
         result.append(at)
@@ -1948,6 +2032,8 @@ class Coordinator:
                         if isinstance(result, BaseException):
                             logger.warning("Validation error — finding NOT confirmed",
                                            title=finding.title, error=str(result))
+                            _audit_verdict(finding, target, 0.0, "error",
+                                           f"Validation error: {result}")
                             continue
                         if result:
                             confirmed.append(finding)
@@ -2010,6 +2096,7 @@ class Coordinator:
                                 found=False,
                                 operation=_operation,
                                 auth_headers=target.headers,
+                                params=[p.get("name", "") for p in (target.params or [])],
                             )
 
                     # Collect observations the agent recorded during its run
@@ -2217,6 +2304,8 @@ class Coordinator:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Replan validation error — not confirmed",
                                    title=finding.title, error=str(exc))
+                    _audit_verdict(finding, target, 0.0, "error",
+                                   f"Validation error: {exc}")
                     continue
                 if ok and finding.title not in confirmed_titles:
                     confirmed.append(finding)
@@ -2571,12 +2660,7 @@ class Coordinator:
     ) -> tuple[List[str], str, bool]:
         available = ", ".join(cls._registry.keys())
 
-        # Show param names AND values (truncated) so the LLM has richer signal
-        param_parts = []
-        for p in (target.params or [])[:10]:
-            val = str(p.get("value", ""))[:60]
-            param_parts.append(f"{p['name']}={val!r}" if val else p["name"])
-        param_names = ", ".join(param_parts) or "(none)"
+        param_names = _planner_param_listing(target.params or [])
 
         # Hints below are derived from analysis of the target application, so they
         # are untrusted-adjacent — fence them so injected instructions in a crawled
@@ -2753,4 +2837,9 @@ class Coordinator:
             logger.warning("Finding rejected by validator", title=finding.title,
                            attack_type=finding.attack_type, confidence=confidence,
                            reason=(reasoning or "")[:300])
+            _audit_verdict(
+                finding, target, confidence,
+                "held_for_review" if getattr(finding, "needs_review", False) else "rejected",
+                reasoning or "",
+            )
         return confirmed

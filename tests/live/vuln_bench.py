@@ -48,6 +48,10 @@ class EndpointResult:
     path: str
     expected: Set[str]
     found: Set[str] = field(default_factory=set)
+    # Proof regression gate. ``min_poe`` (spec, per endpoint) is the
+    # PoE every TP here must reach; ``poe`` is the best level observed per class.
+    min_poe: int = 0
+    poe: Dict[str, int] = field(default_factory=dict)
 
     @property
     def true_positives(self) -> Set[str]:
@@ -57,6 +61,10 @@ class EndpointResult:
     def false_negatives(self) -> Set[str]:
         return self.expected - self.found
 
+    @property
+    def poe_shortfalls(self) -> Set[str]:
+        return {a for a in self.true_positives if self.poe.get(a, 0) < self.min_poe}
+
 
 @dataclass
 class BenchReport:
@@ -64,6 +72,9 @@ class BenchReport:
     endpoints: List[EndpointResult] = field(default_factory=list)
     false_positives: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
     held_for_review: List[Tuple[str, str]] = field(default_factory=list)  # (path, attack_type)
+    # Routes the passive pipeline must have discovered (spec
+    # ``expect_discovered_routes``) that never showed up in the history.
+    missing_routes: List[str] = field(default_factory=list)
 
     @property
     def total_tp(self) -> int:
@@ -80,6 +91,10 @@ class BenchReport:
     @property
     def total_held_for_review(self) -> int:
         return len(self.held_for_review)
+
+    @property
+    def total_poe_shortfall(self) -> int:
+        return sum(len(e.poe_shortfalls) for e in self.endpoints)
 
     @property
     def recall(self) -> float:
@@ -177,6 +192,52 @@ class ProxyBench:
             logger.info("Bench: no authentication configured")
         else:
             raise ValueError(f"Unknown auth type: {auth.get('type')!r}")
+        self._register_secondary_auth(client)
+
+    def _juiceshop_token(self, client: httpx.Client, email: str, password: str) -> str:
+        resp = client.post(f"{self.base_url}/rest/user/login",
+                           json={"email": email, "password": password})
+        resp.raise_for_status()
+        return resp.json()["authentication"]["token"]
+
+    def _register_secondary_auth(self, client: httpx.Client) -> None:
+        """Multi-account. ``target.secondary_auth`` logs in a second
+        account and registers BOTH identities as named sessions over HTTP
+        (POST /api/named-sessions, no browser) so the cross-account agents
+        (cross_session_idor, bfla, authz_ladder) have a second identity."""
+        secondary = self.spec["target"].get("secondary_auth")
+        if not secondary:
+            return
+        primary = self.spec["target"].get("auth", {})
+        if secondary.get("type") != "juiceshop" or primary.get("type") != "juiceshop":
+            raise ValueError("secondary_auth is implemented for juiceshop targets only")
+        token_b = self._juiceshop_token(client, secondary["email"], secondary["password"])
+        for name, role, headers in (
+            (primary.get("name", "primary"), primary.get("role", "admin"), self._auth_headers),
+            (secondary.get("name", "secondary"), secondary.get("role", "customer"),
+             {"authorization": f"Bearer {token_b}"}),
+        ):
+            httpx.post(f"{self.dashboard}/api/named-sessions",
+                       json={"name": name, "role": role, "auth_headers": dict(headers), "replace": True},
+                       timeout=10).raise_for_status()
+        logger.info("Bench: named sessions registered",
+                    primary=primary.get("name", "primary"), secondary=secondary.get("name", "secondary"))
+
+    def _fetch_passive_assets(self, client: httpx.Client) -> None:
+        """Load static assets (JS bundles) through the proxy so the
+        passive extractors see them. Not scanned, not scored."""
+        for path in self.spec.get("passive_assets", []) or []:
+            try:
+                client.get(f"{self.base_url}{path}")
+            except httpx.HTTPError as exc:
+                logger.warning("Bench: passive asset fetch failed", path=path, error=str(exc))
+
+    def _missing_discovered_routes(self) -> List[str]:
+        expected = [str(r) for r in (self.spec.get("expect_discovered_routes") or [])]
+        if not expected:
+            return []
+        seen = {str(e.get("path", "")) for e in self._scoped_entries()}
+        return [r for r in expected if r not in seen]
 
     def _authenticate_juiceshop(self, client: httpx.Client, auth: dict) -> None:
         """Log in through the proxy and keep the JWT for authenticated endpoints."""
@@ -333,7 +394,11 @@ class ProxyBench:
     # ── scoring ──────────────────────────────────────────────────────────────
 
     def _collect_findings(self) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
-        """Return (confirmed_by_path, review_by_path) for scoped active findings."""
+        """Return (confirmed_by_path, review_by_path) for scoped active findings.
+        Side effect: ``self.poe_by_path`` = best PoE per (path, attack)."""
+        from dast.report.poc import derive_poe
+
+        self.poe_by_path: Dict[str, Dict[str, int]] = {}
         ignore = set(self.spec.get("ignore_attack_types", []))
         findings = httpx.get(f"{self.dashboard}/api/findings", timeout=10).json()
         scope = self.spec.get("scope", {})
@@ -351,6 +416,13 @@ class ProxyBench:
                 review_by_path.setdefault(path, set()).add(attack)
             elif f.get("confirmed"):
                 confirmed_by_path.setdefault(path, set()).add(attack)
+                best = self.poe_by_path.setdefault(path, {})
+                # The flattened row drops proof_level/extracted_data; the server
+                # computed ``poe`` on the full finding — prefer it.
+                poe = f.get("poe")
+                if not isinstance(poe, int) or isinstance(poe, bool):
+                    poe = derive_poe(f)
+                best[attack] = max(best.get(attack, 0), poe)
         return confirmed_by_path, review_by_path
 
     def _collect_confirmed(self) -> Dict[str, Set[str]]:
@@ -370,7 +442,9 @@ class ProxyBench:
             expected_by_path.setdefault(ep["path"], set()).update(expected)
             found_here = confirmed_by_path.get(ep["path"], set())
             report.endpoints.append(
-                EndpointResult(path=ep["path"], expected=expected, found=found_here & expected)
+                EndpointResult(path=ep["path"], expected=expected, found=found_here & expected,
+                               min_poe=int(ep.get("min_poe", 0) or 0),
+                               poe=dict(getattr(self, "poe_by_path", {}).get(ep["path"], {})))
             )
 
         # False positives: on explicitly listed endpoints (including safe
@@ -388,6 +462,7 @@ class ProxyBench:
         for path, attacks in sorted(review_by_path.items()):
             for attack in sorted(attacks):
                 report.held_for_review.append((path, attack))
+        report.missing_routes = self._missing_discovered_routes()
         return report
 
     # ── orchestration ─────────────────────────────────────────────────────────
@@ -397,6 +472,7 @@ class ProxyBench:
         pre_existing_ids = self._scoped_entry_ids()
         with self._client() as client:
             self._authenticate(client)
+            self._fetch_passive_assets(client)
             self._drive_endpoints(client)
         # Give the proxy a moment to persist intercepted entries.
         time.sleep(1)
@@ -418,15 +494,22 @@ def _print_report(report: BenchReport) -> None:
     for ep in report.endpoints:
         for attack in sorted(ep.expected):
             mark = "TP " if attack in ep.true_positives else "FN!"
-            print(f"  [{mark}] {attack:<8} {ep.path}")
+            poe = ""
+            if attack in ep.true_positives:
+                poe = f"  PoE={ep.poe.get(attack, 0)}" + (f" (min {ep.min_poe})" if ep.min_poe else "")
+                if attack in ep.poe_shortfalls:
+                    mark = "PoE!"
+            print(f"  [{mark}] {attack:<8} {ep.path}{poe}")
     for path, attack in report.false_positives:
         print(f"  [FP!] {attack:<8} {path}")
     for path, attack in report.held_for_review:
         print(f"  [REV] {attack:<8} {path}")
+    for route in report.missing_routes:
+        print(f"  [ROUTE!] not discovered: {route}")
     print("-" * 68)
     print(
         f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}"
-        f"  REV={report.total_held_for_review}"
+        f"  REV={report.total_held_for_review}  PoE_SHORT={report.total_poe_shortfall}"
     )
     print(f"  recall={report.recall:.0%}  precision={report.precision:.0%}")
     print("=" * 68 + "\n")
@@ -441,6 +524,8 @@ def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bo
         "total_fn": report.total_fn,
         "total_fp": report.total_fp,
         "total_held_for_review": report.total_held_for_review,
+        "total_poe_shortfall": report.total_poe_shortfall,
+        "missing_routes": list(report.missing_routes),
         "recall": round(report.recall, 4),
         "precision": round(report.precision, 4),
         "endpoints": [
@@ -450,6 +535,9 @@ def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bo
                 "found": sorted(ep.found),
                 "true_positives": sorted(ep.true_positives),
                 "false_negatives": sorted(ep.false_negatives),
+                "min_poe": ep.min_poe,
+                "poe": dict(sorted(ep.poe.items())),
+                "poe_shortfalls": sorted(ep.poe_shortfalls),
             }
             for ep in report.endpoints
         ],
@@ -515,6 +603,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if report.recall < args.min_recall:
         print(f"FAIL: recall {report.recall:.0%} < required {args.min_recall:.0%}", file=sys.stderr)
+        return 1
+    if report.missing_routes:
+        print(f"FAIL: {len(report.missing_routes)} expected route(s) not discovered", file=sys.stderr)
+        return 1
+    if report.total_poe_shortfall:
+        print(f"FAIL: {report.total_poe_shortfall} TP(s) below their spec min_poe", file=sys.stderr)
         return 1
     return 0
 

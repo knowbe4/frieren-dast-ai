@@ -1057,6 +1057,51 @@ def _deterministic_mass_assignment_proof(
     return None
 
 
+def _persistence_read_urls(target: "CheckTarget", probe_resp: "httpx.Response",
+                           field_path: str) -> List[str]:
+    """Where to re-read the mutated resource, most specific first:
+    the probe's Location header, the same URL for PUT/PATCH, or URL/<id> when a
+    POST response names the created entity's id. Never anything off-host."""
+    from urllib.parse import urljoin, urlparse
+
+    base = target.url.split("?", 1)[0]
+    host = urlparse(target.url).netloc
+    urls: List[str] = []
+    location = (probe_resp.headers.get("location") or "").strip()
+    if location:
+        loc = urljoin(target.url, location)
+        if urlparse(loc).netloc == host:
+            urls.append(loc)
+    method = (target.method or "").upper()
+    if method in ("PUT", "PATCH"):
+        urls.append(target.url)
+    elif method == "POST":
+        doc = _parse_json_document(probe_resp.text)
+        path = tuple(field_path.split("."))
+        container, _ = _lookup_field(doc, path) if isinstance(doc, dict) else (None, None)
+        for holder in (container, doc):
+            if isinstance(holder, dict):
+                ident = holder.get("id")
+                if isinstance(ident, (int, str)) and str(ident) and "/" not in str(ident):
+                    urls.append(f"{base.rstrip('/')}/{ident}")
+                    break
+    seen: set = set()
+    return [u for u in urls if not (u in seen or seen.add(u))]
+
+
+def _persisted_value(read_text: str, field_path: str) -> Any:
+    """The field's value in a re-read resource, _ABSENT when the document has no
+    such field, None when the body is not a JSON object."""
+    doc = _parse_json_document(read_text)
+    if not isinstance(doc, dict):
+        return None
+    for path in _candidate_field_paths(field_path):
+        _, value = _lookup_field(doc, path)
+        if value is not _ABSENT:
+            return value
+    return _ABSENT
+
+
 def _echo_control_reflected(control_status: Optional[int], control_text: str, marker: str) -> bool:
     """
     Interpret the echo-control probe (an inert unknown field with a unique marker).
@@ -1255,14 +1300,38 @@ class BusinessLogicAgent(VulnAgent):
                     )
                     proof = None
             if proof is not None:
-                logger.info(
-                    "BusinessLogic deterministic mass assignment confirmed",
-                    url=target.url, method=target.method,
-                    field=proof.field_path, change=proof.evidence,
-                )
-                findings.append(_mass_assignment_finding(
+                persisted, read_url = await self._verify_persistence(
+                    target, client, probe, probe_resp, proof)
+                finding = _mass_assignment_finding(
                     proof, probe, target, baseline_resp, probe_resp,
-                ))
+                )
+                if persisted is False:
+                    # The response showed the value but a re-read of the
+                    # resource does not: an echo of the request, not a write.
+                    # Never auto-confirm — hold for a human.
+                    finding.confirmed = False
+                    finding.bypass_validation = False
+                    finding.needs_review = True
+                    finding.evidence += (f" Re-read {read_url} does NOT show the injected value"
+                                         f" — echoed, not persisted.")
+                    logger.info("BusinessLogic mass assignment not persisted — held for review",
+                                url=target.url, field=proof.field_path, read_url=read_url)
+                elif persisted is True:
+                    finding.evidence += f" Persisted: re-read {read_url} shows {proof.new_value}."
+                    finding.reasoning += f" Persistence confirmed by re-reading {read_url}."
+                    logger.info(
+                        "BusinessLogic deterministic mass assignment confirmed (persisted)",
+                        url=target.url, method=target.method,
+                        field=proof.field_path, change=proof.evidence, read_url=read_url,
+                    )
+                else:
+                    finding.evidence += " Persistence not verified (no readable resource URL)."
+                    logger.info(
+                        "BusinessLogic deterministic mass assignment confirmed",
+                        url=target.url, method=target.method,
+                        field=proof.field_path, change=proof.evidence,
+                    )
+                findings.append(finding)
                 continue
 
             confirmed, title, severity, reasoning = await _llm_evaluate(
@@ -1300,6 +1369,30 @@ class BusinessLogicAgent(VulnAgent):
             ))
 
         return findings
+
+    async def _verify_persistence(self, target, client, probe, probe_resp,
+                                  proof: MassAssignmentProof) -> Tuple[Optional[bool], str]:
+        """Re-GET the mutated resource. Returns (True, url) when the
+        injected value persisted, (False, url) when a readable representation of
+        the resource does not carry it, (None, "") when nothing could be read."""
+        injected = _normalize_json_value(_coerce_probe_value(str(probe.get("probe_value", ""))))
+        read_headers = {k: v for k, v in (target.headers or {}).items()
+                        if k.lower() not in ("content-type", "content-length")}
+        for url in _persistence_read_urls(target, probe_resp, proof.field_path):
+            try:
+                resp = await _send(client, "GET", url, read_headers, None, source="agent")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("mass-assignment re-read failed", url=url, error=str(exc))
+                continue
+            if resp is None or not (200 <= resp.status_code < 300):
+                continue
+            value = _persisted_value(resp.text, proof.field_path)
+            if value is None:
+                continue  # not a JSON object — not a resource representation
+            if value is _ABSENT:
+                continue  # the read view may not expose the field: inconclusive
+            return (_normalize_json_value(value) == injected), url
+        return None, ""
 
     async def _endpoint_reflects_unknown_fields(
         self,

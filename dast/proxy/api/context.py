@@ -170,6 +170,13 @@ class DashboardContext:
         _ng.set_profile(str(self._scan_cfg.get("noise_profile", "off")))
         _ng.set_user_agent(str(self._scan_cfg.get("noise_user_agent", "")))
 
+        # OOB collaborator backend (5c): "local" unless the scan config says
+        # otherwise — interactsh is never enabled implicitly.
+        from dast.scanners import oob_backend as _oob
+        _oob.configure(str(self._scan_cfg.get("oob_backend", "local") or "local"),
+                       server_url=str(self._scan_cfg.get("interactsh_server_url", "") or ""),
+                       auth_token=str(self._scan_cfg.get("interactsh_token", "") or ""))
+
     async def broadcast(self, entry) -> None:
         import json
         await send_to_all(self.ws_clients, json.dumps(entry.to_dict()))

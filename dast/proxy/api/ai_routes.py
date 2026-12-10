@@ -87,6 +87,29 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         from dast.ai.coordinator import _activity_log
         return {"events": list(_activity_log)}
 
+    @router.get("/api/ai/validator-verdicts")
+    async def get_validator_verdicts(
+        host: str = "", attack_type: str = "", verdict: str = "", limit: int = 100,
+    ):
+        """Candidates the red-team validator did NOT confirm (9b audit trail):
+        lets the operator tell a well-rejected FP from a dropped real finding."""
+        from dast.ai.validator_audit import audit
+        settings = getattr(store, "_settings", None)
+        records = [
+            r for r in audit.list(
+                host=host or None, attack_type=attack_type or None,
+                verdict=verdict or None, limit=max(1, min(limit, 500)),
+            )
+            if settings is None or not r["url"] or settings.is_in_scope(r["url"])
+        ]
+        return {"verdicts": records, "counts": audit.counts()}
+
+    @router.post("/api/ai/validator-verdicts/clear")
+    async def clear_validator_verdicts():
+        from dast.ai.validator_audit import audit
+        audit.clear()
+        return {"ok": True}
+
     @router.get("/api/logs")
     async def get_system_logs():
         from dast.proxy.plugin_manager import _event_log

@@ -147,6 +147,76 @@ def _install_bundled_presets() -> None:
             path.write_text(json.dumps(data, indent=2))
 
 
+# "hmac" rules re-sign a request AFTER the other rules (and the
+# operator's tampering) changed it — apps that verify an HMAC over the body
+# otherwise reject every modified request, and the test proves nothing.
+_HMAC_ALGS = ("sha256", "sha1", "sha512")
+_HMAC_ENCODINGS = ("hex", "base64")
+_HMAC_HEADER_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")
+_HMAC_PLACEHOLDER_RE = re.compile(r"\{(method|path|query|body|header:[A-Za-z0-9_-]{1,128})\}")
+HMAC_KEY_MASK = "********"
+
+
+def _hmac_message(template: str, method: str, url: str, headers: dict,
+                  body: Optional[bytes]) -> bytes:
+    """Render the signed message. Placeholders: {method} {path} {query} {body}
+    {header:NAME}; anything else is literal (e.g. a newline separator)."""
+    from urllib.parse import urlparse as _up
+
+    parsed = _up(url)
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    body_text = (body or b"").decode("utf-8", errors="surrogateescape")
+
+    def _value(m: "re.Match") -> str:
+        name = m.group(1)
+        if name == "method":
+            return (method or "").upper()
+        if name == "path":
+            return parsed.path or "/"
+        if name == "query":
+            return parsed.query or ""
+        if name == "body":
+            return body_text
+        return lowered.get(name.split(":", 1)[1].lower(), "")
+
+    return _HMAC_PLACEHOLDER_RE.sub(_value, template).encode("utf-8", errors="surrogateescape")
+
+
+def compute_hmac_header(rule: dict, method: str, url: str, headers: dict,
+                        body: Optional[bytes]) -> str:
+    import base64
+    import hashlib
+    import hmac as _hmac
+
+    digest = _hmac.new(
+        str(rule.get("hmac_key", "")).encode("utf-8"),
+        _hmac_message(rule.get("replace") or "{body}", method, url, headers, body),
+        getattr(hashlib, rule.get("hmac_alg") or "sha256"),
+    ).digest()
+    encoded = (base64.b64encode(digest).decode("ascii")
+               if rule.get("hmac_encoding") == "base64" else digest.hex())
+    return f"{rule.get('hmac_prefix', '')}{encoded}"
+
+
+def _apply_hmac_rule(rule: dict, method: str, url: str, headers: dict,
+                     body: Optional[bytes]) -> Tuple[dict, bool]:
+    """Set header ``rule['match']`` to the HMAC of the rendered message."""
+    header = rule.get("match", "")
+    value = compute_hmac_header(rule, method, url, headers, body)
+    new_headers = {k: v for k, v in headers.items() if str(k).lower() != header.lower()}
+    old = next((v for k, v in headers.items() if str(k).lower() == header.lower()), None)
+    new_headers[header.lower()] = value
+    return new_headers, old != value
+
+
+def masked_rule(rule: dict) -> dict:
+    """The rule as the API shows it: an hmac key is never echoed back."""
+    out = dict(rule)
+    if out.get("hmac_key"):
+        out["hmac_key"] = HMAC_KEY_MASK
+    return out
+
+
 def _apply_rule(
     rule: dict,
     url: str,
@@ -233,8 +303,36 @@ def _validate_mr_rule(rule: dict) -> dict:
     }
     if normalized["scope"] not in ("request", "response", "both"):
         raise ValueError(f"invalid scope: {normalized['scope']!r}")
-    if normalized["type"] not in ("header", "body", "url"):
+    if normalized["type"] not in ("header", "body", "url", "hmac"):
         raise ValueError(f"invalid type: {normalized['type']!r}")
+    if normalized["type"] == "hmac":
+        # match = the signature header name; replace = the message template.
+        if normalized["scope"] != "request":
+            raise ValueError("hmac rules are request-scope only")
+        if not _HMAC_HEADER_RE.match(normalized["match"]):
+            raise ValueError("hmac rule: match must be the signature header name")
+        key = str(rule.get("hmac_key", ""))
+        if not key or key == HMAC_KEY_MASK:
+            raise ValueError("hmac rule: hmac_key is required")
+        alg = str(rule.get("hmac_alg", "sha256")).lower()
+        if alg not in _HMAC_ALGS:
+            raise ValueError(f"hmac rule: hmac_alg must be one of {_HMAC_ALGS}")
+        enc = str(rule.get("hmac_encoding", "hex")).lower()
+        if enc not in _HMAC_ENCODINGS:
+            raise ValueError(f"hmac rule: hmac_encoding must be one of {_HMAC_ENCODINGS}")
+        normalized.update({
+            "replace": normalized["replace"] or "{body}",
+            "hmac_key": key,
+            "hmac_alg": alg,
+            "hmac_encoding": enc,
+            "hmac_prefix": str(rule.get("hmac_prefix", ""))[:32],
+        })
+        if normalized["url_regex"]:
+            try:
+                re.compile(normalized["url_regex"])
+            except re.error as exc:
+                raise ValueError(f"invalid url_regex regex: {exc}") from exc
+        return normalized
     if normalized["scope"] == "request" and normalized["status"]:
         raise ValueError("status matcher is response-only")
     for field in ("match", "url_regex"):
@@ -398,6 +496,10 @@ class ProxySettings:
                 "bind_port":         self._bind_port,
             }
         _SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+        try:
+            _SETTINGS_PATH.chmod(0o600)  # may hold hmac rule keys
+        except OSError as exc:
+            logger.debug("could not chmod proxy settings", error=str(exc))
 
     # ── queries ────────────────────────────────────────────────────────
 
@@ -572,6 +674,8 @@ class ProxySettings:
                      if r.get("enabled") and r.get("scope") in ("request", "both")]
         fired_ids: List[str] = []
         changed = False
+        # hmac rules sign the FINAL request: they run after every rewrite.
+        rules.sort(key=lambda r: r.get("type") == "hmac")
         for rule in rules:
             if rule.get("type") == "body" and (
                     (body is not None and len(body) > _MR_BODY_LIMIT)
@@ -580,7 +684,12 @@ class ProxySettings:
                 continue
             if not _rule_matches(rule, method, _host, _path_query):
                 continue
-            url, headers, body, fired = _apply_rule(rule, url, headers, body)
+            if rule.get("type") == "hmac":
+                if content_encoding and content_encoding.lower() not in ("identity", ""):
+                    continue  # cannot sign what we cannot read
+                headers, fired = _apply_hmac_rule(rule, method, url, headers, body)
+            else:
+                url, headers, body, fired = _apply_rule(rule, url, headers, body)
             if fired:
                 changed = True
                 fired_ids.append(rule.get("id") or "")

@@ -5,7 +5,6 @@ Report exporter — writes scan results to JSON, Markdown, and HTML.
 import json
 import time
 from pathlib import Path
-from typing import List
 
 from dast.models import Finding, ScanResult, Severity
 from dast.utils.logger import get_logger
@@ -109,7 +108,7 @@ def _finding_to_dict(f: Finding) -> dict:
     }
 
 
-def _count_by_severity(findings: List[Finding]) -> dict:
+def _count_by_severity(findings: list[Finding]) -> dict:
     counts = {s.value: 0 for s in Severity}
     for f in findings:
         counts[f.severity.value] += 1

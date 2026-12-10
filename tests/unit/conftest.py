@@ -17,6 +17,8 @@ built without the `.env` file.
 import os
 
 os.environ.setdefault("DAST_DISABLE_DOTENV", "1")
+# Unit tests never write the durable traffic archive in the real ~/.dast-ai.
+os.environ.setdefault("DAST_TRAFFIC_DB", "0")
 
 import ipaddress  # noqa: E402
 import socket  # noqa: E402
@@ -190,3 +192,13 @@ def _reset_coverage_ledger():
     ledger.reset()
     yield
     ledger.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_control_cookies():
+    """The control-cookie registry is process-wide: never let one
+    test's verdict about a host's cookie leak into the next."""
+    from dast.scanners import control_cookies
+    control_cookies.reset()
+    yield
+    control_cookies.reset()

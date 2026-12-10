@@ -100,6 +100,9 @@ class ProxyRunner:
         self._ai_model_id = ai_model_id
 
         self._store = SessionStore()
+        # Durable searchable traffic archive across restarts.
+        from dast.proxy.traffic_store import open_default as _open_traffic_store
+        self._store.traffic_store = _open_traffic_store()
         # Reuse a previously captured authenticated browser session across restarts
         # so the operator does not have to log in again until it actually expires.
         from dast.proxy.auth_state_store import load_auth_state
@@ -170,6 +173,13 @@ class ProxyRunner:
             "glm_base_url": _app_settings.glm_base_url,
             # Gateway base URL is internal — seeded from .env only, never a code default.
             "gateway_base_url": _app_settings.gateway_base_url or "",
+            # Out-of-band collaborator backend (5c). "local" = the built-in
+            # listener on this host; "interactsh" is opt-in only (it sends probe
+            # callback domains to that server). The URL/token are pre-filled from
+            # .env so the setting shows them, but nothing is enabled from .env.
+            "oob_backend": "local",
+            "interactsh_server_url": _app_settings.interactsh_server or "",
+            "interactsh_token": _app_settings.interactsh_token or "",
         })
 
     async def run(self) -> None:
@@ -429,6 +439,13 @@ class ProxyRunner:
                 await self._proxy_server.stop()
             await self._pool.stop()
             await self._plugin_manager.teardown_all()
+            try:
+                from dast.scanners import oob_backend as _oob
+                await _oob.shutdown()
+            except Exception as exc:
+                logger.warning("OOB backend shutdown failed", error=str(exc))
+            if self._store.traffic_store is not None:
+                self._store.traffic_store.close()
 
     async def _browse_worker(self, browse_queue: asyncio.Queue) -> None:
         from dast.proxy.browse_session import BrowseSession, login_with_credentials

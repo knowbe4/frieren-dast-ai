@@ -32,3 +32,24 @@ def test_param_hits_dedup_per_parameter():
         record_param_hit(store, {**base, "parameter": "admin"})
     assert sorted(s["parameter"] for s in store.active_suggestions) == ["admin", "debug"]
     assert all(s["attack_type"] == "recon" for s in store.active_suggestions)
+
+
+def test_discovery_entry_keeps_the_port_like_proxied_traffic():
+    """Proxied entries carry host:port (SessionStore.new_entry). A discovered
+    route on a non-default port must land under the same sitemap host and
+    dedupe against the real request for the same path."""
+    store = _store()
+    hit = {"url": "http://127.0.0.1:3000/rest/user/whoami", "path": "/rest/user/whoami",
+           "method": "GET", "status": 0, "kind": "js-route"}
+    with patch("dast.proxy.plugin_manager.log_event"):
+        record_discovery_hit(store, hit, headers={})
+    (entry,) = store.all_entries()
+    assert entry.host == "127.0.0.1:3000"
+    assert store.active_suggestions[0]["host"] == "127.0.0.1"
+
+    real = _store()
+    assert real.new_entry("GET", "http://127.0.0.1:3000/rest/user/whoami", {}, None)
+    before = len(real.all_entries())
+    with patch("dast.proxy.plugin_manager.log_event"):
+        record_discovery_hit(real, hit, headers={})
+    assert len(real.all_entries()) == before

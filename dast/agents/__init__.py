@@ -42,4 +42,5 @@ from dast.agents import (  # noqa: F401
     ssrf_agent,
     xss_agent,
     xxe_agent,
+    ws_injection_agent,
 )

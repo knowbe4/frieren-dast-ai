@@ -95,12 +95,9 @@ def _status_changed_to_success(baseline_status: int, probe_status: int) -> bool:
     return False
 
 
-def _fresh_totp_for_host(host_or_url: str):
-    """Fresh TOTP code from the operator's TEST-ACCOUNT profile for this host.
-
-    4-C plumbing: the seed lives in the login profiles and was unreachable from
-    CheckTarget — resolve it at agent-run time. HARD gate honored: only
-    profiles flagged test_account (dast.profiles.totp.may_use_totp)."""
+def _totp_seed_for_host(host_or_url: str) -> Optional[str]:
+    """The TOTP seed of the operator's TEST-ACCOUNT profile for this host, or
+    None. Same hard gate as the fresh-code path (may_use_totp)."""
     try:
         from dast.profiles.store import resolve_for_host
         from dast.profiles import totp as _totp
@@ -110,7 +107,30 @@ def _fresh_totp_for_host(host_or_url: str):
         for cred in (profile.credentials or []):
             if cred.totp_secret and _totp.is_valid_secret(cred.totp_secret) \
                     and _totp.may_use_totp(profile.test_account, cred.username):
-                return _totp.current_code(cred.totp_secret)
+                return cred.totp_secret
+    except Exception as exc:
+        logger.debug("mfa: TOTP seed lookup failed", error=str(exc))
+    return None
+
+
+# How stale a TOTP code may be before accepting it is a flaw. RFC 6238
+# recommends at most one step of drift; we probe 5 steps (2.5 min) back.
+_TOTP_STEP_S = 30
+_TOTP_STALE_STEPS = 5
+
+
+def _fresh_totp_for_host(host_or_url: str):
+    """Fresh TOTP code from the operator's TEST-ACCOUNT profile for this host.
+
+    4-C plumbing: the seed lives in the login profiles and was unreachable from
+    CheckTarget — resolve it at agent-run time. HARD gate honored: only
+    profiles flagged test_account (dast.profiles.totp.may_use_totp)."""
+    seed = _totp_seed_for_host(host_or_url)
+    if not seed:
+        return None
+    try:
+        from dast.profiles import totp as _totp
+        return _totp.current_code(seed)
     except Exception as exc:
         logger.debug("mfa: fresh TOTP lookup failed", error=str(exc))
     return None
@@ -158,6 +178,11 @@ class MFABypassAgent(VulnAgent):
         # single-use (CWE-294). The rate-limit check has already run, so a
         # lockout cannot mask the verdict.
         findings += await self._check_otp_reuse(target, client, otp_param, baseline)
+        if findings:
+            return findings
+
+        # ── Check 2a: TOTP validity window ───────────────────────
+        findings += await self._check_totp_window(target, client, otp_param)
         if findings:
             return findings
 
@@ -305,6 +330,68 @@ class MFABypassAgent(VulnAgent):
             ),
             confirmed=True,
             payload=str(target.body)[:200],
+            parameter=otp_param,
+            url=target.url,
+            request_method=target.method,
+            bypass_validation=True,
+            raw_request=raw_req,
+            raw_response=raw_resp[:2000],
+        )]
+
+    async def _check_totp_window(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        otp_param: str,
+    ) -> List[AgentFinding]:
+        """With a TEST-ACCOUNT seed, submit the code that was valid
+        _TOTP_STALE_STEPS steps ago. Proof needs a control in the same breath:
+        an invalid code must be rejected, else the endpoint accepts anything
+        (that is a different finding, owned by the other checks)."""
+        seed = _totp_seed_for_host(target.url)
+        if not seed or not otp_param:
+            return []
+        from dast.profiles import totp as _totp
+        import time as _time
+
+        now = _time.time()
+        stale = _totp.code_at(seed, now - _TOTP_STALE_STEPS * _TOTP_STEP_S)
+        # A stale code that happens to equal a currently-valid one proves nothing.
+        if stale in {_totp.code_at(seed, now + d * _TOTP_STEP_S) for d in (-1, 0, 1)}:
+            return []
+        control_code = next((c for c in _INVALID_OTPS
+                             if c != stale and c not in {_totp.code_at(seed, now + d * _TOTP_STEP_S)
+                                                         for d in range(-_TOTP_STALE_STEPS - 1, 2)}),
+                            None)
+        if control_code is None:
+            return []
+        control = await _send(client, target.method, target.url, target.headers,
+                              _replace_otp(target.body, otp_param, control_code))
+        if control is None or control.status_code in _AUTH_SUCCESS_CODES:
+            return []
+        body = _replace_otp(target.body, otp_param, stale)
+        resp = await _send(client, target.method, target.url, target.headers, body)
+        if resp is None or resp.status_code not in _AUTH_SUCCESS_CODES:
+            return []
+        raw_req, raw_resp = _fmt_http_pair(resp)
+        age = _TOTP_STALE_STEPS * _TOTP_STEP_S
+        log_event("agent", "finding",
+                  f"MFA accepts a {age}s-old TOTP code on {target.url}",
+                  url=target.url, finding="TOTP window too wide", source="agent")
+        return [AgentFinding(
+            title=f"MFA TOTP Validity Window Too Wide — {age}s-Old Code Accepted",
+            severity="medium",
+            cwe="CWE-1390",
+            attack_type="mfa_bypass",
+            evidence=(
+                f"The test account's TOTP code from {_TOTP_STALE_STEPS} steps ({age}s) ago "
+                f"was accepted (HTTP {resp.status_code}) while an invalid control code "
+                f"was rejected (HTTP {control.status_code}). RFC 6238 recommends at most "
+                f"one step of drift; a wide window lets a phished or shoulder-surfed code "
+                f"be replayed minutes later.\n\nRequest:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
+            ),
+            confirmed=True,
+            payload=f"{otp_param}=<code valid {age}s ago>",
             parameter=otp_param,
             url=target.url,
             request_method=target.method,

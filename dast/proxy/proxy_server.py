@@ -25,6 +25,8 @@ import httpx
 
 from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.session_store import SessionStore
+from dast.proxy.ws_capture import register_active
+from dast.proxy.ws_relay import is_websocket_upgrade, relay_websocket
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -80,6 +82,11 @@ class ProxyServer:
         # Server.wait_closed() blocks until every connection is gone — so without
         # this, Ctrl+C would hang forever and leave the port bound.
         self._conn_tasks: set[asyncio.Task] = set()
+        # WebSocket frames relayed through this proxy land in the store's bounded
+        # capture; registering it lets the WS injection agent (which only gets a
+        # CheckTarget) read captured messages and re-check live scope.
+        self._ws_capture = getattr(store, "ws_capture", None)
+        register_active(self._ws_capture, settings)
 
     async def start(self, max_port_attempts: int = 10) -> None:
         """
@@ -191,9 +198,13 @@ class ProxyServer:
             logger.warning("Proxy connection error", peer=peer, error=str(e), exc_info=True)
         finally:
             # (registration/discard in _conn_tasks is handled by spawn_tracked in _on_client)
+            # Bounded: after a CONNECT start_tls() upgrade the raw transport's
+            # protocol is swapped for SSLProtocol, so this writer's closed-future
+            # never resolves and an unbounded wait leaked one pending task per
+            # MITM'd HTTPS (and relayed wss://) connection.
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
 
@@ -210,6 +221,15 @@ class ProxyServer:
         headers: dict,
         scheme: str = "http",
     ) -> None:
+        # WebSocket handshakes are relayed as a raw upgraded socket — httpx
+        # cannot speak WS and would strip the Upgrade header (hop-by-hop).
+        if is_websocket_upgrade(method, headers):
+            await relay_websocket(
+                reader, writer, url, headers,
+                store=self._store, settings=self._settings, capture=self._ws_capture,
+            )
+            return
+
         content_length = int(headers.get("content-length", 0))
         body = await reader.read(content_length) if content_length > 0 else None
 
@@ -433,6 +453,14 @@ class ProxyServer:
                     except Exception as _rw_exc:
                         logger.debug("recording rewritten_by failed",
                                      url=url, error=str(_rw_exc))
+            elif (hidden and not out_of_scope and dast_source is None
+                  and method == "GET" and resp_status == 200 and body_bytes
+                  and _path.lower().endswith((".js", ".mjs"))):
+                # .js is hidden from history by default, which used to starve
+                # the passive JS route extractor of every bundle.
+                self._store.observe_hidden_script(
+                    url, dict(headers), resp_status,
+                    resp.headers.get("content-type", ""), body_bytes)
 
             # Use multi_items() to preserve duplicate headers (e.g. Set-Cookie).
             # A plain dict comprehension would collapse them, dropping all but
@@ -508,6 +536,17 @@ class ProxyServer:
         # internally resumes reading, which delivers those bytes to SSLProtocol.
         writer.transport.pause_reading()
 
+        # Browsers tunnel plain ws:// (and some clients plain http://) through
+        # CONNECT too. Peek — without consuming — at the first tunnelled byte: a
+        # TLS ClientHello starts with 0x16; anything else is cleartext HTTP that
+        # must be served directly instead of failing a TLS handshake.
+        first_byte = await _peek_first_byte(writer)
+        if first_byte is not None and first_byte != 0x16:
+            logger.info("CONNECT tunnel carries cleartext HTTP", host=host, port=port)
+            writer.transport.resume_reading()
+            await self._handle_https_session(reader, writer, host, port, scheme="http")
+            return
+
         # Build per-domain SSL context (CPU-bound, run in thread pool).
         cert_pem, key_pem = self._ca.get_leaf_cert(host)
         loop = asyncio.get_running_loop()
@@ -552,8 +591,11 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         host: str,
         port: int,
+        scheme: str = "https",
     ) -> None:
-        """Handle one or more HTTP requests inside a decrypted TLS tunnel."""
+        """Handle one or more HTTP requests inside a CONNECT tunnel (decrypted
+        TLS, or cleartext when ``scheme`` is "http")."""
+        default_port = 443 if scheme == "https" else 80
         request_count = 0
         while True:
             try:
@@ -579,11 +621,15 @@ class ProxyServer:
             headers = await _read_headers(reader)
             request_count += 1
 
-            scheme = "https"
-            url = f"{scheme}://{host}{':' + str(port) if port != 443 else ''}{path}"
-            logger.info("HTTPS request", method=method, url=url)
+            url = f"{scheme}://{host}{':' + str(port) if port != default_port else ''}{path}"
+            logger.info("Tunnelled request", method=method, url=url)
 
-            await self._handle_http(reader, writer, method, url, headers, scheme="https")
+            await self._handle_http(reader, writer, method, url, headers, scheme=scheme)
+
+            # A relayed WebSocket owns the socket until it closes — no further
+            # HTTP requests can follow on this tunnel.
+            if is_websocket_upgrade(method, headers):
+                break
 
             conn = headers.get("connection", "").lower()
             if conn == "close" or parts[2:] == ["HTTP/1.0"]:
@@ -650,6 +696,39 @@ async def _read_headers(reader: asyncio.StreamReader) -> dict:
             k, _, v = hline.decode("utf-8", errors="replace").partition(":")
             headers[k.strip().lower()] = v.strip()
     return headers
+
+
+async def _peek_first_byte(
+    writer: asyncio.StreamWriter, timeout: float = 15.0, interval: float = 0.01,
+) -> Optional[int]:
+    """Return the first pending byte on the (read-paused) client socket without
+    consuming it, or None on timeout/close/error. Uses MSG_PEEK on a dup of the
+    transport's socket so the byte stays in the kernel buffer for start_tls()."""
+    import socket as _socket
+    transport_sock = writer.get_extra_info("socket")
+    if transport_sock is None:
+        return None
+    try:
+        peek_sock = transport_sock.dup()
+    except OSError as exc:
+        logger.debug("CONNECT peek: dup failed", error=str(exc))
+        return None
+    try:
+        peek_sock.setblocking(False)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data = peek_sock.recv(1, _socket.MSG_PEEK)
+            except (BlockingIOError, InterruptedError):
+                await asyncio.sleep(interval)
+                continue
+            except OSError as exc:
+                logger.debug("CONNECT peek failed", error=str(exc))
+                return None
+            return data[0] if data else None
+        return None
+    finally:
+        peek_sock.close()
 
 
 def _build_server_ssl_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:

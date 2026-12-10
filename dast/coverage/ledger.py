@@ -25,7 +25,6 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
 
 from dast.utils.logger import get_logger
 
@@ -70,7 +69,7 @@ class CoverageEntry:
         op = f" ({self.op})" if self.op else ""
         return f"{self.method} {self.path}{op}"
 
-    def as_dict(self) -> Dict[str, str]:
+    def as_dict(self) -> dict[str, str]:
         return {
             "surface": self.surface, "host": self.host, "method": self.method,
             "path": self.path, "op": self.op, "risk_area": self.risk_area,
@@ -100,8 +99,8 @@ class Completeness:
 # ── store ────────────────────────────────────────────────────────────────────
 
 _lock = threading.Lock()
-_entries: Dict[Tuple[str, str], CoverageEntry] = {}          # (surface, risk_area)
-_history: Dict[Tuple[str, str], List[CoverageEntry]] = {}
+_entries: dict[tuple[str, str], CoverageEntry] = {}          # (surface, risk_area)
+_history: dict[tuple[str, str], list[CoverageEntry]] = {}
 
 
 def _surface(method: str, path: str, op: str = "") -> str:
@@ -140,10 +139,10 @@ def record(method: str, host: str, path: str, op: str = "", risk_area: str = "",
 
 
 def record_scan_outcome(method: str, host: str, path: str, op: str, attack_type: str,
-                        findings: Optional[List[str]] = None,
+                        findings: list[str] | None = None,
                         probe_count: int = 0,
-                        blockers: Optional[List[str]] = None,
-                        followups: Optional[List[str]] = None) -> Optional[CoverageEntry]:
+                        blockers: list[str] | None = None,
+                        followups: list[str] | None = None) -> CoverageEntry | None:
     """Machine-observed translation of one dispatch's result into a ledger
     entry (the v1 writer — see the module docstring). Mapping:
     findings → ``reported``; auth-gated → ``not_applicable``; any other
@@ -170,13 +169,13 @@ def record_scan_outcome(method: str, host: str, path: str, op: str, attack_type:
                   evidence=f"{max(int(probe_count or 0), 0)} probes, no signal")
 
 
-def entries_for(method: str, path: str, op: str = "") -> List[CoverageEntry]:
+def entries_for(method: str, path: str, op: str = "") -> list[CoverageEntry]:
     surface = _surface(method, path, op)
     with _lock:
         return [e for (s, _a), e in sorted(_entries.items()) if s == surface]
 
 
-def history_for(method: str, path: str, op: str, risk_area: str) -> List[CoverageEntry]:
+def history_for(method: str, path: str, op: str, risk_area: str) -> list[CoverageEntry]:
     surface = _surface(method, path, op)
     key = (surface, _one_line(risk_area, _RISK_AREA_CAP))
     with _lock:
@@ -191,8 +190,8 @@ def reset() -> None:
 
 # ── derivation ───────────────────────────────────────────────────────────────
 
-def build_ledger(entries: List[CoverageEntry], candidate_classes: Optional[List[str]] = None,
-                 completeness: Optional[Completeness] = None) -> Dict[str, object]:
+def build_ledger(entries: list[CoverageEntry], candidate_classes: list[str] | None = None,
+                 completeness: Completeness | None = None) -> dict[str, object]:
     """Derive {entries, gaps, unexamined, findings_by_class, completeness} from
     the raw rows (ARTEX ``BuildCoverageLedger``). Gap order: the central
     invariant first — unrecorded classes — then per-entry gaps in input order.
@@ -200,9 +199,9 @@ def build_ledger(entries: List[CoverageEntry], candidate_classes: Optional[List[
     ``ruled_out``/``not_applicable`` with reason; ``needs_follow_up`` keeps the
     gap open. Findings never close a class on their own beyond ``reported``."""
     entries = list(entries or [])
-    gaps: List[CoverageGap] = []
+    gaps: list[CoverageGap] = []
     covered_classes = set()
-    findings_by_class: Dict[str, int] = {}
+    findings_by_class: dict[str, int] = {}
     for e in entries:
         area = e.risk_area.lower()
         if e.outcome == "reported":
@@ -270,8 +269,8 @@ def completeness_for(end_reason: str = "") -> Completeness:
 
 
 def planner_gap_lines(method: str, path: str, op: str = "",
-                      candidate_classes: Optional[List[str]] = None,
-                      max_gaps: int = 3) -> List[str]:
+                      candidate_classes: list[str] | None = None,
+                      max_gaps: int = 3) -> list[str]:
     """Gap lines for the planner prompt (top-N, unrecorded classes first —
     ARTEX ``plannerLedgerTopGaps``). Empty list when there is nothing to say:
     the caller keeps the prompt byte-identical in that case."""
@@ -284,12 +283,12 @@ def planner_gap_lines(method: str, path: str, op: str = "",
 
 # ── dashboard aggregation ────────────────────────────────────────────────────
 
-def snapshot(host: Optional[str] = None) -> Dict[str, object]:
+def snapshot(host: str | None = None) -> dict[str, object]:
     """Aggregate for GET /api/coverage: per-host outcome histogram + open
     needs_follow_up gaps + reported findings. Hosts with no rows are omitted."""
     with _lock:
         entries = list(_entries.values())
-    by_host: Dict[str, Dict[str, object]] = {}
+    by_host: dict[str, dict[str, object]] = {}
     for e in entries:
         if host and e.host != host:
             continue

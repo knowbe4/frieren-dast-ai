@@ -9,11 +9,12 @@ from typing import List
 PROXY_PORT = int(os.environ.get("PROXY_PORT", "8080"))
 DASHBOARD_PORT = int(os.environ.get("DASHBOARD_PORT", "8088"))
 
+# Only this project's own processes. mitmproxy is not a dependency (the proxy
+# is built in), so matching "mitmproxy"/"mitmdump" only ever killed someone
+# else's unrelated mitmproxy session.
 PATTERNS = [
     "dast-ai.*proxy",
     "dast/proxy/runner",
-    "mitmproxy",
-    "mitmdump",
 ]
 
 

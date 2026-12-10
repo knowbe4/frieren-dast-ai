@@ -30,6 +30,23 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **live benchmark: `--deterministic` and `--json-out` flags (`tests/live/vuln_bench.py`)** —
   disables all scan-pipeline LLM toggles via `/api/scan-config`, tracks `held_for_review`
   (`REV`), scores false positives per endpoint, and writes machine-readable JSON reports.
+- **AI settings: Test connection (`POST /api/ai/test`, `bedrock_client.check_connection`)** —
+  a "Test connection" button next to Apply Provider sends one tiny completion to the applied
+  provider and model (optional `tier`: active / fast / validation) through the scanners' own
+  client path, with a 20 s timeout and no retries or failover, and shows
+  `OK · model · latency` or a classified failure (`auth`, `not_found`, `rate_limited`,
+  `unreachable`, `timeout`, `refused`, `bad_request`, `server_error`, `bad_response`,
+  `not_configured`, `failed_over`, `busy`, `error`) with a hint. It does not count toward the
+  LLM call budget, is not blocked by the AI feature toggles, never returns provider error text,
+  and reports `failed_over` (not OK) when calls are being served by a fallback provider.
+- **AI settings: generic `AI_BASE_URL` / `AI_API_KEY` and the `ollama` provider
+  (`dast/config.py`, `bedrock_client.py`)** — the generic pair fills the configured
+  `AI_PROVIDER`'s own base URL / key when those are unset (ignored by bedrock; the gateway
+  takes only the URL); the provider-specific variables still win and a failover provider never
+  receives them. `AI_PROVIDER=ollama` is the OpenAI-compatible provider at
+  `http://localhost:11434/v1` (overridable by `AI_BASE_URL` / `OPENAI_BASE_URL`) and never
+  sends `OPENAI_API_KEY`; the dashboard's Local model choice now saves as `ollama`, so a stored
+  cloud OpenAI key is no longer used for the local server.
 
 ### Changed
 - **mutator & SSRF performance (`mutator.py`, `ssrf_agent.py`)** — `next_payload()` now

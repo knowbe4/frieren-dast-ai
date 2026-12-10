@@ -59,6 +59,27 @@ def export_dotenv_shell_vars(env_file: Optional[str] = ".env") -> list[str]:
 export_dotenv_shell_vars(_ENV_FILE)
 
 
+# Provider-name aliases. "ollama" is the OpenAI-compatible provider pointed at a
+# local server (the dashboard's "Local model" choice): it routes through the
+# "openai" provider with a local default base URL and never uses OPENAI_API_KEY
+# (see Settings.ollama_base_url / ollama_api_key and bedrock_client).
+OLLAMA_PROVIDER = "ollama"
+OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1"
+_PROVIDER_ALIASES = {OLLAMA_PROVIDER: "openai"}
+
+
+def canonical_provider(name: Optional[str]) -> str:
+    """Lower-cased provider name with aliases resolved ("ollama" -> "openai").
+    Unknown names are returned unchanged, so they are rejected where they
+    always were."""
+    cleaned = (name or "").strip().lower()
+    return _PROVIDER_ALIASES.get(cleaned, cleaned)
+
+
+def is_ollama_provider(name: Optional[str]) -> bool:
+    return (name or "").strip().lower() == OLLAMA_PROVIDER
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=_ENV_FILE,
@@ -80,10 +101,27 @@ class Settings(BaseSettings):
     #   "glm"       — Zhipu AI GLM (OpenAI-compatible; uses glm_api_key)
     #   "gateway"   — internal Claude apps gateway (Anthropic Messages API over an
     #                 OAuth JWT reused from the Claude Code CLI session; no API key)
+    #   "ollama"    — alias of "openai" for a local server: default base URL
+    #                 http://localhost:11434/v1, never sends OPENAI_API_KEY
     # The provider is selected at runtime; model_id is interpreted by whichever
     # provider is active (an ARN for Bedrock, a model name like
     # "claude-opus-4-8" or "gpt-4o" for the direct APIs / gateway).
     ai_provider: str = "bedrock"
+
+    # Generic endpoint/key for the provider named by ai_provider, used only when
+    # that provider's own variable is unset or empty (the provider-specific
+    # ANTHROPIC_* / OPENAI_* / GLM_* / GATEWAY_BASE_URL always win):
+    #   anthropic, openai, glm — AI_BASE_URL -> <provider>_base_url,
+    #                            AI_API_KEY  -> <provider>_api_key
+    #   gateway                — AI_BASE_URL only (auth is a JWT, not a key)
+    #   ollama                 — AI_BASE_URL / AI_API_KEY for the local server
+    #                            (OPENAI_BASE_URL still wins for the URL)
+    #   bedrock                — ignored (AWS credential chain)
+    # They fill ONLY the configured provider's fields, so a failover to another
+    # provider never receives them, and a dashboard switch to another provider
+    # does not inherit them either.
+    ai_base_url: str = ""
+    ai_api_key: Optional[str] = None
 
     # Anthropic direct API
     anthropic_api_key: Optional[str] = None
@@ -175,6 +213,48 @@ class Settings(BaseSettings):
         if not self.ai_model_id:
             self.ai_model_id = self.anthropic_default_sonnet_model
         return self
+
+    def _explicitly_set(self, field_name: str) -> bool:
+        """True when the field came from the environment / .env / init with a
+        non-empty value (an empty VAR= line counts as unset)."""
+        return field_name in self.model_fields_set and bool(getattr(self, field_name))
+
+    @model_validator(mode="after")
+    def _apply_generic_ai_settings(self) -> "Settings":
+        """Fill the configured provider's own fields from AI_BASE_URL / AI_API_KEY
+        when they are unset (see the ai_base_url comment). Ollama is resolved by
+        ollama_base_url() / ollama_api_key() instead, so the OpenAI fields stay
+        the cloud ones for a later switch to the openai provider."""
+        provider = (self.ai_provider or "").strip().lower()
+        if provider in ("anthropic", "openai", "glm"):
+            if self.ai_api_key and not self._explicitly_set(f"{provider}_api_key"):
+                setattr(self, f"{provider}_api_key", self.ai_api_key)
+            if self.ai_base_url and not self._explicitly_set(f"{provider}_base_url"):
+                setattr(self, f"{provider}_base_url", self.ai_base_url)
+        elif provider == "gateway":
+            if self.ai_base_url and not self._explicitly_set("gateway_base_url"):
+                self.gateway_base_url = self.ai_base_url
+        return self
+
+    def ollama_base_url(self) -> str:
+        """Base URL for the ollama alias. With AI_PROVIDER=ollama: OPENAI_BASE_URL
+        when set, else AI_BASE_URL, else the local default. When ollama is only
+        picked at runtime (dashboard), those variables belong to another provider,
+        so the local default applies."""
+        if is_ollama_provider(self.ai_provider):
+            if self._explicitly_set("openai_base_url"):
+                return self.openai_base_url
+            if self.ai_base_url:
+                return self.ai_base_url
+        return OLLAMA_DEFAULT_BASE_URL
+
+    def ollama_api_key(self) -> str:
+        """Key for the ollama alias: AI_API_KEY when AI_PROVIDER=ollama, else
+        none. Never OPENAI_API_KEY — a cloud key is not sent to a local server
+        (the client substitutes a placeholder bearer)."""
+        if is_ollama_provider(self.ai_provider):
+            return self.ai_api_key or ""
+        return ""
 
     @property
     def model_presets(self) -> list[dict]:

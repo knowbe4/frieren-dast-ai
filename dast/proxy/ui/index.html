@@ -1007,9 +1007,10 @@
         </p>
       </div>
       <!-- Local model server (OpenAI-compatible API on this machine or the LAN).
-           Saved as the "openai" provider with a non-public base URL, which is what
-           the backend treats as local (constrained decoding, serialized calls,
-           longer budgets). No API key unless the server itself requires one. -->
+           Saved as the "ollama" provider (AI_PROVIDER=ollama: the openai provider
+           with a non-public base URL), which is what the backend treats as local
+           (constrained decoding, serialized calls, longer budgets). No API key
+           unless the server itself requires one; the OpenAI key is never sent. -->
       <div id="provider-local" style="display:none;margin-bottom:12px;border:1px solid var(--bdr);border-left:3px solid var(--orange);border-radius:4px;padding:12px 14px;background:var(--bg2)">
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
           <span style="background:var(--orange);color:#000;font-weight:700;font-size:10px;letter-spacing:.5px;padding:2px 7px;border-radius:3px">LOCAL</span>
@@ -1060,7 +1061,10 @@
       </div>
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
         <button class="tbtn pri" onclick="saveProvider()">Apply Provider</button>
+        <button class="tbtn" id="ai-test-btn" onclick="testAiConnection()"
+                title="Sends one tiny request to the applied provider and model. Click Apply Provider first to test a change.">Test connection</button>
         <span id="ai-provider-msg" style="font-size:11px;color:var(--green);display:none"></span>
+        <span id="ai-test-msg" style="font-size:11px;color:var(--txt2);display:none"></span>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:16px">

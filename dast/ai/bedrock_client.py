@@ -48,6 +48,14 @@ _validation_model_id: str = ""  # Opus: red-team validation, complex exploitatio
 # settings.ai_provider". Set at runtime via set_provider() when the user
 # changes it in the dashboard.
 _active_provider: str = ""
+# The provider the operator selected (set_provider). Unlike _active_provider it
+# is not changed by a failover promotion, so the connection test can tell a
+# promoted fallback apart from the configured provider.
+_configured_provider: str = ""
+# True when the "openai" slot was selected through the "ollama" alias (the
+# dashboard's Local model choice): the slot then never falls back to
+# settings.openai_api_key / openai_base_url (see _openai_endpoint).
+_ollama_selected: bool = False
 
 # Per-provider credentials/endpoints, set at runtime via set_provider().
 # Empty string means "fall back to settings.*".
@@ -227,7 +235,10 @@ def set_provider(
     """
     Select the active LLM provider and its credentials/endpoint at runtime.
 
-    provider — "bedrock" (default), "anthropic", "openai", "glm", or "gateway".
+    provider — "bedrock" (default), "anthropic", "openai", "glm", "gateway", or
+    "ollama" (alias of "openai" for a local server: the openai_* arguments are
+    the local server's, and empty ones fall back to the local defaults, never to
+    OPENAI_API_KEY / OPENAI_BASE_URL of another configuration).
     Empty falls back to settings.ai_provider. Only the fields relevant to the
     chosen provider are used; each empty argument falls back to the corresponding
     settings value. The gateway takes no API key (it reuses the Claude Code CLI
@@ -238,8 +249,11 @@ def set_provider(
     """
     global _active_provider, _anthropic_api_key, _anthropic_base_url
     global _openai_api_key, _openai_base_url, _gateway_base_url, _active_model_id
-    global _glm_api_key, _glm_base_url
-    _active_provider = (provider or "").strip().lower()
+    global _glm_api_key, _glm_base_url, _configured_provider, _ollama_selected
+    from dast.config import canonical_provider, is_ollama_provider
+    _ollama_selected = is_ollama_provider(provider)
+    _active_provider = canonical_provider(provider)
+    _configured_provider = _active_provider
     _anthropic_api_key = anthropic_api_key or ""
     _anthropic_base_url = anthropic_base_url or ""
     _openai_api_key = openai_api_key or ""
@@ -280,8 +294,39 @@ def _heal_active_model(provider: str) -> None:
 
 
 def get_active_provider() -> str:
+    from dast.config import canonical_provider, settings
+    return canonical_provider(_active_provider or settings.ai_provider or "bedrock")
+
+
+def get_configured_provider() -> str:
+    """The provider the operator configured (set_provider, else settings), which
+    differs from get_active_provider() after a failover promotion."""
+    from dast.config import canonical_provider, settings
+    return canonical_provider(_configured_provider or settings.ai_provider or "bedrock")
+
+
+def _ollama_active() -> bool:
+    """Whether the openai slot is the ollama alias (runtime choice, else env).
+    Keyed on the configured provider, so a failover promotion does not flip it."""
+    if _configured_provider:
+        return _ollama_selected
+    from dast.config import is_ollama_provider, settings
+    return is_ollama_provider(settings.ai_provider)
+
+
+def _openai_endpoint() -> tuple:
+    """(api_key, base_url) for the "openai" provider slot.
+
+    Through the ollama alias the key is the local server's only (runtime value,
+    else AI_API_KEY with AI_PROVIDER=ollama) — never settings.openai_api_key —
+    and the base URL falls back to the ollama default instead of the OpenAI one.
+    """
     from dast.config import settings
-    return (_active_provider or settings.ai_provider or "bedrock").strip().lower()
+    if _ollama_active():
+        return (_openai_api_key or settings.ollama_api_key(),
+                _openai_base_url or settings.ollama_base_url())
+    return (_openai_api_key or (settings.openai_api_key or ""),
+            _openai_base_url or settings.openai_base_url)
 
 
 def is_local_provider() -> bool:
@@ -294,10 +339,9 @@ def is_local_provider() -> bool:
     """
     if get_active_provider() != "openai":
         return False
-    from dast.config import settings
     from dast.ai import providers
 
-    return not providers.is_managed_openai_cloud(_openai_base_url or settings.openai_base_url)
+    return not providers.is_managed_openai_cloud(_openai_endpoint()[1])
 
 
 # Concurrency gate for external provider calls (see _provider_slot).
@@ -343,18 +387,19 @@ def provider_ready(provider: str) -> bool:
     surface at call time (the boto3 chain) and are tracked by the health
     registry instead.
     """
-    from dast.config import settings
+    from dast.config import canonical_provider, settings
+    provider = canonical_provider(provider)
     if provider == "bedrock":
         return True
     if provider == "anthropic":
         return bool(_anthropic_api_key or settings.anthropic_api_key)
     if provider == "openai":
-        if _openai_api_key or settings.openai_api_key:
+        api_key, base_url = _openai_endpoint()
+        if api_key:
             return True
         # Local / self-hosted OpenAI-compatible servers ignore the key, so a
         # non-cloud base_url is reachable without one (see providers.py).
         from dast.ai import providers
-        base_url = _openai_base_url or settings.openai_base_url
         return not providers.is_managed_openai_cloud(base_url)
     if provider == "glm":
         return bool(_glm_api_key or settings.glm_api_key)
@@ -408,10 +453,8 @@ def list_models() -> Dict[str, Any]:
                 base_url=_anthropic_base_url or settings.anthropic_base_url,
             )
         elif provider == "openai":
-            models = providers.list_openai_models(
-                api_key=_openai_api_key or (settings.openai_api_key or ""),
-                base_url=_openai_base_url or settings.openai_base_url,
-            )
+            api_key, base_url = _openai_endpoint()
+            models = providers.list_openai_models(api_key=api_key, base_url=base_url)
         elif provider == "glm":
             models = providers.list_openai_models(
                 api_key=_glm_api_key or (settings.glm_api_key or ""),
@@ -725,24 +768,33 @@ def _log_cache_usage(result: Dict[str, Any]) -> None:
         logger.debug("Bedrock cache usage", cache_read=read, cache_creation=created)
 
 
-def _dispatch_external(provider: str, body: Dict[str, Any], model: str) -> Dict[str, Any]:
-    """Send one request to the named non-Bedrock provider (no retry)."""
+def _dispatch_external(provider: str, body: Dict[str, Any], model: str,
+                       timeout: Optional[float] = None) -> Dict[str, Any]:
+    """Send one request to the named non-Bedrock provider (no retry).
+
+    ``timeout`` (seconds) overrides the provider's own HTTP timeout and, for the
+    gateway, also turns off its internal retries — used by the connection test
+    (check_connection). None keeps the normal scanner behaviour."""
     from dast.config import settings
     from dast.ai import providers
 
+    extra: Dict[str, Any] = {} if timeout is None else {"timeout": timeout}
     if provider == "anthropic":
         return providers.invoke_anthropic(
             body=body,
             model_id=model,
             api_key=_anthropic_api_key or (settings.anthropic_api_key or ""),
             base_url=_anthropic_base_url or settings.anthropic_base_url,
+            **extra,
         )
     if provider == "openai":
+        api_key, base_url = _openai_endpoint()
         return providers.invoke_openai(
             body=body,
             model_id=model,
-            api_key=_openai_api_key or (settings.openai_api_key or ""),
-            base_url=_openai_base_url or settings.openai_base_url,
+            api_key=api_key,
+            base_url=base_url,
+            **extra,
         )
     if provider == "glm":
         # GLM (Zhipu AI) is OpenAI-compatible: reuse the chat-completions
@@ -752,6 +804,7 @@ def _dispatch_external(provider: str, body: Dict[str, Any], model: str) -> Dict[
             model_id=model,
             api_key=_glm_api_key or (settings.glm_api_key or ""),
             base_url=_glm_base_url or settings.glm_base_url,
+            **extra,
         )
     if provider == "gateway":
         return providers.invoke_gateway(
@@ -760,6 +813,7 @@ def _dispatch_external(provider: str, body: Dict[str, Any], model: str) -> Dict[
             # No API key: the gateway reuses the CLI OAuth session.
             api_key="",
             base_url=_gateway_base_url or settings.gateway_base_url,
+            **({} if timeout is None else {"timeout": timeout, "max_retries": 1}),
         )
     raise providers.ProviderError(f"Unknown AI provider: {provider}")
 
@@ -869,9 +923,10 @@ def _failover_chain(active: str) -> List[str]:
     member is cooling down, the chain collapses to the active provider so the
     call still attempts the primary instead of refusing outright.
     """
-    from dast.config import settings
+    from dast.config import canonical_provider, settings
     raw = (getattr(settings, "ai_failover_chain", "") or "").strip()
-    configured = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    # "ollama" is the same member as "openai" (one OpenAI-compatible slot).
+    configured = [canonical_provider(p) for p in raw.split(",") if p.strip()]
     if not configured:
         configured = ["bedrock", "anthropic", "glm"]
 
@@ -1506,3 +1561,260 @@ def _invoke_json_uncached(
         max_tokens=max_tokens, temperature=temperature, cache_system=cache_system,
         purpose=purpose,
     )
+
+
+# ── Connection test (operator diagnostic) ───────────────────────────────────
+# POST /api/ai/test sends ONE tiny completion to the provider/model the
+# scanners would use right now, through the same credential / base-URL / model
+# resolution and request translation (_dispatch_external, the boto3 session),
+# but deliberately NOT through _invoke_raw: no purpose gate, no per-run call
+# budget, no model or provider fallback, no retries, no health/availability
+# side effects. The point is to test THIS provider, so a failover can never
+# report success for it. Errors are classified into a fixed set; the exception
+# text (which can carry provider response bodies) is logged server-side only,
+# redacted, and never returned.
+
+CONNECTION_TEST_TIERS = ("active", "fast", "validation")
+CONNECTION_TEST_TIMEOUT_S = 20.0
+_CONNECTION_TEST_MAX_TOKENS = 16
+_CONNECTION_TEST_SYSTEM = "Connection test. Reply with the single word OK."
+_CONNECTION_TEST_USER = "ping"
+
+# A second click while a test is running returns "busy" instead of queueing.
+_connection_test_lock = threading.Lock()
+
+_AUTH_ERROR_CODES = frozenset({
+    "AccessDeniedException", "UnrecognizedClientException", "ExpiredTokenException",
+    "ExpiredToken", "InvalidSignatureException", "InvalidClientTokenId",
+})
+_THROTTLE_ERROR_CODES = frozenset({
+    "ThrottlingException", "TooManyRequestsException", "ServiceQuotaExceededException",
+})
+
+
+def _status_kind(status: int, text: str) -> str:
+    """Error kind for an HTTP status from a provider response."""
+    if _is_safety_classifier_block(status, text):
+        return "refused"
+    if status in (401, 403):
+        return "auth"
+    if status == 404:
+        return "not_found"
+    if status == 429:
+        return "rate_limited"
+    if status in (408, 504):
+        return "timeout"
+    if status in (400, 422):
+        return "bad_request"
+    if 500 <= status < 600:
+        return "server_error"
+    return "error"
+
+
+def _classify_botocore(exc: Exception) -> Optional[tuple]:
+    """(kind, status) for a botocore exception, or None if it is not one."""
+    try:
+        from botocore import exceptions as bex
+    except ImportError:  # pragma: no cover - botocore is a hard dependency
+        return None
+    if isinstance(exc, bex.ClientError):
+        error = exc.response.get("Error", {}) or {}
+        code = str(error.get("Code", ""))
+        status = (exc.response.get("ResponseMetadata", {}) or {}).get("HTTPStatusCode")
+        if code in _AUTH_ERROR_CODES:
+            return "auth", status
+        if code in _THROTTLE_ERROR_CODES:
+            return "rate_limited", status
+        if code == "ResourceNotFoundException":
+            return "not_found", status
+        if code == "ModelTimeoutException":
+            return "timeout", status
+        if code == "ValidationException":
+            return "bad_request", status
+        if isinstance(status, int):
+            return _status_kind(status, str(error.get("Message", ""))), status
+        return "error", None
+    if isinstance(exc, (bex.NoCredentialsError, bex.PartialCredentialsError,
+                        bex.ProfileNotFound)):
+        return "not_configured", None
+    if isinstance(exc, (bex.SSOTokenLoadError, bex.UnauthorizedSSOTokenError,
+                        bex.TokenRetrievalError)):
+        return "auth", None
+    if isinstance(exc, (bex.ConnectTimeoutError, bex.ReadTimeoutError)):
+        return "timeout", None
+    if isinstance(exc, (bex.EndpointConnectionError, bex.ConnectionClosedError,
+                        bex.SSLError)):
+        return "unreachable", None
+    return None
+
+
+def _classify_connection_error(exc: BaseException) -> tuple:
+    """Map a connection-test failure to (error_kind, http_status or None).
+
+    Walks the exception's cause chain (providers wrap httpx / urllib / gateway
+    errors) and classifies the first recognisable one."""
+    import socket
+    import urllib.error
+
+    import httpx
+
+    from dast.ai import providers
+
+    seen = 0
+    current: Optional[BaseException] = exc
+    while current is not None and seen < 6:
+        seen += 1
+        status = getattr(current, "status_code", None)
+        if isinstance(status, int):
+            text = str(getattr(current, "detail", "") or current)
+            return _status_kind(status, text), status
+        if isinstance(current, providers.ProviderError):
+            message = str(current).lower()
+            if "no api key is configured" in message:
+                return "not_configured", None
+            if "no choices" in message:
+                return "bad_response", None
+        if isinstance(current, (httpx.TimeoutException, socket.timeout, TimeoutError)):
+            return "timeout", None
+        if isinstance(current, httpx.TransportError):
+            return "unreachable", None
+        if isinstance(current, urllib.error.HTTPError):
+            return _status_kind(current.code, ""), current.code
+        if isinstance(current, urllib.error.URLError):
+            if isinstance(current.reason, (socket.timeout, TimeoutError)):
+                return "timeout", None
+            return "unreachable", None
+        if isinstance(current, Exception):
+            botocore_kind = _classify_botocore(current)
+            if botocore_kind is not None:
+                return botocore_kind
+        if isinstance(current, ConnectionError):
+            return "unreachable", None
+        if isinstance(current, (ValueError, KeyError, TypeError)):
+            # json.JSONDecodeError is a ValueError: an unparseable reply.
+            return "bad_response", None
+        current = current.__cause__ or current.__context__
+    return "error", None
+
+
+_URL_CREDENTIALS = re.compile(r"(\w+://)[^/\s@]+@")
+_BEARER_TOKEN = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_KEY_LIKE = re.compile(r"\b(sk-[A-Za-z0-9_-]{2})[A-Za-z0-9_-]{6,}")
+
+
+def _redacted_detail(text: str) -> str:
+    """Exception text safe for the server log: configured keys, bearer tokens,
+    key-shaped strings and URL credentials removed, then truncated."""
+    from dast.config import settings
+    secrets = {
+        _anthropic_api_key, _openai_api_key, _glm_api_key,
+        settings.anthropic_api_key or "", settings.openai_api_key or "",
+        settings.glm_api_key or "", settings.ai_api_key or "",
+        settings.aws_secret_access_key or "", settings.aws_session_token or "",
+    }
+    for secret in sorted((s for s in secrets if s and len(s) >= 4), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    text = _URL_CREDENTIALS.sub(r"\1***@", text)
+    text = _BEARER_TOKEN.sub(r"\1***", text)
+    text = _KEY_LIKE.sub(r"\1***", text)
+    return text[:300]
+
+
+def _connection_test_model(provider: str, tier: str) -> str:
+    """The model a real call on ``tier`` would use, resolved like _resolve_model
+    but without its side effect (it pauses AI when nothing resolves)."""
+    getter = {"fast": get_fast_model, "validation": get_validation_model}.get(tier, get_active_model)
+    model = getter() or ""
+    if provider != "bedrock" and (not model or _is_bedrock_arn(model)):
+        healed = _resolve_default_model(provider)
+        return healed if healed and not _is_bedrock_arn(healed) else ""
+    return model
+
+
+def _connection_test_dispatch(provider: str, body: Dict[str, Any], model: str,
+                              timeout: float) -> Dict[str, Any]:
+    """One attempt on ``provider``: no retries, no fallback, short timeout."""
+    if provider != "bedrock":
+        return _dispatch_external(provider, body, model, timeout=timeout)
+    from botocore.config import Config
+    from dast.config import settings
+    # A one-shot client from the same boto3 session the scanners use, without
+    # the cached client's retries and 60 s read timeout.
+    config = Config(read_timeout=timeout, connect_timeout=min(10.0, timeout),
+                    retries={"max_attempts": 1, "mode": "standard"})
+    client = settings.build_boto3_session().client(
+        "bedrock-runtime", region_name=settings.aws_region, config=config)
+    response = client.invoke_model(modelId=model, body=json.dumps(body))
+    return json.loads(response["body"].read())
+
+
+def check_connection(tier: str = "active",
+                     timeout: float = CONNECTION_TEST_TIMEOUT_S) -> Dict[str, Any]:
+    """Send one tiny completion to the current provider/model and report it.
+
+    Returns ``{ok, provider, model, latency_ms, error_kind, status}``.
+    ``provider`` is the provider that was called (the active one); when that is
+    not the configured one (a failover promoted a fallback), ``ok`` is False
+    with ``error_kind`` "failed_over" even if the call succeeded. Never raises
+    and never includes exception text."""
+    tier = (tier or "active").strip().lower()
+    provider = get_active_provider()
+    result: Dict[str, Any] = {"ok": False, "provider": provider, "model": "",
+                              "latency_ms": None, "error_kind": None, "status": None}
+    if tier not in CONNECTION_TEST_TIERS:
+        result["error_kind"] = "bad_request"
+        return result
+    if not _connection_test_lock.acquire(blocking=False):
+        result["error_kind"] = "busy"
+        return result
+    try:
+        return _run_connection_test(provider, tier, timeout, result)
+    finally:
+        _connection_test_lock.release()
+
+
+def _run_connection_test(provider: str, tier: str, timeout: float,
+                         result: Dict[str, Any]) -> Dict[str, Any]:
+    known = ("bedrock", "anthropic", "openai", "glm", "gateway")
+    try:
+        model = _connection_test_model(provider, tier) if provider in known else ""
+    except Exception as exc:  # model resolution must not crash the endpoint
+        logger.warning("AI connection test: model resolution failed", provider=provider,
+                       error_type=type(exc).__name__, detail=_redacted_detail(str(exc)))
+        model = ""
+    result["model"] = model
+    if provider not in known or not model or not provider_ready(provider):
+        result["error_kind"] = "not_configured"
+        logger.info("AI connection test: provider not configured", provider=provider,
+                    tier=tier, has_model=bool(model))
+        return result
+
+    body = _build_body(_CONNECTION_TEST_SYSTEM, _CONNECTION_TEST_USER,
+                       _CONNECTION_TEST_MAX_TOKENS, None, False, None)
+    started = time.monotonic()
+    try:
+        envelope = _connection_test_dispatch(provider, body, model, timeout)
+    except Exception as exc:
+        kind, status = _classify_connection_error(exc)
+        result.update(error_kind=kind, status=status,
+                      latency_ms=int((time.monotonic() - started) * 1000))
+        logger.warning("AI connection test failed", provider=provider, model=model,
+                       tier=tier, error_kind=kind, status=status,
+                       error_type=type(exc).__name__, detail=_redacted_detail(str(exc)))
+        return result
+    result["latency_ms"] = int((time.monotonic() - started) * 1000)
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("content"), list):
+        result["error_kind"] = "bad_response"
+        logger.warning("AI connection test: unexpected response shape", provider=provider,
+                       model=model, tier=tier)
+        return result
+    configured = get_configured_provider()
+    if provider != configured:
+        result["error_kind"] = "failed_over"
+        logger.warning("AI connection test: calls are served by a failover provider",
+                       provider=provider, configured_provider=configured, model=model)
+        return result
+    result["ok"] = True
+    logger.info("AI connection test ok", provider=provider, model=model, tier=tier,
+                latency_ms=result["latency_ms"])
+    return result

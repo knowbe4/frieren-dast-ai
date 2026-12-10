@@ -123,6 +123,89 @@ class TestTierModelProviderGuard:
         assert bedrock_client.get_validation_model() == "claude-opus-5"
 
 
+class TestTierPrecedenceAtProxyStart:
+    """Precedence of the fast/validation tiers once the proxy dashboard starts.
+
+    The proxy hands DashboardContext an engine config WITHOUT fast_model_id /
+    validation_model_id, so the context seeds the runtime tier override at
+    startup. Intended order (per tier): fallback chain (ai_*_models) > a
+    dashboard change at runtime > explicit AI_FAST_MODEL / AI_VALIDATION_MODEL
+    > the HAIKU / OPUS tier defaults > active model.
+    """
+
+    _HAIKU = "tier-default-haiku"
+    _OPUS = "tier-default-opus"
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch):
+        from dast.config import settings as app_settings
+        # Pin the provider + module-global tiers (monkeypatch restores them).
+        monkeypatch.setattr(bedrock_client, "_active_provider", "bedrock")
+        monkeypatch.setattr(bedrock_client, "_fast_model_id", "")
+        monkeypatch.setattr(bedrock_client, "_validation_model_id", "")
+        for attr, value in (
+            ("anthropic_default_haiku_model", self._HAIKU),
+            ("anthropic_default_opus_model", self._OPUS),
+            ("ai_fast_model", ""), ("ai_validation_model", ""),
+            ("ai_fast_models", ""), ("ai_validation_models", ""),
+        ):
+            monkeypatch.setattr(app_settings, attr, value)
+        self.settings = app_settings
+
+    @staticmethod
+    def _start_proxy_context():
+        # Same shape as ProxyRunner._engine_config: no tier keys.
+        import asyncio
+        from dast.proxy.api.context import DashboardContext
+        return DashboardContext(store=None, scan_queue=asyncio.Queue(), scan_config={})
+
+    def test_tier_defaults_only_unchanged(self):
+        # The common setup today: only the three ANTHROPIC_DEFAULT_* tiers set.
+        ctx = self._start_proxy_context()
+        assert bedrock_client.get_fast_model() == self._HAIKU
+        assert bedrock_client.get_validation_model() == self._OPUS
+        assert "fast_model_id" not in ctx._scan_cfg  # engine config not mutated
+
+    def test_explicit_tier_models_beat_tier_defaults(self, monkeypatch):
+        monkeypatch.setattr(self.settings, "ai_fast_model", "explicit-fast")
+        monkeypatch.setattr(self.settings, "ai_validation_model", "explicit-validation")
+        self._start_proxy_context()
+        assert bedrock_client.get_fast_model() == "explicit-fast"
+        assert bedrock_client.get_validation_model() == "explicit-validation"
+
+    def test_dashboard_change_beats_explicit_tier_models(self, monkeypatch):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from dast.proxy.api.settings_routes import make_router
+        monkeypatch.setattr(self.settings, "ai_fast_model", "explicit-fast")
+        monkeypatch.setattr(self.settings, "ai_validation_model", "explicit-validation")
+        ctx = self._start_proxy_context()
+        app = FastAPI()
+        app.include_router(make_router(ctx))
+        resp = TestClient(app).post("/api/scan-config", json={
+            "fast_model_id": "dashboard-fast", "validation_model_id": "dashboard-validation",
+        })
+        assert resp.status_code == 200
+        assert bedrock_client.get_fast_model() == "dashboard-fast"
+        assert bedrock_client.get_validation_model() == "dashboard-validation"
+
+    def test_chains_still_win(self, monkeypatch):
+        monkeypatch.setattr(self.settings, "ai_fast_model", "explicit-fast")
+        monkeypatch.setattr(self.settings, "ai_validation_model", "explicit-validation")
+        monkeypatch.setattr(self.settings, "ai_fast_models", "chain-fast-1,chain-fast-2")
+        monkeypatch.setattr(self.settings, "ai_validation_models", "chain-val-1,chain-val-2")
+        self._start_proxy_context()
+        assert bedrock_client.get_fast_model() == "chain-fast-1"
+        assert bedrock_client.get_validation_model() == "chain-val-1"
+
+    def test_cli_mode_explicit_beats_active_model(self, monkeypatch):
+        # CLI never builds a DashboardContext: no runtime override is seeded.
+        monkeypatch.setattr(bedrock_client, "_active_model_id", "active-model")
+        assert bedrock_client.get_fast_model() == "active-model"
+        monkeypatch.setattr(self.settings, "ai_fast_model", "explicit-fast")
+        assert bedrock_client.get_fast_model() == "explicit-fast"
+
+
 _GATEWAY_CATALOGUE = {
     "provider": "gateway",
     "models": [

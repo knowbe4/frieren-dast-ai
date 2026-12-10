@@ -8,7 +8,7 @@ import asyncio
 import json
 import uuid
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from dast.proxy.api.context import DashboardContext
@@ -221,6 +221,46 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         import asyncio
         from dast.ai import bedrock_client as _bc
         return await asyncio.get_running_loop().run_in_executor(None, _bc.list_models)
+
+    @router.post("/api/ai/test")
+    async def ai_test(request: Request):
+        """
+        Test connection: ONE tiny completion against the current provider/model
+        (optional ``{"tier": "active" | "fast" | "validation"}``). Returns
+        ``{ok, provider, model, latency_ms, error_kind, status}`` — a classified
+        failure, never exception text. An operator diagnostic: it bypasses the
+        purpose toggles and the per-run LLM call budget, and never fails over.
+        A test already running makes this return ``busy`` (HTTP 409) at once.
+        """
+        import functools
+        from dast.ai import bedrock_client as _bc
+        tier = "active"
+        try:
+            body = await request.json()
+        except Exception:
+            body = None  # an empty body tests the active tier
+        if isinstance(body, dict) and body.get("tier"):
+            tier = str(body["tier"]).strip().lower()
+        if tier not in _bc.CONNECTION_TEST_TIERS:
+            return JSONResponse(
+                {"ok": False, "provider": _bc.get_active_provider(), "model": "",
+                 "latency_ms": None, "error_kind": "bad_request", "status": None,
+                 "error": "tier must be one of: " + ", ".join(_bc.CONNECTION_TEST_TIERS)},
+                status_code=400)
+        run = functools.partial(_bc.check_connection, tier)
+        try:
+            # The provider call has its own short timeout; this is a backstop
+            # for a hung model-catalogue lookup during model resolution.
+            result = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, run),
+                timeout=_bc.CONNECTION_TEST_TIMEOUT_S + 10)
+        except asyncio.TimeoutError:
+            logger.warning("AI connection test timed out", tier=tier)
+            result = {"ok": False, "provider": _bc.get_active_provider(), "model": "",
+                      "latency_ms": None, "error_kind": "timeout", "status": None}
+        if result.get("error_kind") == "busy":
+            return JSONResponse(result, status_code=409)
+        return result
 
     @router.get("/api/ai/usage")
     async def ai_usage():

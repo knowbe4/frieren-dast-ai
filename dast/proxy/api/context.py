@@ -117,10 +117,14 @@ class DashboardContext:
     def __post_init__(self) -> None:
         # Default model IDs come from dast.config.settings (the single source of
         # truth for model ARNs/names) — override at runtime via POST /api/scan-config
-        # or the AI tab.
+        # or the AI tab. An explicit AI_FAST_MODEL / AI_VALIDATION_MODEL beats the
+        # HAIKU / OPUS tier defaults: the seeded runtime override would otherwise
+        # shadow it (get_fast_model() reads the override first).
         from dast.config import settings as _settings
-        default_fast_model = _settings.anthropic_default_haiku_model
-        default_validation_model = _settings.anthropic_default_opus_model
+        default_fast_model = ((_settings.ai_fast_model or "").strip()
+                              or _settings.anthropic_default_haiku_model)
+        default_validation_model = ((_settings.ai_validation_model or "").strip()
+                                    or _settings.anthropic_default_opus_model)
 
         if self.scan_config is not None:
             self._scan_cfg = self.scan_config

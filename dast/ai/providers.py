@@ -135,6 +135,7 @@ def invoke_anthropic(
     model_id: str,
     api_key: str,
     base_url: str,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Send an Anthropic-style body to the Anthropic Messages API and return the
@@ -143,6 +144,7 @@ def invoke_anthropic(
     The gateway's body carries ``anthropic_version: bedrock-2023-05-31`` for the
     Bedrock wire protocol; the direct API rejects that key and instead wants the
     version in the ``anthropic-version`` header, so we swap it here.
+    ``timeout`` (seconds) overrides the default HTTP timeout.
     """
     if not api_key:
         raise ProviderError("Anthropic provider selected but no API key is configured")
@@ -156,7 +158,7 @@ def invoke_anthropic(
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
-    with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
+    with httpx.Client(timeout=httpx.Timeout(timeout) if timeout else _HTTP_TIMEOUT) as client:
         response = client.post(url, headers=headers, json=payload)
     if response.status_code >= 400:
         raise ProviderError(
@@ -248,6 +250,8 @@ def invoke_gateway(
     model_id: str,
     api_key: str,
     base_url: str,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Send an Anthropic-style body to the internal Claude apps gateway and return
@@ -260,7 +264,8 @@ def invoke_gateway(
     ``thinking: {"type": "disabled"}``; we disable it so short structured calls
     still emit a usable text/tool block instead of spending the whole token budget
     on thinking. The ``anthropic_version`` Bedrock key is dropped (the version goes
-    in a header, set by the transport).
+    in a header, set by the transport). ``timeout`` / ``max_retries`` override
+    the transport's defaults (the connection test sends one attempt).
     """
     from dast.ai import gateway_auth
 
@@ -278,7 +283,12 @@ def invoke_gateway(
 
     try:
         transport = gateway_auth.get_shared_transport(base_url=base_url)
-        return transport.send(payload)
+        send_options: Dict[str, Any] = {}
+        if timeout is not None:
+            send_options["timeout"] = timeout
+        if max_retries is not None:
+            send_options["max_retries"] = max_retries
+        return transport.send(payload, **send_options)
     except gateway_auth.GatewayError as exc:
         # Preserve the HTTP status (as the other providers do) so a safety-classifier
         # refusal (a content-based 4xx) is distinguishable downstream from a
@@ -452,10 +462,12 @@ def invoke_openai(
     model_id: str,
     api_key: str,
     base_url: str,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Send an Anthropic-style body to an OpenAI-compatible chat-completions
-    endpoint and return an Anthropic-style response envelope.
+    endpoint and return an Anthropic-style response envelope. ``timeout``
+    (seconds) overrides the default cloud / local HTTP timeout.
     """
     key = _resolve_openai_key(api_key, base_url)
 
@@ -467,12 +479,15 @@ def invoke_openai(
     # Keyed on the PUBLIC OpenAI API only, not on is_managed_openai_cloud():
     # GLM's thinking models can take minutes per call, so they share the
     # generous local read timeout instead of the 60s cloud one.
-    timeout = _HTTP_TIMEOUT if is_public_openai(base_url) else _LOCAL_HTTP_TIMEOUT
+    if timeout:
+        http_timeout = httpx.Timeout(timeout)
+    else:
+        http_timeout = _HTTP_TIMEOUT if is_public_openai(base_url) else _LOCAL_HTTP_TIMEOUT
     mode = _structured_output_mode(base_url) if _forced_tool(body) is not None else "tools"
 
     def _post(structured_mode: str) -> httpx.Response:
         request = _to_openai_request(body, model_id, structured_mode)
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=http_timeout) as client:
             return client.post(url, headers=headers, json=request)
 
     response = _post(mode)

@@ -41,11 +41,19 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     settings = ctx.settings
     _scan_config = ctx._scan_cfg
 
+    def _settings_view() -> dict:
+        """settings.to_dict() as the API shows it: hmac rule keys masked, same
+        as GET /api/settings/match-replace (the key is never echoed back)."""
+        from dast.proxy.proxy_settings import masked_rule
+        view = settings.to_dict()
+        view["match_replace"] = [masked_rule(r) for r in view.get("match_replace", [])]
+        return view
+
     @router.get("/api/settings")
     async def get_settings():
         if settings is None:
             return {"bypass_domains": [], "hidden_extensions": []}
-        return settings.to_dict()
+        return _settings_view()
 
     @router.post("/api/settings/scope")
     async def add_scope(body: dict):
@@ -87,7 +95,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": "settings not available"}, status_code=503)
         if not settings.load_project(project_id):
             return JSONResponse({"error": "project not found"}, status_code=404)
-        return settings.to_dict()
+        return _settings_view()
 
     @router.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str):
@@ -383,8 +391,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             ctx.status_cache.clear()
             ctx.status_cache_ts[0] = 0.0
         if "llm_call_budget" in body:
-            # Cap on LLM calls for this run (0 = unlimited). A new
-            # value starts a new count (purpose_gate.set_call_budget).
+            # Cap on LLM calls per run (0 = unlimited). A "run" (the window the
+            # count covers) starts when an autonomous run begins with no other
+            # autonomous run already active (concurrent runs share it), or when
+            # the limit itself changes here (purpose_gate.set_call_budget).
+            # Ambient scanning between runs counts toward the current window.
             try:
                 _scan_config["llm_call_budget"] = max(0, min(1_000_000, int(body["llm_call_budget"] or 0)))
             except (TypeError, ValueError):

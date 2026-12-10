@@ -83,6 +83,28 @@ def test_render_sh_quotes_spaces() -> None:
     assert render({"SSL_CERT_FILE": "/a b/c.pem"}, "sh") == "export SSL_CERT_FILE='/a b/c.pem'"
 
 
+def test_route_missing_ca_does_not_echo_path(tmp_path) -> None:
+    # The /api/proxy-env route must not leak the CA filesystem path in its error
+    # body (CodeQL py/stack-trace-exposure) — fixed message, detail only logged.
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dast.proxy.api.proxy_routes import make_router
+
+    missing = tmp_path / "nope.crt"
+    ctx = SimpleNamespace(ca=SimpleNamespace(ca_cert_path=missing, ca_cert_pem=""),
+                          proxy_host="127.0.0.1", proxy_port=8080,
+                          store=None, scan_queue=None, scan_queue_state=None)
+    app = FastAPI()
+    app.include_router(make_router(ctx))
+    r = TestClient(app).get("/api/proxy-env")
+    assert r.status_code == 404
+    assert r.json()["error"] == "CA certificate not found — start `dast-ai proxy` once to create it"
+    assert str(tmp_path) not in r.text
+
+
 def test_cli_prints_exports(ca, monkeypatch) -> None:
     from dast.cli import main
     monkeypatch.setattr("dast.proxy.proxy_env._default_ca_path", lambda: ca)

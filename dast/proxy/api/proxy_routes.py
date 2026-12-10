@@ -175,7 +175,12 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         try:
             env = proxy_env(host, ctx.proxy_port, ca_cert_path=ctx.ca.ca_cert_path)
         except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            # Fixed message, detail only in the log: never echo the CA path back
+            # to the client (CodeQL py/stack-trace-exposure).
+            logger.warning("proxy-env: CA missing", error=str(exc))
+            return JSONResponse(
+                {"error": "CA certificate not found — start `dast-ai proxy` once to create it"},
+                status_code=404)
         return {"env": env, "script": render(env, shell if shell in ("sh", "fish", "powershell") else "sh")}
 
     @router.post("/api/client-error")

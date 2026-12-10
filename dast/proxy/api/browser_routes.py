@@ -242,6 +242,51 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             for s in store.get_named_sessions()
         ]
 
+    @router.post("/api/named-sessions")
+    async def create_named_session(body: dict):
+        """Register a named session (multi-account) from cookies/headers the
+        operator already has — no browser needed.
+
+        Body: {name, role?, domain?, cookies?: {name: value} | [playwright cookie
+        dicts], auth_headers?: {header: value}, replace?: bool}. A {name: value}
+        cookie map needs ``domain`` (the host the cookies belong to)."""
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"}, status_code=400)
+        unknown = sorted(set(body) - {"name", "role", "domain", "cookies", "auth_headers", "replace"})
+        if unknown:
+            return JSONResponse({"error": f"unexpected field(s): {', '.join(unknown)}"}, status_code=400)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return JSONResponse({"error": "name required"}, status_code=400)
+        role = str(body.get("role") or "user").strip()
+        raw_cookies = body.get("cookies") or {}
+        auth_headers = body.get("auth_headers") or {}
+        if not isinstance(auth_headers, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in auth_headers.items()):
+            return JSONResponse({"error": "auth_headers must be a {header: value} object"}, status_code=400)
+        domain = str(body.get("domain") or "").strip().lstrip(".").lower()
+        if isinstance(raw_cookies, dict):
+            if raw_cookies and not domain:
+                return JSONResponse({"error": "domain required with a {name: value} cookie map"},
+                                    status_code=400)
+            cookies = [{"name": str(k), "value": str(v), "domain": domain, "path": "/"}
+                       for k, v in raw_cookies.items()]
+        elif isinstance(raw_cookies, list) and all(isinstance(c, dict) for c in raw_cookies):
+            cookies = [dict(c, domain=(c.get("domain") or domain)) for c in raw_cookies]
+            if any(not c.get("domain") for c in cookies):
+                return JSONResponse({"error": "every cookie needs a domain"}, status_code=400)
+        else:
+            return JSONResponse({"error": "cookies must be an object or a list"}, status_code=400)
+        if not cookies and not auth_headers:
+            return JSONResponse({"error": "provide cookies and/or auth_headers"}, status_code=400)
+        exists = any(s.name == name for s in store.get_named_sessions())
+        if exists and not body.get("replace"):
+            return JSONResponse({"error": f"session {name!r} exists (pass replace: true)"},
+                                status_code=409)
+        session = store.save_named_session_from_playwright(name, role, cookies, auth_headers)
+        return {"ok": True, "name": session.name, "role": session.role,
+                "cookie_count": len(session.cookies), "auth_headers": sorted(session.auth_headers)}
+
     @router.delete("/api/named-sessions/{name}")
     async def delete_named_session(name: str):
         ok = store.delete_named_session(name)

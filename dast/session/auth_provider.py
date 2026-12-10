@@ -300,12 +300,13 @@ _STORAGE_TOKEN_KEYS = ("access_token", "accessToken", "token", "id_token", "idTo
 _JWT_SHAPE = _re.compile(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
 
 
-def _jwts_in_storage_value(value: str) -> List[str]:
-    """JWTs held by one storage value: the value itself, or (one level of)
-    JSON with token-named fields — never a free-text scan."""
+def _jwt_fields_in_storage_value(value: str) -> List[tuple]:
+    """(JWT, JSON field name) pairs held by one storage value: the value itself
+    (field ""), or (one level of) JSON with token-named fields — never a
+    free-text scan."""
     value = (value or "").strip().strip('"')
     if _JWT_SHAPE.match(value):
-        return [value]
+        return [(value, "")]
     if not value.startswith("{"):
         return []
     try:
@@ -313,14 +314,51 @@ def _jwts_in_storage_value(value: str) -> List[str]:
         doc = _json.loads(value)
     except ValueError:
         return []
-    found: List[str] = []
+    found: List[tuple] = []
     holders = [doc] + [v for v in doc.values() if isinstance(v, dict)] if isinstance(doc, dict) else []
     for holder in holders:
         for key in _STORAGE_TOKEN_KEYS:
             v = holder.get(key)
             if isinstance(v, str) and _JWT_SHAPE.match(v.strip()):
-                found.append(v.strip())
+                found.append((v.strip(), key))
     return found
+
+
+def _jwts_in_storage_value(value: str) -> List[str]:
+    """JWTs held by one storage value (see :func:`_jwt_fields_in_storage_value`)."""
+    return [token for token, _field_name in _jwt_fields_in_storage_value(value)]
+
+
+# "refresh" anywhere in the key/field name; an ID token only as a whole word
+# (the negative look-behind keeps `paid_token`/`valid_token` out of the match)
+# but still catches `id_token` and `app.idToken`.
+_REFRESH_NAME = _re.compile(r"refresh", _re.IGNORECASE)
+_ID_TOKEN_NAME = _re.compile(r"(?<![a-z])id_?token", _re.IGNORECASE)
+
+
+def _token_kind(token: str, hint: str) -> str:
+    """Classify a stored JWT as ``"refresh"``, ``"id"`` or ``"access"`` — by the
+    storage key / JSON field it sits under, or by its own ``typ`` (Keycloak:
+    ID/Refresh/Offline) or ``token_use`` (Cognito: id) claim. Refresh and ID
+    tokens sit next to the access token and often outlive it; a refresh token
+    must never be used as a Bearer (nor sprayed into probe requests), and an API
+    rejects an ID token as a Bearer, so it is only a last-resort fallback."""
+    hint = hint or ""
+    if _REFRESH_NAME.search(hint):
+        return "refresh"
+    if _ID_TOKEN_NAME.search(hint):
+        return "id"
+    try:
+        from dast.utils.jwt import decode_jwt_claims
+        claims = decode_jwt_claims(token) or {}
+    except Exception:
+        return "access"
+    kind = str(claims.get("typ") or claims.get("token_use") or "").lower()
+    if kind in ("refresh", "offline"):
+        return "refresh"
+    if kind == "id":
+        return "id"
+    return "access"
 
 
 def storage_bearer(store: Any, host: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -337,6 +375,7 @@ def storage_bearer(store: Any, host: str, now: Optional[float] = None) -> Option
         parts = host.lower().split(".")
         domain_suffix = ".".join(parts[-2:]) if len(parts) >= 2 else host.lower()
         best: Optional[Dict[str, Any]] = None
+        best_rank: tuple = ()
         for origin in origins:
             origin_host = (urlparse(str(origin.get("origin", ""))).hostname or "").lower()
             if not origin_host or not (origin_host == domain_suffix or origin_host.endswith("." + domain_suffix)
@@ -344,16 +383,26 @@ def storage_bearer(store: Any, host: str, now: Optional[float] = None) -> Option
                 continue
             items = list(origin.get("localStorage") or []) + list(origin.get("sessionStorage") or [])
             for item in items:
-                for token in _jwts_in_storage_value(str(item.get("value", ""))):
+                item_name = str(item.get("name", ""))
+                for token, field_name in _jwt_fields_in_storage_value(str(item.get("value", ""))):
                     exp = decode_jwt_exp(token)
                     if exp is not None and exp < now:
+                        continue
+                    kind = _token_kind(token, f"{item_name} {field_name}")
+                    # A refresh token is never a usable Bearer — drop it entirely,
+                    # even when it is the only stored JWT.
+                    if kind == "refresh":
                         continue
                     rec = {"token": token, "exp": exp, "auth_endpoint": "",
                            "captured_at": now, "source_entry_id": "",
                            "matched_host": origin_host,
-                           "source": f"storage:{str(item.get('name', ''))[:60]}"}
-                    if best is None or (exp or float("inf")) > (best["exp"] or float("inf")):
-                        best = rec
+                           "source": f"storage:{item_name[:60]}"}
+                    # An access token beats an ID token whatever their lifetimes
+                    # (an ID token stays only as a lower-ranked fallback); among
+                    # equals the latest exp wins.
+                    rank = (kind != "id", exp or float("inf"))
+                    if best is None or rank > best_rank:
+                        best, best_rank = rec, rank
         return best
     except Exception:
         return None

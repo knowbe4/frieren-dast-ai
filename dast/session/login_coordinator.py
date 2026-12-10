@@ -107,6 +107,19 @@ class LoginCoordinator:
             logger.debug("login coordinator: breaker reset failed", error=str(exc)[:120])
             return False
 
+    def request_reauth(self, reason: str) -> bool:
+        """Ask the scan-time re-auth worker to log in again (e.g. an SSO session expired
+        and cannot be refreshed in place). Goes through the worker's cooldown and breaker
+        like any expiry signal. Returns False when no worker is registered or the breaker
+        is tripped — the caller then tells the operator to re-login manually."""
+        if self._refresh_worker is None:
+            return False
+        try:
+            return bool(self._refresh_worker.request_reauth(reason))
+        except Exception as exc:  # noqa: BLE001 — best-effort, never break the caller
+            logger.warning("login coordinator: re-auth request failed", error=str(exc)[:120])
+            return False
+
 
 _COORDINATOR: Optional[LoginCoordinator] = None
 

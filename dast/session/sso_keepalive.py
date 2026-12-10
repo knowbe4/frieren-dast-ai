@@ -1,12 +1,17 @@
 """Keep an SSO-authenticated scan alive between the scan worker and the CheckTarget adapter.
 
-Two halves, because the adapter is synchronous and must not send requests:
+:func:`keep_sso_session_alive` is the scan worker's single entry point. Two halves,
+because the adapter is synchronous and must not send requests:
 
 - :func:`ensure_fresh_sso_bearer` (async, called by the scan worker right before the
   adapter): when the entry's Bearer was issued by an observed OIDC flow and is expired or
   inside the expiry margin, and history holds nothing fresher, run the refresh-token grant.
 - :func:`replacement_bearer` (sync, called by the adapter): the fresh access token the
   tracker now holds for that flow, to swap into the probe headers.
+
+Sessions that cannot be refreshed in place — a SAML SP session past its IdP-declared
+``SessionNotOnOrAfter``, or an OIDC flow whose refresh token was rejected — are handed to
+the existing re-login path (:mod:`dast.session.sso_relogin`), once per expiry.
 """
 
 from __future__ import annotations
@@ -96,7 +101,37 @@ async def ensure_fresh_sso_bearer(store: Any, entry: Any, *, client: Any = None,
             logger.info("SSO bearer could not be refreshed before the probe",
                         url=str(getattr(entry, "url", ""))[:200], reason=outcome.reason,
                         permanent=outcome.permanent)
+            if outcome.permanent and tracker.claim_oidc_relogin(flow):
+                from dast.session.sso_relogin import request_sso_relogin
+                request_sso_relogin(host or flow.token_endpoint, protocol="oidc",
+                                    endpoint=flow.token_endpoint, reason=outcome.reason)
         return outcome
     except Exception as exc:  # noqa: BLE001 — the scan continues with the captured token
         logger.warning("SSO bearer refresh failed", error=str(exc))
         return None
+
+
+def check_saml_session(store: Any, entry: Any, now: Optional[float] = None) -> bool:
+    """Time-based SAML expiry for *entry*'s host: when the SP session established by a
+    SAMLResponse is past ``SessionNotOnOrAfter``, mark it expired and request ONE re-login.
+    Returns True when a re-login was queued. Never raises."""
+    try:
+        tracker = tracker_for(store)
+        if tracker is None:
+            return False
+        host = urlparse(str(getattr(entry, "url", "") or "")).hostname or ""
+        if not host or tracker.saml_session(host) is None:
+            return False
+        if tracker.check_saml_lifetime(host, now):
+            return tracker.request_saml_relogin(host)
+        return False
+    except Exception as exc:  # noqa: BLE001 — the scan continues either way
+        logger.warning("SAML session check failed", error=str(exc))
+        return False
+
+
+async def keep_sso_session_alive(store: Any, entry: Any, *, client: Any = None) -> None:
+    """The scan worker's pre-probe step: refresh an expiring OIDC Bearer, and hand an
+    expired SAML session to the re-login path. Never raises."""
+    check_saml_session(store, entry)
+    await ensure_fresh_sso_bearer(store, entry, client=client)

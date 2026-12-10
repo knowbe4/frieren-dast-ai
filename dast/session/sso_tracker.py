@@ -57,6 +57,7 @@ class OidcFlow:
     last_failure: str = ""
     retry_after: float = 0.0
     refresh_count: int = 0
+    relogin_requested: bool = False
     access_token: str = field(repr=False, default="")
     refresh_token: str = field(repr=False, default="")
     client_secret: str = field(repr=False, default="")
@@ -80,6 +81,7 @@ class OidcFlow:
         if refresh_token:
             if refresh_token != self.refresh_token:
                 self.refresh_dead = False
+                self.relogin_requested = False
                 self.last_failure = ""
             self.refresh_token = refresh_token
         self.access_exp = expires_at
@@ -244,8 +246,10 @@ class SsoTracker:
                 session.idp_url = obs.idp_url
             if obs.observed_at <= session.established_at:
                 return  # the AuthnRequest that LED to the current session
-        self.mark_saml_expired(obs.sp_host, f"SP redirected to the IdP ({obs.binding} binding)",
-                               now=obs.observed_at)
+        if self.mark_saml_expired(obs.sp_host,
+                                  f"SP redirected to the IdP ({obs.binding} binding)",
+                                  now=obs.observed_at):
+            self.request_saml_relogin(obs.sp_host)
 
     # ── OIDC queries / updates ─────────────────────────────────────────────
 
@@ -321,6 +325,26 @@ class SsoTracker:
             if session is None or not session.expired or session.relogin_requested:
                 return False
             session.relogin_requested = True
+            return True
+
+    def request_saml_relogin(self, host: str) -> bool:
+        """Request ONE re-login for an expired SP session (never by re-posting the captured
+        assertion — it is single-use). Returns True when a re-login was queued."""
+        if not self.claim_relogin(host):
+            return False
+        session = self.saml_session(host)
+        if session is None:
+            return False
+        from dast.session.sso_relogin import request_sso_relogin
+        return request_sso_relogin(session.sp_host, protocol="saml", endpoint=session.acs_url,
+                                   reason=session.expired_reason)
+
+    def claim_oidc_relogin(self, flow: OidcFlow) -> bool:
+        """True once per dead refresh token: the caller that wins requests the re-login."""
+        with self._lock:
+            if not flow.refresh_dead or flow.relogin_requested:
+                return False
+            flow.relogin_requested = True
             return True
 
     # ── export ─────────────────────────────────────────────────────────────

@@ -210,10 +210,11 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     logger.warning("Active plugins failed", url=entry.url, error=str(exc))
 
             # SSO keep-alive: refresh an OIDC access token that is about to
-            # expire before the adapter builds the target (the adapter swaps it in).
+            # expire before the adapter builds the target (the adapter swaps it in), and
+            # hand an expired SAML session to the re-login path.
             try:
-                from dast.session.sso_keepalive import ensure_fresh_sso_bearer
-                await ensure_fresh_sso_bearer(runner._store, entry)
+                from dast.session.sso_keepalive import keep_sso_session_alive
+                await keep_sso_session_alive(runner._store, entry)
             except Exception as exc:
                 logger.warning("SSO keep-alive failed", url=entry.url, error=str(exc))
 

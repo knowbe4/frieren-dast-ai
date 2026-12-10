@@ -92,11 +92,15 @@ def record(host_or_url: str, outcome: str, *, strategy: str = "", endpoint: str 
            body_shape: str = "", success_url: str = "", reason: str = "",
            verified: Optional[bool] = None) -> Optional[str]:
     """Append one login-attempt record for a host. Returns the host key, or None on bad
-    input / write error. ``outcome`` must be "success" or "error". ``verified`` records
-    whether a structural session probe confirmed the success (None = not probed). Never
-    writes secrets."""
+    input / write error. ``outcome`` must be "success", "error" or "expired". ``verified``
+    records whether a structural session probe confirmed the success (None = not probed).
+    Never writes secrets.
+
+    "expired" records that a working session ENDED (e.g. an SSO session timed out and a
+    re-login was requested). It is informational only: unlike "error" it does not
+    invalidate the learned endpoint or the winning strategy — the login itself still works."""
     host = _normalise_host(host_or_url)
-    if not host or outcome not in ("success", "error"):
+    if not host or outcome not in ("success", "error", "expired"):
         return None
     # Key by the site (product-group) so all of a product's login hosts (e.g. an SSO identity host
     # + the app host) share one journal; falls back to the bare host when ungrouped.

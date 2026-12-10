@@ -208,11 +208,15 @@ class CmdiAgent(VulnAgent):
             if finding:
                 return [finding]
 
+        oob_unconfirmed: Optional[AgentFinding] = None
         if collaborator is not None:
             finding = await self._probe_oob(
                 target, client, [p for p in probe_params if p.get("name")], collaborator)
-            if finding:
+            if finding and finding.bypass_validation:
                 return [finding]
+            # DNS-only interaction (left to the validator): not proof on its own —
+            # the time-based phase still runs and wins if it confirms.
+            oob_unconfirmed = finding
 
         for param in probe_params:
             if not param.get("name"):
@@ -223,7 +227,7 @@ class CmdiAgent(VulnAgent):
             if finding:
                 return [finding]
 
-        return findings
+        return [oob_unconfirmed] if oob_unconfirmed is not None else findings
 
     async def _probe_output(
         self,
@@ -413,6 +417,17 @@ class CmdiAgent(VulnAgent):
             return collab_api.callback_host(collaborator, token)
 
         dns_capable = collab_api.supports(collaborator, "dns")
+
+        def proven(payload: str, token: str) -> bool:
+            # A hit is proof of execution only when it is more than a bare DNS
+            # lookup on a curl/wget payload (a resolver/WAF/log pipeline resolves
+            # hosts it merely sees). An nslookup payload's whole point IS the DNS
+            # lookup, so for it DNS alone counts. hit_protocols is None on the
+            # local listener (HTTP-only), so != {"dns"} and behaviour is unchanged.
+            return collaborator.was_hit(token) and (
+                "nslookup" in payload
+                or collab_api.hit_protocols(collaborator, token) != {"dns"})
+
         sent: List[tuple] = []
         for param in params:
             for payload, token in build_oob_payloads(
@@ -420,17 +435,28 @@ class CmdiAgent(VulnAgent):
                     url_for=url_for, dns_host_for=dns_host_for if dns_capable else None):
                 resp = await self._send_probe(target, client, param, payload)
                 sent.append((param, payload, token, resp))
-                if collaborator.was_hit(token):
+                if proven(payload, token):
                     break
-            if sent and collaborator.was_hit(sent[-1][2]):
+            if sent and proven(sent[-1][1], sent[-1][2]):
                 break
         if not sent:
             return None
-        if not any(collaborator.was_hit(t) for _, _, t, _ in sent):
+        if not any(proven(p, t) for _, p, t, _ in sent):
             await asyncio.sleep(collab_api.settle_seconds(collaborator, _OOB_SETTLE_S))
             await collab_api.sync(collaborator)
+        dns_only: Optional[tuple] = None
         for param, payload, token, resp in sent:
             if not collaborator.was_hit(token):
+                continue
+            if "nslookup" not in payload and \
+                    collab_api.hit_protocols(collaborator, token) == {"dns"}:
+                # A curl/wget payload whose callback host was only RESOLVED: no
+                # HTTP request arrived, so the command is not proven to have run
+                # (a URL scanner, WAF or log pipeline resolves hostnames it sees
+                # in input too — the same reason the SSRF agent does not confirm
+                # on DNS alone). Keep looking for a real callback; report this
+                # one unconfirmed if nothing stronger turns up.
+                dns_only = dns_only or (param, payload, token, resp)
                 continue
             raw_req, raw_resp = _fmt_http_pair(resp) if resp is not None else ("", "")
             log_event("cmdi", "finding",
@@ -459,6 +485,30 @@ class CmdiAgent(VulnAgent):
                 raw_response=raw_resp[:2000],
                 extracted_data={"note": "command execution proven by token-scoped callback",
                                 "callback_token": token},
+            )
+        if dns_only is not None:
+            param, payload, token, resp = dns_only
+            raw_req, raw_resp = _fmt_http_pair(resp) if resp is not None else ("", "")
+            return AgentFinding(
+                title="External Service Interaction (DNS) — Possible Blind Command Injection",
+                proof_level=2,
+                proof_step="dns_lookup_only",
+                severity="medium",
+                cwe="CWE-78",
+                attack_type="cmdi",
+                evidence=(
+                    f"Parameter '{param['name']}' with payload {payload!r}: the collaborator "
+                    f"host for token {token!r} was resolved (DNS) but the HTTP request the "
+                    f"injected command would make never arrived — the server (or something in "
+                    f"front of it) looked the host up; command execution is not proven."
+                ),
+                payload=payload,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=False,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
             )
         return None
 

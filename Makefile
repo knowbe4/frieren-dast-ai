@@ -15,7 +15,7 @@ SHELL := /bin/sh
         ca-path ca-trust ca-untrust \
         desktop desktop-install desktop-dist desktop-dist-mac desktop-dist-win desktop-dist-linux desktop-test \
         test test-fast test-integration lint ci check evals secrets-scan secrets-tools \
-        version bump-version clean
+        version bump-version release-notes clean
 
 # ---- Platform -------------------------------------------------------------
 # Normalised host OS / CPU, for this file and later packaging/installer targets.
@@ -503,11 +503,29 @@ version: ## Show the dast-ai version, git commit, platform and tool versions
 	@echo "uv         $$(uv --version 2>/dev/null || echo 'not installed (make bootstrap)')"
 
 # The version is duplicated in pyproject.toml, desktop/package.json, and
-# docs/ARCHITECTURE.md; this bumps all 3 atomically instead of by hand.
+# docs/ARCHITECTURE.md; this bumps all 3 atomically instead of by hand, plus
+# the project's own entry in uv.lock and desktop/package-lock.json.
 bump-version: ## Sync a new version across pyproject.toml, package.json and docs (VERSION=x.y.z)
 	@if [ -z "$(VERSION)" ]; then \
 		echo "Usage: make bump-version VERSION=x.y.z"; exit 1; fi
 	uv run python scripts/bump_version.py $(VERSION)
+
+# Body of the "## [x.y.z]" section, without its heading and surrounding blank
+# lines: the notes for `gh release create --notes-file`. See docs/RELEASING.md.
+release-notes: ## Print a version's docs/CHANGELOG.md section, the GitHub Release notes (VERSION=x.y.z)
+	@if [ -z "$(VERSION)" ]; then \
+		echo "Usage: make release-notes VERSION=x.y.z" >&2; exit 1; fi
+	@awk -v v='$(VERSION)' ' \
+		index($$0, "## [" v "]") == 1 { found = 1; on = 1; next } \
+		on && (/^## \[/ || /^\[[^]]*\]: /) { on = 0 } \
+		on { buf[++n] = $$0 } \
+		END { \
+			if (!found) exit 3; \
+			s = 1; while (s <= n && buf[s] ~ /^[ \t]*$$/) s++; \
+			e = n; while (e >= s && buf[e] ~ /^[ \t]*$$/) e--; \
+			for (i = s; i <= e; i++) print buf[i] \
+		}' docs/CHANGELOG.md || { \
+		echo "ERROR: no '## [$(VERSION)]' section in docs/CHANGELOG.md" >&2; exit 1; }
 
 # Never touches .venv, .env, ~/.dast-ai, scan-results or node_modules, and does
 # not descend into hidden directories (nested git worktrees live there).

@@ -58,6 +58,7 @@ def _print_findings(findings, output_dir: str) -> None:
 # ---------------------------------------------------------------------------
 
 @click.group()
+@click.version_option(package_name="dast-ai", prog_name="dast-ai")
 @click.option("--debug", is_flag=True, default=False, help="Enable debug logging")
 def main(debug: bool):
     configure_logging("DEBUG" if debug else "INFO")

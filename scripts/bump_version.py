@@ -7,6 +7,8 @@ so they drift apart over time — this repo sat at 0.8.0 in all of them for
 months while everything else moved on. This script is the fix: it never
 decides *when* to bump (that stays a human/product judgement call — major vs
 minor vs patch), only that a bump touches every location in one atomic pass.
+It also rewrites the project's own version line in uv.lock and
+desktop/package-lock.json, which otherwise drift until the next lock run.
 
 Usage:
     uv run python scripts/bump_version.py 0.9.0
@@ -35,6 +37,7 @@ class VersionSite:
     path: Path
     pattern: re.Pattern
     replacement_template: str  # {version} placeholder
+    count: int = 1  # occurrences that must be replaced
 
 
 def _read_current_version() -> str:
@@ -64,6 +67,19 @@ def _sites(new_version: str) -> list[VersionSite]:
             pattern=re.compile(r"\*\*Version:\*\*\s*[\d.]+"),
             replacement_template=f"**Version:** {new_version}",
         ),
+        # Lock files record the project's own version too. Only that line is
+        # rewritten; dependencies stay as resolved (no uv lock / npm install).
+        VersionSite(
+            path=_REPO_ROOT / "uv.lock",
+            pattern=re.compile(r'^(name = "dast-ai"\nversion = ")[^"]+"', re.MULTILINE),
+            replacement_template=rf'\g<1>{new_version}"',
+        ),
+        VersionSite(
+            path=_REPO_ROOT / "desktop" / "package-lock.json",
+            pattern=re.compile(r'("name": "dast-ai-desktop",\s*"version": ")[^"]+"'),
+            replacement_template=rf'\g<1>{new_version}"',
+            count=2,  # top level and packages[""]
+        ),
     ]
 
 
@@ -84,9 +100,12 @@ def bump_version(new_version: str, today: str | None = None) -> list[Path]:
 
     for site in _sites(new_version):
         text = site.path.read_text()
-        if not site.pattern.search(text):
-            raise RuntimeError(f"Version pattern not found in {site.path}")
-        new_text = site.pattern.sub(site.replacement_template, text, count=1)
+        found = len(site.pattern.findall(text))
+        if found < site.count:
+            raise RuntimeError(
+                f"Version pattern found {found} time(s) in {site.path}, expected {site.count}"
+            )
+        new_text = site.pattern.sub(site.replacement_template, text, count=site.count)
         new_text = _bump_last_updated(new_text, today)
         if new_text != text:
             site.path.write_text(new_text)

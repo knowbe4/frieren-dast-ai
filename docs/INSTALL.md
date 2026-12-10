@@ -76,14 +76,23 @@ template:
 git diff ORIG_HEAD -- .env.example
 ```
 
-Release notes: [CHANGELOG](CHANGELOG.md).
-
-Maintainers bump the version in `pyproject.toml`, `desktop/package.json` and
-`docs/ARCHITECTURE.md` in one step:
+`make update` follows the current branch. To install or pin a released version (tags
+`vX.Y.Z`):
 
 ```bash
-make bump-version VERSION=x.y.z
+git fetch --tags
+git checkout vX.Y.Z
+make deps browsers
 ```
+
+`make update` fails on a tag; run `git checkout main` first. See the installed version:
+
+```bash
+make version                 # version, git tag or commit, platform, tool versions
+uv run dast-ai --version
+```
+
+Release notes: [CHANGELOG](CHANGELOG.md). Maintainers: [Releasing](RELEASING.md).
 
 ## Clean and uninstall
 

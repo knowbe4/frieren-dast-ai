@@ -1,7 +1,7 @@
 # Frieren DAST-AI Architecture
 
-**Version:** 0.9.0
-**Last Updated:** 2026-12-06
+**Version:** 1.0.0
+**Last Updated:** 2026-12-10
 
 ---
 

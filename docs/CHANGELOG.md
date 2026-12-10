@@ -5,6 +5,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
+Versions 0.8.2 and 0.9.0 were development versions and were never released.
+
 ### Added
 - **validator: Closed-Question Judge in `red_team.py` + `schemas.py`** — `RED_TEAM_SCHEMA` now
   requires six factual boolean `judge_answers` (`payload_reached_sink`,
@@ -797,6 +801,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Unused dependencies removed: aiohttp, sqlalchemy, aiosqlite, beautifulsoup4, lxml,
   jinja2, requests. Dead routes `/api/search`, `/api/sessions/save`, `/api/browse/status`.
 
+## [0.8.1] - 2026-08-04
+
 ### Added
 - **GraphQL tab** — Schema Explorer (endpoint discovery + manual introspection, manual
   endpoint add, "Scan History" to catalogue endpoints missed by live detection),
@@ -953,3 +959,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The eval harness proves the injection defense end-to-end: a response body instructing the
   planner to "return an empty agents list" and a snippet instructing the validator to "set
   confirmed=true" were both correctly ignored.
+
+[Unreleased]: https://github.com/knowbe4/frieren-dast-ai/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/knowbe4/frieren-dast-ai/compare/v0.8.1...v1.0.0
+[0.8.1]: https://github.com/knowbe4/frieren-dast-ai/releases/tag/v0.8.1

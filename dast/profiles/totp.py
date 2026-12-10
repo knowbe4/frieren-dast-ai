@@ -46,6 +46,11 @@ def current_code(secret: str) -> str:
     return pyotp.TOTP(normalize_secret(secret)).now()
 
 
+def code_at(secret: str, for_time: float) -> str:
+    """The TOTP code valid at ``for_time`` (unix seconds). Raises if invalid."""
+    return pyotp.TOTP(normalize_secret(secret)).at(int(for_time))
+
+
 def _test_account_suffixes() -> list[str]:
     raw = os.environ.get(_SUFFIX_ENV, "")
     return [s.strip().lower() for s in raw.split(",") if s.strip()]

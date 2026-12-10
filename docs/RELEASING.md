@@ -36,6 +36,9 @@ git push origin vX.Y.Z
 make release-notes VERSION=X.Y.Z | gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file -
 ```
 
+GitHub rejects notes over 125,000 characters. For a section that long (1.0.0 was), publish
+a short summary that links to the changelog instead.
+
 Merge `main` back so `develop` carries the bump:
 
 ```bash

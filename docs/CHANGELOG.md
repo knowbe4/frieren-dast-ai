@@ -65,6 +65,535 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   `http://localhost:11434/v1` (overridable by `AI_BASE_URL` / `OPENAI_BASE_URL`) and never
   sends `OPENAI_API_KEY`; the dashboard's Local model choice now saves as `ollama`, so a stored
   cloud OpenAI key is no longer used for the local server.
+- **Exploration Copilot (`dast/ai/copilot/session.py`, `dast/proxy/api/copilot_service.py`)** — a
+  conversational agent in a new Copilot tab. Each turn it runs one tool from the shared tool layer
+  or replies, and it pauses for the operator to approve an out-of-scope host, log in through a
+  browser handoff, or give direction. Sessions stream over `/ws/copilot`, a pause banner shows on
+  every tab, requests reuse the session already in the proxy cookie jar, and its `send_request`
+  traffic is tagged `copilot` in proxy history (badge and filter).
+- **copilot: autonomous runs (`POST /api/copilot/autonomous`)** — the copilot keeps taking turns
+  toward an objective on the given focus hosts until it declares completion or reaches the
+  tool-call, wall-clock or no-progress budget; an optional login profile seeds the session. Runs can
+  be paused, resumed and stopped, and a need-human reply becomes a guidance pause. AI mode is
+  switched on for the run and restored afterwards; `session_safe` skips that and caps crawls at 20
+  clicks for single-session targets. "Refresh Session" re-reads cookies from the proxy jar.
+- **copilot: complete mode (`mode: "complete"` on `POST /api/copilot/autonomous`)** — a run is not
+  accepted as complete while a REST endpoint is unscanned, a GraphQL operation untested or a UI
+  route unexplored. Breadth is driven by code, per in-scope host: explore until the route frontier
+  drains, `scan_surface` to exhaustion, then the GraphQL and evidence-routed tests; the LLM turns
+  that follow are pointed at business-logic, auth and access-control depth. Default budgets rise to
+  24 h / 2000 tool calls unless the caller sets one.
+- **copilot: read-only mode (`dast/utils/read_only.py`)** — `read_only` on an autonomous run: a
+  network guard on the agent browser and the crawler lets only GET/HEAD/OPTIONS (and GraphQL query
+  POSTs, never mutations) leave the machine, probe and attack tools are refused, the crawler skips
+  action buttons and form submits, and AI auto-scan is off for the run.
+- **copilot: validation-only runs and parallel batches (`POST /api/copilot/validate-batch`)** —
+  `validation_only` confines a run to confirming one finding: no automatic breadth, breadth tools
+  hidden from the menu, and `complete` accepted without the coverage gate. The batch endpoint
+  launches one such run per item in parallel; each session has its own browser and takes cookies and
+  Bearer only from its own named session, so runs on different accounts do not share state. Unknown
+  body keys are rejected and `profile` is accepted for `profile_slug`.
+- **shared tool registry and MCP server (`dast/tools/`, `dast/mcp/server.py`)** — one registry of
+  tools (`send_request`, history, findings, encoding, OOB, recon, login-profile and report-triage
+  tools) drives the copilot and is exposed to external MCP clients by `dast-ai mcp`, a stdio server
+  that talks to a running proxy and dashboard. An out-of-scope send from an MCP client waits for the
+  operator's Allow Once / Always Allow Host / Deny in the dashboard. A plugin marketplace manifest
+  (`.claude-plugin/marketplace.json`, `plugin/`) is included.
+- **Copilot session resume (`dast/proxy/api/copilot_persist.py`)** — each copilot session
+  (conversation, scratchpad, todolist, autonomous counters) is saved to
+  `~/.dast-ai/copilot_sessions/` after every turn (0700, last 30 kept). After a restart, sessions
+  are restored; running autonomous runs come back as `interrupted` and `POST
+  /api/copilot/session/{sid}/continue` (MCP `resume_copilot_session`) resumes them with the original
+  objective and budget.
+- **Recurring autonomous runs (`dast/proxy/scheduler.py`, `api/schedule_routes.py`)** — a running
+  proxy starts saved autonomous runs every N minutes (minimum 5), managed by `/api/schedules` and
+  `dast-ai schedule list|add|remove|enable`, stored in `~/.dast-ai/schedules.json`. The run body
+  goes through the same validation as `/api/copilot/autonomous`; a schedule never overlaps itself.
+  `DAST_SCHEDULER=0` stops firing schedules.
+- **SPA explorer (`dast/proxy/spa_explorer.py`, `ui_route_graph.py`, `explore` tool)** — a
+  frontier-driven traversal that visits every discovered route instead of stopping after a dozen
+  clicks: it waits for the app to render, opens hover/dropdown menus, descends open shadow DOM,
+  follows `routerLink`/hash routes, clicks onClick-only and ARIA-role navigation, and never clicks
+  destructive controls. The visited/frontier route graph is kept on the session (`GET
+  /api/ui-routes`, live readout in the Copilot panel); the crawl worker's `exhaustive` mode uses it.
+  Filling and submitting forms with benign canaries is opt-in (`submit_forms`).
+- **explorer: vision navigation fallback (`dast/proxy/vision_nav.py`)** — with the `vision` flag, a
+  page where the link, DOM and accessibility passes find no new route is screenshotted and the
+  fast-tier multimodal model returns the navigation controls to click by coordinate. `invoke()` /
+  `invoke_json()` accept `image_b64` for it (not for the `openai` / `glm` providers). Complete mode
+  turns it on only after a normal explore of a host found no routes.
+- **login profiles (`dast/profiles/`, Discovery > Logins)** — per-host profiles under
+  `~/.dast-ai/profiles/` with encrypted credentials and saved session, a login flow that can be
+  recorded and replayed (`/api/login-flow/*`), and scan-time re-authentication that replays the flow
+  and falls back to the saved session. A profile can carry a privilege level (unauthenticated / low
+  / medium / high / admin) and capture its session from the proxy cookie jar (Quick Capture).
+  `DAST_PROFILES_KEY` supplies the encryption key from the environment.
+- **adaptive login cascade (`dast/browser/login_cascade.py`, `dast/browser/login_strategies/`)** —
+  one login path behind the copilot, the `browser_login` / `browser_login_adaptive` tools and `POST
+  /api/login/adaptive`. After a still-valid saved session is reused, the order is: deterministic
+  form fill (two-step and SSO forms, scored submit control, open shadow DOM), then a POST of the
+  credentials to the app's JSON auth endpoint when the form cannot be reached (iframe, closed shadow
+  root), then an LLM driving snapshot/fill/click one schema-forced action at a time. Navigation is
+  scope-gated; MFA and CAPTCHA are reported, never brute-forced. Strategies sit in a registry; a
+  saved session that still verifies is reused before any login.
+- **login journal (`dast/session/login_journal.py`)** — every login attempt's outcome and, on
+  success, its shape (strategy, auth endpoint, body variant) is appended per host under
+  `~/.dast-ai/login_journal/`, never secrets. The cascade tries a host's last winning strategy first
+  and the SPA strategy its last known-good endpoint.
+- **TOTP auto-fill for test accounts (`dast/profiles/totp.py`)** — login profiles flagged as test
+  accounts can store an encrypted TOTP seed that is auto-filled at the MFA challenge in headed and
+  headless modes (and through the dashboard adaptive-login route), eliminating manual OTP entry for
+  disposable accounts. The seed is used only when `test_account=True`; the API validates it and
+  never returns it. The SSO domain list is env-extensible (`DAST_SSO_DOMAINS`) so no internal
+  hostnames are committed.
+- **Named sessions over the API (`dast/proxy/api/browser_routes.py`,
+  `dast/session/session_diff.py`)** — `POST /api/named-sessions` registers an identity from
+  cookies/headers without a browser. `GET /api/named-sessions/diff` compares two sessions by
+  identity cookies, auth headers and JWT claim names (never values); `cross_session_idor`, `bfla`
+  and `authz_ladder` are skipped when two sessions are the same identity.
+- **OIDC and SAML session upkeep (`dast/session/sso_tracker.py`, `oidc_refresh.py`,
+  `sso_relogin.py`)** — OIDC authorization-code flows and SAML ACS posts are recognised in captured
+  traffic. A scan Bearer issued by an observed OIDC flow that is about to expire is refreshed with
+  the app's own refresh grant and client authentication (sent directly, never through the proxy). An
+  expired SAML session, or an OIDC flow whose refresh token was rejected, requests one re-login
+  through the re-auth breaker; assertions are never re-posted.
+- **Bearer handling in scans (`dast/session/auth_provider.py`, `check_target_adapter.py`)** — a
+  captured Bearer is swapped for the freshest one on the host shortly before it expires (min(30 s,
+  10 % of its lifetime)) instead of after probes start failing with 401. SPAs that keep the JWT in
+  localStorage/sessionStorage are covered: the captured storage state is searched, preferring access
+  tokens over ID tokens and never returning a refresh token.
+- **Sub-app Bearer map and session priming (`dast/session/subapp_map.py`,
+  `dast/tools/prime_tools.py`)** — a local, uncommitted config (`subapp_map.example.json` ships)
+  maps request-path prefixes to the service and JWT field whose Bearer must be attached. On a 403
+  the copilot primes the sub-app session cookie (`prime_session`) and, failing that, opens the
+  activation page so the SPA mints a working token, then retries once; activation pages are learned
+  from the Referer of the first authenticated call, and a token captured from traffic is preferred
+  over one minted from the session endpoint.
+- **Cross-host / integration token graph (`dast/session/auth_provider.py`)** — Bearer selection
+  gained a cross-host fallback: when no same-apex token exists, a token minted on a sibling host
+  grouped by the service graph (shared issuer/parent/cookie) is attached if its `aud` allows the
+  presenting host, so an identity/SSO or integrated-service token is no longer withheld and the
+  request 403s. The same-apex path is unchanged and always wins.
+- **Automatic API-to-browser fallback (`dast/session/transport_capability.py`)** — when
+  `send_request` still gets a 401 after the Bearer refresh, the request is re-issued through the
+  live browser session (which carries the SPA's in-memory token), within the same read-only gate. A
+  browser success is stored as a per-host `prefer=browser` capability, shown in the context brief
+  and exposed as `get_transport_capability` / `record_transport_capability`.
+- **Bearer-refresh ladder with short-TTL re-mint (`dast/ai/copilot/session.py`,
+  `dast/browser/agent_browser.py`)** — the proactive poll, reactive refetch and full relogin are one
+  escalation ladder (`refresh_bearer`: RESCAN → WAIT_SPA → REFETCH → RELOAD → RELOGIN) with a
+  cost-proportional cooldown, so a burst of 401s can no longer trigger a relogin flood. A RELOAD
+  tier reloads the SPA to force a client re-mint for short-TTL in-memory tokens; `AgentBrowser`
+  exposes a stable `current_url` the location-gated tiers depend on.
+- **durable browser auth state (`dast/proxy/auth_state_store.py`, `browser_session.py`)** — the SPA
+  crawler and explorer seed their browser from the Browse login's Playwright `storage_state`
+  (httpOnly cookies and localStorage), with the proxy cookie jar as fallback; with the jar alone
+  some apps were crawled logged out. The state is written to `~/.dast-ai/auth_storage_state.json`
+  (0600) and reloaded at startup, so a login survives a proxy restart; cookies Playwright would
+  reject are dropped.
+- **startup authorization gate and `--authorized` (`dast/authorization.py`, `dast/cli.py`)** —
+  `dast-ai proxy` asks the operator to confirm they are authorized to test the targets and exits if
+  they decline; `--authorized` (or `make proxy AUTHORIZED=1`) skips the prompt. The desktop app asks
+  the same question in a native dialog before starting the backend, can remember the answer per
+  machine (tray item "Reset authorization prompt"), and honours `AUTHORIZED=1`. Once declared, the
+  copilot is told not to hand turns back for re-confirmation; the per-host scope gate stays.
+- **WebSocket relay, capture and replay (`dast/proxy/ws_relay.py`, `ws_replay.py`,
+  `api/websocket_routes.py`)** — the proxy stripped `Upgrade` as a hop-by-hop header, so WebSocket
+  handshakes never upgraded. `Upgrade: websocket` requests are now relayed over a raw socket,
+  recorded as a 101 history entry, and their messages captured per connection (200 connections, 1000
+  messages, 64 KiB per message; out-of-scope sockets are relayed but not captured). A new Proxy >
+  WebSockets sub-tab lists connections and messages and replays an edited client message on a fresh
+  socket, optionally after the messages captured before it; replays refuse out-of-scope,
+  self-targeting and dead hosts. CONNECT tunnels that do not start with a TLS ClientHello (plain
+  `ws://`) are served as cleartext HTTP.
+- **ws_injection agent (`dast/agents/ws_injection_agent.py`)** — replays each captured JSON (or
+  socket.io `42[...]`) client message as a baseline, then injects SQLi and XSS payloads into each
+  string or number field (auth-token keys skipped) on a fresh socket. A SQL error absent from the
+  baseline is confirmed; an unencoded reflection is reported unconfirmed for the validator.
+- **Durable traffic archive (`dast/proxy/traffic_store.py`)** — every proxied exchange is also
+  written, off the proxy thread, to a SQLite archive with full-text search over URL, headers and
+  bodies (`~/.dast-ai/traffic.db`, created 0600 with its WAL files; bodies capped at 1 MB, oldest
+  rows pruned). `/api/history/archive/*` and the "Past runs" button search earlier runs.
+  `DAST_TRAFFIC_DB=0` disables it.
+- **HMAC re-sign rewrite rule (`dast/proxy/proxy_settings.py`)** — a `hmac` match&replace rule
+  recomputes a signature header from a template (`{method}`, `{path}`, `{query}`, `{body}`,
+  `{header:NAME}`) after every other rule. The key is masked in every settings response and the
+  settings file is written 0600; encoded bodies are left alone.
+- **`dast-ai proxy-env` (`dast/proxy/proxy_env.py`)** — prints `HTTP(S)_PROXY` plus the CA variables
+  curl/OpenSSL, Python requests, Node, Git, pip and the AWS CLI read (a combined public-roots +
+  Frieren bundle where the variable replaces the system store), so command-line tools route through
+  the proxy without TLS errors. Also served as `GET /api/proxy-env`.
+- **nmap and nuclei import (`dast/importers/scan_output_import.py`)** — `POST
+  /api/history/import/nmap` (XML) turns each open HTTP(S) service into a history entry; `POST
+  /api/history/import/nuclei` (JSONL) turns each finding into an unconfirmed candidate queued for
+  the scan pipeline, so Frieren re-tests it against the live target. Re-importing the same output
+  adds nothing. MCP tool `import_scan_output`.
+- **intercept: original vs modified diff (`dast/proxy/intercept_store.py`)** — an intercepted
+  request or response keeps a snapshot of how it first arrived, and the intercept editor has a Diff
+  toggle showing a line-by-line diff against the current edit.
+- **global HTTP-history search (`dast/proxy/history_search.py`, `/api/history/search`)** — searches
+  method, URL, status, headers and full bodies of stored entries, replacing the client-side filter
+  on the path.
+- **attack-chain validation (`dast/chains/`, `validate_chain` tool)** — runs ordered multi-step
+  chains where later requests use values extracted from earlier responses (`{{var}}`), with a
+  control step that must fail. Every step passes the scope and payload-safety gates before it is
+  sent, tokens and cookies are redacted in the evidence, and the result is confirmed / refuted /
+  needs_auth / blocked / error. A chain is given as a spec or planned by the LLM from report text.
+- **`sqli_probe` tool (`dast/tools/sqli_probe_tools.py`)** — an LLM-free SQL injection probe of one
+  parameter or GraphQL variable (dotted paths reach nested input fields): error, timing and
+  boolean/status differentials, read-only `version()`/`database()`/`user()` proof, and `mode`
+  `blind_boolean`, `blind_time`, `error_visible` or `oast` extraction. Injects into query, body,
+  cookie or an `xml_body` element (optional XML-entity encoding), and sets severity by DBMS.
+- **`xss_probe` tool (`dast/tools/xss_probe_tools.py`, `dast/triage/xss_context.py`)** — injects a
+  marker, classifies the reflection context (HTML, attribute, JS string, href, AngularJS expression
+  or `$parse` sink, raw HTML under CSP), picks or builds the matching payload and confirms only on a
+  marker-matched `alert()` dialog in the agent browser. AngularJS sandbox escapes are built from
+  primitives; raw HTML under CSP is returned as needs-review with an exploit-server PoC, not
+  confirmed.
+- **Deterministic `web_cache_deception_probe` and `prototype_pollution_probe` tools
+  (`dast/tools/web_cache_deception_tools.py`, `dast/tools/protopollute_tools.py`,
+  `dast/triage/protopollute.py`)** — WCD maps path permutations of an authed endpoint, detects a
+  cacheable candidate, and confirms (CWE-525, secret redacted) only when the victim's data survives
+  an anonymous re-read; prototype pollution pollutes a sentinel via URL vectors, verifies
+  `Object.prototype` was polluted in the live page, then walks a gadget library to a JS-exec sink
+  confirmed on a marker-matched dialog (CWE-1321).
+- **`graphql_scope_probe` tool (`dast/tools/graphql_scope_probe_tools.py`)** — varies enum arguments
+  on a GraphQL operation and compares record counts to detect fail-open filter / enum-based
+  access-control bypasses, auto-detecting enum arguments from the cached schema and counting across
+  pagination/relay/nodes/edges/array shapes.
+- **`authz_differential_probe` tool (`dast/tools/authz_diff_tools.py`)** — a single-session,
+  deterministic same-owner BOLA differential: fires one operation against a resource the caller owns
+  (control) and another tenant's resource (target) and classifies the pair (INCONCLUSIVE / NOT
+  CONFIRMED / CONFIRMED / NEEDS REVIEW) with no LLM, recording only on CONFIRMED. Takes cookies from
+  the freshest proxy-history entry for the host, matching sibling subdomains that share a parent
+  domain so a cross-subdomain session is found.
+- **race_condition_probe and graphql_mutation_probe tools (`dast/tools/`)** — `race_condition_probe`
+  fires N identical requests at once and flags more than `max_success` successes (non-GET refused in
+  read-only mode). `graphql_mutation_probe` builds one mutation from the introspected schema; it is
+  a dry run unless `confirm_destructive` and `disposable_tenant` are both set, and is refused in
+  read-only and session-safe modes.
+- **jwt_agent signature control (`dast/agents/jwt_agent.py`)** — before the forged variants, the
+  original token is replayed with a bit-flipped signature; if it is served, one "JWT Signature Not
+  Verified" finding (CWE-347) is reported instead of crediting alg:none or weak-secret variants. A
+  forged variant counts as accepted only when served with status < 400.
+- **copilot tools for proof (`dast/tools/`)** — `record_finding` writes a confirmed finding to the
+  Findings tab (`POST /api/findings/manual` for MCP callers) with an optional `steps` request chain;
+  `idor_probe` runs a write / read / control differential and records the result;
+  `verify_reflection` classifies a payload as rendered raw, encoded or stripped; `match_replace`
+  adds proxy rewrite rules that are removed when the session ends; six `browser_*` tools drive forms
+  with single-use CSRF tokens; `send_request` reports `reflections` and every `set_cookies`.
+- **copilot tools for scanning and recon (`dast/tools/`)** — `crawl` (one SPA crawl of an in-scope
+  seed), `run_scan` (full active scan of one observed endpoint), `scan_surface` (scans every
+  observed, untested in-scope endpoint, one request per endpoint template), `graphql_introspect`,
+  `graphql_sweep` (exercises every query and mutation field; mutations are sent with empty
+  variables) and `get_history` filters (`method`, `path`, `source`, `newest_first`, `entry_id`).
+  `graphql_sweep` falls back to the browser when its canary batch is auth-blocked, and `reset`
+  clears the tested-operation ledger so the same endpoint can be swept again under another account.
+- **copilot: GraphQL tested on discovery; `graphql_fuzz` tool (`dast/tools/graphql_fuzz_tools.py`)**
+  — the driver introspects and sweeps a GraphQL endpoint as soon as it shows up in the run's
+  traffic. When introspection is disabled, `graphql_fuzz` fuzzes the variables of operations
+  captured in history and flags diverging responses; captured operations are a coverage dimension.
+  `graphql_sweep` probes a 5-operation canary batch first and stops early when most probes are
+  auth-blocked.
+- **copilot tools: `test_unauth`, `graphql_type_info`, `graphql_find_sensitive`, `get_bearer_token`
+  (`dast/tools/http_tools.py`, `graphql_tools.py`)** — `test_unauth` sends a request with Cookie,
+  Authorization, CSRF and API-key headers stripped; `graphql_type_info` reads one type from the
+  cached schema (`filter`, `limit`); `graphql_find_sensitive` lists fields named like secrets;
+  `get_bearer_token` reports a host's token status and expiry. `send_request` gains
+  `follow_redirects` and returns up to 500 KB of body.
+- **copilot: named-session and multi-user IDOR tools (`dast/tools/session_tools.py`,
+  `idor_scan_tools.py`)** — `save_login_session`, `list_login_sessions` and `activate_login_profile`
+  persist, list and activate authenticated sessions as named sessions and profiles (results carry
+  counts, never cookie values or passwords); `run_multiuser_idor` runs the cross-session IDOR agent
+  on one endpoint and requires two or more named sessions.
+- **`extract_response` tool (`dast/tools/extract_tools.py`)** — evaluates a dependency-free JSON
+  path or a regex over the FULL captured response body server-side (the turn transcript only shows a
+  preview), returning paginated matched values that always fit the observation; a trimmed body now
+  emits a hint naming the tool so the model reads large arrays/fields instead of giving up.
+- **`upload_to_presigned_url` tool (`dast/tools/upload_tools.py`)** — PUTs raw bytes to a presigned
+  upload URL observed in an in-scope response, attaching no cookie/CSRF/Bearer (the URL is
+  signature-authed). An SSRF guard permits the PUT only when the exact host+path (or a specific
+  in-scope `source_entry_id` whose stored response is read server-side) was seen in scope, so the
+  model never has to copy the long signed URL.
+- **`token_inventory` tool + context brief block (`dast/session/token_inventory.py`,
+  `dast/tools/token_inventory_tools.py`, `GET /api/token-inventory`)** — an on-demand, redacted
+  inventory of every live credential for a host (session cookies, per-sub-app JWT bearers, custom
+  headers, query tokens) built from proxy history: type, where seen, allowlisted non-secret JWT
+  claims, freshness, and a non-reversible fingerprint — never a token or cookie value.
+- **`dispatch_agents` tool and `ScanOutcome` (`dast/tools/scan_tools.py`,
+  `dast/ai/coordinator.py`)** — the copilot can run an exact set of agents on one observed endpoint,
+  bypassing the planner. The coordinator returns a structured outcome (findings, observations,
+  agents run, suggested follow-ups, blockers, needs) that the autonomous driver acts on:
+  re-authenticate on `auth-refresh`, dispatch the follow-ups, surface blockers. The auth-wall check
+  also runs on requests with no parameters.
+- **code lookup tools (`dast/tools/code_tools.py`)** — `code_search`, `code_file`, `code_list` and
+  `code_lookup_path` expose the loaded source of the code-analysis subsystem to the copilot and MCP
+  clients, read-only.
+- **app knowledge store (`dast/app_knowledge/store.py`, `dast/tools/app_knowledge_tools.py`)** —
+  per-host markdown notes under `~/.dast-ai/app_knowledge/` are injected, fenced as untrusted, into
+  the copilot's context; `record_app_knowledge` appends a learned fact and `get_app_token` resolves
+  a sub-app Bearer from the app's session endpoint, returning the decoded account id and entitlement
+  flags but never the token.
+- **placeholder guard (`dast/utils/placeholders.py`)** — `send_request` and the login tools refuse a
+  model stand-in such as `<UNKNOWN>` or `<jwt>` in a URL, header, body or credential before anything
+  is sent; real payloads like `<script>` are not matched.
+- **Findings linked to real traffic (`dast/tools/record_finding_tools.py`, `dast/proxy/ui/js/`)** —
+  `record_finding` takes `evidence_entry_ids` and per-step `entry_id` and links the proxy-history
+  entries that prove the finding instead of a synthetic request; `send_request` returns the entry id
+  it created. The finding card loads the real request and response in a Request | Response viewer
+  and evidence-chain steps are clickable. Scanner and import findings keep their stored raw pair.
+- **BFLA and business-logic classification (`dast/tools/record_finding_tools.py`,
+  `dast/vuln_knowledge/`)** — access-control findings are no longer all IDOR: function-level bypass
+  (BFLA, CWE-862) is separated from object-level IDOR (CWE-639) in the taxonomy, copilot guidance
+  and classifiers, and a business-logic / data-integrity class (CWE-345/284/602) covers flaws that
+  are neither. The hints never block or change a recorded finding.
+- **Validator audit trail (`dast/ai/validator_audit.py`)** — every candidate the validator rejected,
+  held for review or failed on is kept (last 500) with a category taken from the deterministic
+  judge, not from LLM text. `GET /api/ai/validator-verdicts` (host, attack type and verdict filters)
+  and the Coverage section of the AI panel show them. Verdicts are unchanged.
+- **Proof-ladder levels from agents (`dast/ai/agent_base.py`, `dast/report/poc.py`)** —
+  `AgentFinding.proof_level` / `proof_step` are set by the cmdi (output, shell error, time scaling),
+  deserialization URLDNS and LFI canary oracles and used by the POE score. Deterministic
+  cross-session IDOR findings list which of the other identity's fields came back, values masked.
+- **interactsh collaborator backend (`dast/scanners/interactsh_collaborator.py`, `oob_backend.py`)**
+  — blind oracles (SSRF, cmdi OOB, deserialization URLDNS, blind XXE/XSS) can use an interactsh
+  server instead of the built-in listener, which a remote target usually cannot reach. Opt-in in
+  scan settings (`oob_backend`, `interactsh_server_url`, `interactsh_token`); DNS-only callbacks are
+  attributed per token, and a failed registration falls back to the local listener.
+- **Blind command injection over OOB (`dast/agents/cmdi_agent.py`)** — with a collaborator, each
+  parameter gets a fixed set of curl, wget and nslookup templates carrying a per-probe token; an
+  HTTP callback (or a DNS callback for an nslookup payload) is a critical CWE-78 finding. A DNS-only
+  hit for an HTTP payload is medium and left to the validator, and the time-based phase still runs.
+- **Deterministic mass-assignment proof (`dast/agents/business_logic_agent.py`)** — an injected JSON
+  field the client never sent is confirmed (CWE-915) only when the server keeps the value: the agent
+  re-reads the resource and confirms on persistence; echoed but not persisted is held for review.
+  Only exact privilege names (`admin`, `role`, `permissions`, `owner`, `plan`, ...) qualify;
+  everything else goes to the LLM evaluator as before.
+- **MFA: TOTP acceptance window check (`dast/agents/mfa_agent.py`)** — with the host's TOTP seed
+  configured, an invalid control code must be rejected and the code from 150 s ago is then
+  submitted; acceptance is a CWE-1390 finding.
+- **LFI `/proc/self/status` canary (`dast/payloads/lfi.yaml`)** — a `canaries` payload group proven
+  by `TracerPid:` for hosts that filter `/etc/passwd`.
+- **SSRF cloud-metadata confirmation by structure (`dast/agents/ssrf_agent.py`)** — an internal
+  response bypasses the validator only when it has the shape of a real metadata document (AWS IAM
+  credentials or identity document, Azure instance metadata, AWS/GCP/Alibaba index listings) that
+  the baseline lacks.
+- **race-condition and host-header agents (`race_condition_agent.py`, `host_header_agent.py`)** —
+  `race_condition` replays the captured request 5 times concurrently and confirms only when two or
+  more success bodies stay distinct after volatile values are normalised; ambiguous divergence needs
+  an LLM verdict. `host_header` overrides Host / X-Forwarded-Host and confirms on an out-of-band
+  callback (high); reflection in `Location` or absolute URLs goes to the validator.
+- **password-reset agent (`dast/agents/password_reset_agent.py`)** — deterministic checks on
+  reset/change endpoints: invalid token, empty token, token removed, and a token replayed with a
+  different email. A passive rule (`passive_rules/auth_flow.yaml`) marks such endpoints.
+- **Header OOB Scanner plugin (`dast/plugins/header_oob_scanner.py`,
+  `dast/scanners/oob_correlator.py`)** — for each in-scope entry queued for scanning, one probe puts
+  a unique out-of-band hostname in every header of `dast/payloads/oob_headers.yaml` (never Host). An
+  HTTP callback is reported as blind SSRF via that header (high), a DNS-only callback as out-of-band
+  DNS resolution (medium), and a value reflected in the probe response is held for review. No AI;
+  callbacks also show in the Interactions tab.
+- **passive plugins: OAuth flow analyzer, WebSocket observer, JS secret scanner (`dast/plugins/`)**
+  — implicit grant, missing `state`, code flow without PKCE, client credentials in the query string
+  and an unrelated `redirect_uri`; WebSocket handshakes accepted with a cross-origin `Origin`;
+  provider keys and high-entropy values near key-like assignments in JS bundles (evidence shows the
+  first 8 characters only).
+- **passive rule: endpoint accessible without authentication
+  (`passive_rules/auth/unauthenticated_endpoint.yaml`)** — a 200/204 answer to a request with no
+  cookie, Authorization or API-key header, outside known public paths; one per host.
+- **passive rule: CDN signed cookies (`dast/passive_rules/cookies/cdn_signed_cookie_scope.yaml`)** —
+  flags CloudFront signed cookies issued in a response as a lead (once per host) and sends it to AI
+  validation to judge whether the signed resource scope is too broad; the policy and signature
+  values are left out of the evidence.
+- **injection points: path segments, headers and cookies (`dast/proxy/check_target_adapter.py`)** —
+  value-like URL path segments (numeric IDs, UUID/hex identifiers, tokens containing a digit),
+  attacker-influenced request headers (an allowlist plus custom `X-*`) and non-session cookies are
+  fuzzed as parameters with locations `path`, `header` and `cookie`. The SQLi canary covers path
+  parameters, and SQLite / SQLAlchemy errors were added to the SQLi error signatures.
+- **taint markers for stored and second-order flows (`dast/scanners/taint.py`,
+  `dast/plugins/taint_correlator.py`)** — before an endpoint is attacked, one unique benign marker
+  is sent in each of its entry points; a passive plugin reports a finding when a marker shows up in
+  the response of a different endpoint, naming the parameter it was injected through.
+- **SQLi proof of impact (`dast/agents/sqli_exploit.py`)** — after a confirmed injection the agent
+  runs a bounded, read-only extraction of the DBMS version, current database and current user
+  (error-based for MySQL/PostgreSQL/MSSQL/Oracle, UNION-based for SQLite/MySQL/PostgreSQL) and
+  attaches the values to the finding as `extracted_data`, with the extracting request as proof.
+- **Rotating CSRF tokens in probes (`dast/agents/probe_common.py`, `active_checks.py`)** — when an
+  endpoint carries a CSRF parameter, each probe re-reads the source page and substitutes the fresh
+  token; a token that reads the same twice is treated as static.
+- **Control cookies (`dast/scanners/control_cookies.py`)** — a cookie whose invalid values are all
+  answered with a 3xx that re-sets it is app state, not input: after two such payloads the (host,
+  cookie) pair is no longer fuzzed by agents, canaries or active checks.
+- **DB-dialect payload exclusion (`dast/agents/db_dialect.py`, `payload_filter.py`)** — when the
+  backend is fingerprinted as a single known database, SQLi payloads of other dialects are dropped
+  (no `WAITFOR DELAY` or `pg_sleep` at a MySQL target); ambiguous hints strip nothing.
+- **gateway AI provider (`dast/ai/gateway_auth.py`, `dast/ai/providers.py`)** —
+  `AI_PROVIDER=gateway` sends Anthropic Messages API calls to the URL in `GATEWAY_BASE_URL`,
+  authenticated with the OAuth token of the local Claude Code CLI session (macOS Keychain) or
+  `GATEWAY_JWT`; it takes no API key. The dashboard picks its model from the gateway's model list.
+- **GLM (Zhipu AI) provider (`dast/ai/providers.py`, `dast/config.py`)** — `AI_PROVIDER=glm` reuses
+  the OpenAI translator with `GLM_API_KEY` / `GLM_BASE_URL` (international endpoint by default, the
+  mainland one is a preset in AI Settings). GLM hosts are treated as managed cloud: a key is
+  required and structured output uses function calling. The default model is the highest plain
+  `glm-x.y` id in the live catalogue.
+- **Local model provider in AI Settings (`dast/proxy/ui/`, `status_routes.py`)** — a "Local model
+  (Ollama / LM Studio / vLLM)" choice with server presets, live server status, a picker of the
+  installed chat models and a LOCAL pill on the AI badge (`ai_local` in `/api/status`). A public
+  OpenAI URL is refused there.
+- **local-server tuning (`dast/ai/providers.py`, `bedrock_client.py`)** — against a non-public
+  OpenAI-compatible host, structured output uses `response_format` json_schema with a fallback to a
+  forced tool call (`OPENAI_STRUCTURED_OUTPUT`), calls are serialised (`AI_MAX_CONCURRENCY`), the
+  read timeout is 180 s and the adaptive scan budget is multiplied by 4. A tool call the model wrote
+  as text is unwrapped into the decision.
+- **model tier fallback chains (`dast/config.py`, `bedrock_client.py`)** — `AI_FAST_MODEL` /
+  `AI_VALIDATION_MODEL` set the tiers per install, `AI_FAST_MODELS` / `AI_VALIDATION_MODELS` give a
+  comma-separated chain tried in order on a provider error, throttle, timeout or refusal, and
+  `COPILOT_MODEL_TIER` picks the copilot's tier. A safety-classifier refusal raises
+  `AiContentBlockedError`, moves to the next model, and is reported as `safety_blocked` only when
+  the whole chain refuses.
+- **Provider failover (`dast/ai/provider_health.py`, `dast/ai/bedrock_client.py`)** — each call
+  walks `ai_failover_chain` (`AI_FAILOVER_CHAIN`), pushing cooling-down providers back; failures get
+  an exponential cooldown and the provider that answers is promoted. A Bedrock ARN model id is
+  replaced by the new provider's default after a switch, content-policy blocks never fail over, and
+  `/api/ai/availability` reports the serving provider.
+- **Per-profile model downgrade on refusal (`dast/profiles/models.py`,
+  `dast/ai/copilot/session.py`)** — an opt-in profile setting, honoured only under `--authorized`,
+  retries a copilot decision once with a configured fallback model when the gateway safety
+  classifier refuses or the decision fails. Refused (provider, model) pairs are remembered and tried
+  last.
+- **Per-run LLM call budget (`dast/ai/bedrock_client.py`, `purpose_gate.py`)** — scan setting
+  `llm_call_budget` caps provider calls per autonomous run (cache hits are free); once spent, each
+  step falls back to its deterministic path. Each autonomous run starts a fresh count. Set next to
+  the noise profile in the dashboard.
+- **LLM refusal-rate alert (`dast/ai/llm_recorder.py`)** — after 10 provider calls, a purpose
+  refused more than 20 % of the time logs one warning and one dashboard event; the usage snapshot
+  carries per-purpose refusal counts.
+- **opt-in LLM response cache (`dast/ai/response_cache.py`)** — a "Cache AI responses" checkbox in
+  scan config (`ai_response_cache`, off by default) memoises `temperature=0` `invoke_json` calls
+  keyed on provider, model, prompts, schema and `max_tokens` in a 1024-entry LRU. Calls with another
+  or no temperature are never cached, and turning it off clears it.
+- **copilot: `browser_fetch` tool and headed agent browser (`dast/tools/browser_tools.py`,
+  `dast/browser/agent_browser.py`)** — `browser_fetch` sends a scope-gated request with the browser
+  context's cookies (cross-origin, no CORS), adds `X-CSRF-Token` / `X-Requested-With` and the app's
+  own Bearer captured by the proxy, and drops auth headers the model pasted. The agent browser is
+  visible unless `BROWSER_HEADLESS=true`; on an MFA prompt a headed login waits up to 2 minutes for
+  the operator to complete it. `no_csrf` strips the auto-injected CSRF headers while keeping cookie
+  auth, to test whether CSRF protection relies only on SameSite.
+- **copilot: session auth is attached by the tools, and recovered on expiry
+  (`dast/ai/copilot/session.py`, `dast/tools/http_tools.py`)** — `send_request` and the engine
+  inject the active session's cookies, the CSRF header mirrored from the CSRF cookie,
+  `X-Requested-With` and a Bearer captured by the proxy, selected per sub-app; a Cookie or CSRF
+  header pasted by the model is stripped. On a 401 or a redirect to login the copilot refreshes the
+  session itself, up to a full re-login through the cascade (60 s cooldown), and re-runs the request
+  once instead of pausing for the operator.
+- **copilot: profile-bound runs log in at start (`copilot_service.py`)** — a run started with a
+  login profile that has credentials but no captured session logs in through the cascade before the
+  first turn, keeps the credentials for re-login on expiry, and tells the model it is already
+  authenticated; the model never sees the password.
+- **copilot: per-dimension coverage and cross-tenant gate (`copilot_service.py`, `scan_worker.py`)**
+  — the attack types a scan attempted are stored on the entry (`scanned_attack_types`, also when the
+  scan is cancelled) and mapped to injection, access control, cross-tenant, business logic, LLM
+  injection and CSRF. The gaps are listed every turn, and with two or more named sessions `complete`
+  is refused while a scanned endpoint has not been replayed cross-tenant.
+- **copilot: evidence router (`dast/ai/evidence_router.py`)** — maps observed signals to ranked
+  tool/attack recommendations and an avoid list (numeric or UUID ids → sqli + idor, AI endpoints →
+  llm_injection, GraphQL endpoint → sweep; confirmed, ineffective or already-tested types dropped).
+  The list is rendered into the prompt each turn and the unambiguous ones run automatically.
+  `run_scan` takes an optional `attack_types` focus.
+- **copilot: targets come from in-scope traffic, identity providers go last (`copilot_service.py`,
+  `session_store.py`)** — grounding and automatic tests cover every in-scope host seen in captured
+  traffic, not only the focus host. Hosts that look like an identity provider (sso, login, oauth,
+  okta, keycloak, ...) are skipped by auto-scan, `scan_surface` and the automatic tests until a
+  final phase, so probing them cannot end the shared session mid-run. A tool call to a host outside
+  the run's focus hosts takes the operator approve-pause even when the scope preset allows it.
+- **copilot: run guards (`copilot_service.py`, `session.py`)** — soft escalations (asking permission
+  for a safe in-scope step) are answered with an automatic nudge, up to 3 per no-progress streak,
+  instead of a pause; a call that keeps repeating with the same tool, method, URL and body (headers
+  ignored) ends the turn as `stuck_loop`, and 3 such turns end the run; two turns in a row with 5 or
+  more new in-scope requests and no 2xx stop the run after one re-login attempt.
+- **copilot: scanner hand-offs (`copilot_service.py`, `dast/ai/copilot/context_brief.py`)** — an
+  attack type the coordinator suppresses after repeated WAF blocks is handed to a copilot session
+  (once per host and type), and each app-context hypothesis has an "Explore in Copilot" action
+  (`POST /api/copilot/explore-hypothesis`) in place of the blind "Test Now" scan. Turns carry a
+  per-host brief built from the app profile and session intelligence, fenced as untrusted data.
+- **Copilot wrap-up salvage pass (`dast/ai/copilot/wrapup.py`)** — a turn ended by the supervisor
+  (loop watchdog, failure breaker, tool-call ceiling) used to discard anything the model had proven
+  but not yet recorded. A bounded salvage exchange (≤3 fast-tier LLM steps) now runs before the
+  ending lands, able only to call `record_finding` through the same gates as the live loop.
+  Fail-open: any error leaves the reply exactly as it would have been.
+- **Copilot session keep-alive (`dast/proxy/api/copilot_service.py`, `copilot/session.py`)** — while
+  the model is deciding, the focus host is pinged every 120 s so short sliding-window sessions do
+  not expire before the next tool call.
+- **Copilot session cleanup (`dast/proxy/api/copilot_service.py`)** — a background reaper closes
+  session browsers idle for more than 10 minutes, a session ending stuck or in error closes its
+  browser, and `DELETE /api/copilot/session/{sid}` removes a session.
+- **Shared cookie-jar reset (`POST /api/session/cookies/reset`)** — clears a corrupted shared or
+  named cookie jar without restarting the proxy. `activate_login_profile` no longer writes into the
+  shared jar, so switching profiles on one domain stops overwriting the first profile's cookies.
+- **Product-group site identity for learned stores (`dast/session/site_map.py`)** — a local,
+  gitignored `sites.json` maps a site id to its domains/subdomains; `app_knowledge`,
+  `login_journal`, `transport_capability`, activation recipes and sub-app resolution all key off the
+  site id, so a product's sibling hosts (admin console, SSO host, API hosts) share one set of
+  learnings while unmapped hosts keep per-host behaviour. Reads fall back to the legacy per-host
+  file, so existing data still serves; with no config nothing changes.
+- **coordinator: follow-up pass after a confirmed finding (`coordinator_replan` scan-config flag,
+  off by default)** — the attack types implied by this pass's confirmed findings (sqli → ssti/cmdi,
+  idor → auth_bypass, lfi → ssrf) run once more on the same target, within the same budget.
+- **Per-agent cost telemetry (`dast/ai/coordinator.py`)** — each agent logs elapsed time, probes
+  sent and findings when it finishes, and the scan log names the agents the endpoint budget cut off.
+- **Repeater live-session cookie mode (`dast/proxy/api/repeater_routes.py`)** — an opt-in
+  `live_session` body param replaces the Cookie header with the freshest one that actually transited
+  the proxy for the host (domain/sibling-subdomain aware), so replays against short-lived-session
+  targets no longer fail on stale named-session cookies. Off by default; the named-session and
+  hand-pasted paths are unchanged.
+- **Repeater: `session_name` (`repeater_routes.py`)** — `/api/repeater/send` can inject a named
+  session's cookies and CSRF headers.
+- **Browse session control (`POST /api/browse/navigate`, `POST /api/browse/refresh`)** — navigate or
+  reload the active Browse session, or a named browser session with `name`.
+- **scope from scan config; scope hosts in the copilot context (`settings_routes.py`,
+  `context_brief.py`)** — `POST /api/scan-config` accepts `target_hosts` and adds an include scope
+  rule per host; every copilot turn lists the in-scope hosts.
+- **Dashboard: resizable/reorderable history columns, dismissible pause banner, query-string PATH
+  column (`dast/proxy/ui/js/10-state-core.js`, `92-copilot.js`)** — HTTP-history column widths and
+  order are drag-adjustable and persisted in localStorage; the copilot pause banner is dismissible
+  per pause (re-shown on the next pause); the PATH column shows the query string so `/?search=…` is
+  no longer rendered as just `/`; and the copilot Tool-activity panels keep their open state across
+  live re-renders.
+- **Dashboard: copilot starter prompts + consolidated Settings tab (`dast/proxy/ui/index.html`,
+  `dast/proxy/ui/js/92-copilot.js`)** — clickable starter-prompt cards (including a full-pentest
+  group) prefill the composer without auto-sending, substituting the real profile slug when exactly
+  one live profile exists; AI/model/scan-engine config and scope/match-replace/presets/setup are
+  consolidated into one top-level Settings tab (pure DOM relocation, ids/handlers/endpoints
+  preserved).
+- **dashboard: keyboard navigation and ARIA (`dast/proxy/ui/js/97-accessibility.js`)** — tab bars
+  have tablist roles with arrow / Home / End navigation, history rows and host items can be focused
+  and activated with Enter / Space, Escape closes modals, the confirm dialog traps focus, and a
+  visible focus ring replaces `outline:none`.
+- **dashboard: first-run guide (`dast/proxy/ui/js/98-onboarding.js`)** — a short welcome explains
+  the proxy setup steps on first run (remembered in `localStorage`), links to the proxy settings,
+  and can be reopened from a "?" button in the top bar.
+- **Interactions: finding created on callback (`dast/proxy/api/interactions_routes.py`)** — when a
+  DNS/HTTP callback arrives for a session created with an origin URL (`oob_generate` takes
+  `origin_url` / `origin_method` / `origin_param`), a finding is recorded once, so a callback that
+  arrives after the poll timed out is not lost.
+- **GraphQL: schema harvested from captured introspection
+  (`dast/plugins/graphql_introspection.py`)** — when a proxied exchange is itself a successful
+  introspection query, its schema is stored for the Schema Explorer without sending anything; an
+  existing introspected schema is not overwritten.
+- **`make kill` (`scripts/kill.py`)** — stops running proxy and dashboard processes by pattern and
+  port on macOS, Linux and Windows.
+- **secret-scan guardrails (`.pre-commit-config.yaml`, `scripts/check_no_internal_data.py`)** —
+  `make install` installs pre-commit and pre-push hooks (gitleaks, trufflehog and a repo-specific
+  guard against secrets, cloud account identifiers and `.env` files), and `make secrets-scan` runs
+  the scanners over the full history and the guard over tracked files.
+- **live detection benchmark (`tests/live/vuln_bench.py`)** — an opt-in harness that drives a
+  ground-truth spec (`tests/live/ground_truth/`) through a running proxy against a live vulnerable
+  app and reports recall and precision per attack class; not collected by `pytest`.
+- **XSS payloads (`dast/payloads/xss.yaml`)** — three sanitizer-bypass payloads in the `bypass`
+  group: DOM nesting, null-byte prefix, and encoded null byte with `details` / `ontoggle`.
+- **automatic login: SSO buttons and staged forms (`dast/session/auth_agent.py`)** — `--auth-url`
+  logins click a sign-in / SSO entry control when the page has no username field and advance email →
+  Continue → password forms. The cookies from that login are also imported into the proxy cookie
+  jar, so the crawler and the copilot start authenticated.
 
 ### Changed
 - **docs: rewritten and split** — `README.md` is now a short entry page; new
@@ -89,6 +618,83 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
 - **purpose gate completeness (`purpose_gate.py`)** — classified all 38 literal `purpose="..."`
   call sites across `dast/` into scan-pipeline switches (`_FLAG_PURPOSES`) vs interactive
   `NON_SCAN_PURPOSES`, enforced by an AST drift test in `test_ai_feature_toggles.py`.
+- **findings held for review when the validator cannot run (`dast/ai/red_team.py`,
+  `dast/ai/coordinator.py`)** — when the red-team LLM validator was unavailable or failed, a finding
+  whose pattern confidence cleared the threshold was auto-confirmed. It is now returned with
+  `needs_review` and `confirmed: false` (badge "Needs review", `validated_by: ["unvalidated"]`);
+  findings below the threshold are still dropped, and a later confirmed duplicate replaces the held
+  one.
+- **Findings tab (`dast/proxy/ui/`)** — the consolidated findings view moved from Proxy > Issues to
+  a top-level Findings tab with a severity-coloured count badge, a text filter (title, host, path,
+  parameter) and a severity filter. A finding recorded with `steps` shows its request chain as a
+  numbered table, and "Validate with AI" is hidden on confirmed or dismissed findings.
+- **scan concurrency and budgets (`dast/proxy/workers/scan_worker.py`, `dast/ai/coordinator.py`,
+  `dast/scanners/active_checks.py`)** — default `probe_concurrency` is 4 (was 3) and is a
+  per-endpoint budget: the global pool is `probe_concurrency × workers` instead of
+  `max(probe_concurrency, workers)`. Endpoint scans are serialized per host
+  (`host_scan_concurrency`, default 1, in `/api/scan-config`) and a per-host limiter lowers
+  concurrency when round-trips inflate. The default per-endpoint budget ceiling is 150 s (was 90 s,
+  45 s for simple GETs), and 120 s (was 45 s) when every attack type was ineffective on the host.
+- **CSRF always runs on state-changing endpoints (`dast/ai/coordinator.py`)** — `csrf` is added to
+  the selected agents for POST / PUT / PATCH / DELETE candidates even when the planner omits it,
+  except when a scan is restricted to an explicit set of attack types.
+- **local OpenAI-compatible servers need no API key (`dast/ai/providers.py`)** — the `openai`
+  provider requires a key only for `api.openai.com`; any other base URL is reported ready and called
+  with a placeholder bearer token.
+- **GraphQL introspection goes through the proxy (`dast/plugins/graphql_introspection.py`)** —
+  Schema Explorer and `graphql_introspect` requests traverse the proxy and are recorded in history;
+  they were sent directly before.
+- **`--auth-url` host is added to the proxy scope (`dast/proxy/runner.py`)** — at startup the host
+  of `--auth-url` gets an include rule when it is not already in scope. Before, its traffic was
+  recorded as out of scope and its findings were left out of the findings view and report.
+- **dashboard layout (`dast/proxy/ui/`)** — top-level tabs are grouped into Triage, Capture, Analyze
+  and Tools with icons; the tab bar and top bar scroll horizontally and the three-pane workspace
+  narrows at 1200 / 980 / 760 px instead of clipping; severity colours use one token set; native
+  `alert()` / `confirm()` dialogs are replaced by toasts and the themed confirm dialog.
+- **dashboard usability (`dast/proxy/ui/`)** — Site map table columns sort on click; the proxy
+  settings page has a sticky section nav with a badge counting active match & replace rules; the
+  Decoder groups transforms by codec, shows character counts and has "Use as input" to chain them.
+- **request/response detail pane (`dast/proxy/ui/js/61-detail-pane.js`)** — each side has its own
+  Pretty | Raw toggle (Pretty by default) with collapsible Headers, Cookies, Query and Body
+  sections; findings moved to a badge, a stale entry shows a message instead of an error, and
+  GraphQL mode no longer hides the Response pane.
+- **dashboard assets are served `no-cache` with versioned URLs (`dashboard_server.py`)** — a UI
+  upgrade is no longer half-applied from the browser cache.
+- **"Scan Budget per Endpoint" is the ceiling for every scan (`coordinator.py`)** — it applied only
+  to imported entries; the adaptive budget is now capped by it for all scans.
+- **active probes carry a fresh CSRF token (`dast/proxy/auth_headers.py`,
+  `check_target_adapter.py`)** — on POST/PUT/PATCH/DELETE the scan refreshes `X-CSRF-Token` from the
+  live cookie jar and sets `X-Requested-With`; captured headers were replayed as-is, so
+  CSRF-protected apps answered 403 to every state-changing probe. Cross-session IDOR replays use the
+  replayed identity's own token, and borrowed auth headers include both.
+- **Repeater response bodies are kept up to 500 KB** (was 50 KB).
+- **Interactions tab: raw callback data (`interactions_routes.py`)** — a callback keeps up to 8000
+  characters of valid JSON with large request/response fields trimmed individually (was the first
+  500 characters), so the raw panel can format it.
+- **Overview findings (`proxy_routes.py`, UI)** — a row opens the finding card instead of the
+  history entry. The JWT tester reports each finding once per host and attaches the probe request as
+  evidence.
+- **Findings deduplication (`dast/tools/findings_tools.py`, `api/proxy_routes.py`)** — findings
+  collapse across history entries. When CWE and parameter are known the key is (host, attack type,
+  CWE, parameter, endpoint template), so differently worded copies of one issue merge; otherwise the
+  exact title is kept. Passive findings stay one per host. The representative is the confirmed or
+  highest-severity copy, and `/api/overview` uses the same key as the tools.
+- **Attack-type suppression is narrower (`dast/ai/session_intelligence.py`, `coordinator.py`)** — a
+  type is suppressed on a host only after it fails on several distinct paths, only for the
+  parameters it failed on, and only by agents that actually sent probes (a self-gated agent is no
+  evidence). A suppressed type is re-tested on one endpoint in every four where it was skipped (at
+  most twice); a confirmation clears the suppression.
+- **Planner sees every parameter (`dast/ai/coordinator.py`)** — the planner prompt listed only the
+  first 10 parameters; it now lists all of them within a character budget (name=value, then bare
+  names, then an exact count of the rest).
+- **Dispatch signals (`dast/ai/coordinator.py`, `probe_classifier.py`, `open_redirect_agent.py`)** —
+  a boolean SQLi canary (two independent true/false pairs) gives blind JSON endpoints a signal; an
+  interpreter error already in the original response promotes its class instead of being ignored;
+  divergent probe-diff signatures are classified without the LLM when the evidence is clear;
+  open-redirect probes add canaries that embed the parameter's allowed URL to pass
+  `includes()`-style allowlists. Without the LLM planner the canaries are skipped.
+- **`scan`, `browse`, `attack` and `verify` marked legacy (`dast/cli.py`)** — the standalone
+  pipeline is labelled as not kept in step with the proxy pipeline in the CLI help.
 
 ### Fixed
 - **Makefile `.env` reading** — `AWS_PROFILE` is read with a quote/CR/comment-safe parser
@@ -108,7 +714,7 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   `DAST_SSO_DOMAINS` and `DAST_TEST_ACCOUNT_SUFFIXES` were ignored unless exported in the
   shell. Only these names are copied from `.env`; the shell always wins, and
   `DAST_DISABLE_DOTENV=1` turns it off. No other `.env` entry (API keys, AWS credentials)
-  is exported. Behaviour change: a `.env` copied from `.env.example` has
+  is exported. Behaviour change: a `.env` copied from the 0.8.1 `.env.example` has
   `BROWSER_HEADLESS=true`, so the agent browser now starts headless there; set it to
   `false` (or remove it) to keep the window visible.
 - **DVWA timeout false negatives (`file_read_agent.py`, `xss_agent.py`, `sqli_agent.py`,
@@ -165,6 +771,206 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   tool/endpoint/approach" observation and lets the turn continue (counters reset); only a persistent
   loop that trips again (already nudged) is hard-stopped. The absolute repeat cap still terminates
   genuine runaways. (`CopilotSession` loop watchdog + new `_pivot_nudged` state.)
+- **AI: Bedrock model ARN sent to non-Bedrock providers (`dast/ai/bedrock_client.py`)** — the fast
+  and validation tier defaults are Bedrock ARNs and were used under `anthropic` / `openai`, so those
+  calls failed with HTTP 400 and findings were dropped at validation. Model resolution replaces an
+  ARN with a default from the provider's model list (preferring Sonnet) and stops with a clear error
+  when none resolves; the status badge shows the model actually used, and the Scan Engine "Apply"
+  button no longer overwrites the primary model. A tier default that is a Bedrock ARN is resolved by
+  tier (haiku for fast, opus for validation), so the two tiers stay distinct.
+- **coordinator: confirmed findings lost on scan-budget timeout (`dast/ai/coordinator.py`)** — a
+  timeout returned nothing, and agents were validated as one batch after all had finished, so one
+  slow agent forfeited findings others had already confirmed. Each agent's findings are validated as
+  it completes and everything confirmed before the deadline is returned.
+- **time-based blind SQLi / CMDi detection (`dast/agents/sqli_agent.py`,
+  `dast/agents/cmdi_agent.py`, `dast/scanners/active_checks.py`)** — a delayed probe was compared to
+  a baseline taken once at scan start, using wall-clock time that included queueing, so injections
+  were missed under load. Each probe is paired with a zero-delay control, timed by server
+  round-trip, confirmed by re-probing with a shorter delay that must scale, run one at a time, and
+  given a 30 s read timeout. CMDi injects body parameters into the body, not the query.
+- **SQLi agent starved its own probes (`dast/agents/sqli_agent.py`)** — the agent kept probing other
+  parameters and ran the LLM mutator after exhausting its seeds even when nothing was blocked, using
+  up the endpoint budget before a confirmed hit was returned or the time-based probe ran. It probes
+  error-based then time-based per parameter, returns on the first hit, and calls the mutator only
+  after a WAF block.
+- **host circuit breaker (`dast/scanners/active_checks.py`)** — read, pool and write timeouts
+  (expected for time-based probes) counted as connection failures, and a tripped host stayed dead
+  for the session. Only connect and proxy errors count, and a tripped host is retried after 120 s.
+- **reflected XSS rejected by the validator (`dast/agents/xss_agent.py`)** — the evidence snippet
+  could be cut around unrelated markup instead of the reflected payload, and the browser
+  confirmation ran without session cookies and landed on the login page of authenticated targets.
+  The snippet is anchored on the payload and the request's cookies are added to the browser context.
+- **CSRF Check 4 false positives (`dast/agents/csrf_agent.py`)** — the cross-origin check fired when
+  a forged `Origin` got a similar response. It now requires no anti-CSRF token, cookie-based
+  authentication, a session cookie without SameSite (a SameSite anti-CSRF cookie such as
+  `XSRF-TOKEN` does not count), an accepted 2xx request and no Origin/Referer validation. The forged
+  replay keeps only form-sendable headers, and it bypasses the validator only when a no-cookie
+  control fails and the replay body matches the baseline.
+- **XXE and CMDi payload groups never used (`dast/agents/xxe_agent.py`,
+  `dast/agents/cmdi_agent.py`)** — the XXE agent asked for group names that do not exist in
+  `xxe.yaml` and replaced the wrong callback placeholder, so its out-of-band payloads were never
+  sent; the CMDi `bypass` group was loaded but had no probe loop.
+- **WAF block answered with a 200 stub not detected (`dast/agents/sqli_agent.py`,
+  `dast/agents/xss_agent.py`)** — the agents never passed the baseline body length to
+  `detect_block`, so the size-collapse heuristic could not fire and the mutator was not triggered.
+- **response analyzer confirmed SQLi from response time alone (`dast/ai/response_analyzer.py`)** — a
+  slow response to a delay payload was marked vulnerable with no timing baseline, and evidence of
+  another class could be labelled SQLi. A timing-only verdict is downgraded to a retry, and the
+  prompt forbids labelling a finding with a type its evidence does not match.
+- **GraphQL passive findings dropped in AI mode (`dast/plugins/graphql_analyzer.py`)** — the LLM
+  validation call awaited a synchronous function with an unsupported argument and always raised, and
+  the unvalidated findings (mutation CSRF, field-suggestion leakage, verbose error extensions) were
+  then discarded. It runs in an executor with a forced schema. The GraphQL CSRF finding requires
+  cookie auth (a Bearer request is not CSRF-able) and carries a preflight caveat for JSON-only
+  requests.
+- **passive findings on the scanner's own traffic and per-request duplicates (`dast/plugins/`,
+  `dast/passive_rules/`)** — credential-in-URL and the CSRF observer flagged probe requests from
+  param mining, probe-diff and the agents, and the CSRF observer re-queued them for scanning.
+  Synthetic sources are skipped; missing-CSRF fires once per endpoint, header-disclosure and
+  cacheable-response rules once per host, and "Multiple API Versions Active" once per version pair,
+  counting only real traffic with a non-404 status.
+- **sensitive-parameter false positives (`dast/plugins/sensitive_param_tracker.py`)** — the 40+
+  character opaque-token heuristic needs a credential-like parameter name and enough Shannon entropy
+  and skips known benign names (`sig`, `hash`, `nonce`, `state`, ...); the evidence shows method,
+  path, parameter name and a redacted value.
+- **passive header rules with repeated headers (`dast/plugins/passive_scanner.py`)** — a
+  header-value regex rule assumed one string per header and missed matches when the header was
+  repeated (several `Set-Cookie`), including the SameSite=None-without-Secure rule.
+- **structured output with local models (`dast/ai/bedrock_client.py`)** — a model that answered a
+  schema-forced call with prose raised an uncaught `JSONDecodeError`, and one that rejected forced
+  tool use with HTTP 400 failed every structured call. The first gets the one-shot JSON
+  repair-retry; the second is retried once as a plain-text JSON call with the schema in the prompt.
+- **non-Bedrock providers retried only on 429 (`dast/ai/bedrock_client.py`)** — `anthropic` and
+  `openai` calls back off and retry on 429 and any 5xx; other 4xx errors surface at once.
+- **CLI scans ran unauthenticated with more than one worker (`dast/orchestrator.py`)** — the
+  post-login `storage_state` was read from a different browser context than the one that logged in,
+  so the session cookies never reached crawl and attack requests. It is captured from the context
+  that logged in.
+- **match & replace left a stale `Content-Length` (`dast/proxy/proxy_server.py`)** — after a rule
+  changed a request body the header kept the original length and the upstream server waited for
+  bytes that never came. The header is recomputed.
+- **closed browser still reported active on macOS (`dast/proxy/browse_session.py`)** — closing the
+  last Chromium window did not always end the browser process, so the dashboard kept showing an
+  active browse session. Page and context close events close the browser.
+- **"Scan with AI" context-menu item did nothing (`dast/proxy/ui/js/30-repeater-intruder.js`)** —
+  the click that opened the popover also reached the outside-click handler, which closed it.
+  `/api/manual/send-to-ai` logs queued / already queued / not found.
+- **XSS agent crashed when it recorded a WAF observation (`dast/agents/xss_agent.py`)** —
+  `XssAgent.__init__` did not call the base initialiser, so `observe()` raised `AttributeError` on a
+  WAF block or bypass and `run_safe` discarded the agent's run.
+- **active plugins never ran (`dast/proxy/plugin_manager.py`, scan worker)** — `dispatch_active()`,
+  the `on_active_probe` hook, had no caller and built its client with the `proxies=` argument
+  removed in httpx 0.28. The scan worker calls it for every in-scope entry queued for scanning, with
+  AI mode on or off.
+- **GraphQL analyzer checks never reported (`dast/plugins/graphql_analyzer.py`)** — the
+  introspection-enabled, batching and mutation-without-CSRF checks read a non-existent `status_code`
+  field and raised; they read `response_status`.
+- **GraphQL endpoint detection differed between plugins (`graphql_analyzer.py`,
+  `graphql_introspection.py`)** — a `/graphql/<suffix>` endpoint was analysed but not catalogued for
+  introspection. Both share one path predicate (`/graphql`, `/graphql/`, `/graphql/<suffix>`,
+  `/api/graphql`; not `/graphql-docs`).
+- **response match & replace did not change the headers sent to the client
+  (`dast/proxy/proxy_server.py`)** — the rules edited a copy; the modified headers are now used for
+  the client response and the history entry.
+- **CSRF agent: "Random Token Accepted" on header-token apps (`dast/agents/csrf_agent.py`)** — the
+  check swapped only a body parameter while the valid header token still rode along. It swaps the
+  CSRF header value, and the body-parameter checks are skipped when a token header is present. The
+  finding payload carries the full injected value so the dashboard highlights it.
+- **content discovery reported SPA catch-all paths (`dast/scanners/content_discovery.py`)** — the
+  soft-404 filter dropped only exact-length matches. It compares content type and a structural
+  signature, and treats an HTML answer to an API, GraphQL or `.php` path as the shell.
+- **CLI crawler ended the session it was scanning (`dast/scanners/crawler.py`,
+  `dast/utils/destructive_paths.py`)** — it followed logout and download links. One shared matcher
+  replaces three copies and ignores the file extension, so `/logout.php` is caught; the scan
+  adapter, scan worker and code-analysis route use it.
+- **passive scanner duplicates (`dast/plugins/passive_scanner.py`)** — agent and passive probe
+  entries are no longer scanned, a rule fires once per (method, host, path) per session, and an AI
+  rejection is remembered so a revisit does not pay for the verdict again.
+- **passive secret and CSP false positives (`dast/passive_rules/`)** — OpenAI/Anthropic key rules
+  need a left boundary and match case-sensitively (an `SK-` inside a JWT signature matched); the AWS
+  secret-key rule needs an AWS label and exactly 40 characters; a CSP set in an HTML `<meta
+  http-equiv>` is not reported missing. New rule keys `body_regex_case_sensitive` and
+  `unless_body_regex`.
+- **plugin false positives (`dom_xss_sources.py`, `csrf_observer.py`, `jwt_analyzer.py`)** — DOM-XSS
+  hints need a real DOM source within 120 characters of the sink in the same statement (every
+  minified bundle came out high) and are low, HTML pages only; the CSRF observer needs an ambient
+  credential (Cookie, or Basic/Digest/NTLM/Negotiate), so Bearer-only requests are not flagged; the
+  JWT analyzer reads only tokens the client sent, reports each once, and rates `alg:none` critical
+  only when the server answered 2xx.
+- **request-smuggling hints dropped entries with a malformed `Content-Length`
+  (`request_smuggling_hints.py`)** — `int()` raised on values like `3, 3`; a duplicated or
+  non-integer value is recorded as a framing hint. A failed CORS confirmation probe in the passive
+  scanner is logged instead of swallowed.
+- **structured output: container fields returned as JSON strings (`bedrock_client.py`,
+  `payload_generator.py`)** — `invoke_json` decodes a top-level array or object the model sent as a
+  string; payload generation iterated it character by character and returned nothing.
+  `generate_payloads` skips a malformed item instead of dropping the batch.
+- **AI badge labelled non-Claude models by tier slot (`dast/config.py`)** — a local or gateway model
+  reused as a tier default was shown as "sonnet"; Claude names are parsed first, the slot map
+  applies only to Bedrock ARNs, and anything else shows its real name.
+- **single-use OIDC handshake cookies bloated the Cookie header (`session_store.py`)** — nonce and
+  correlation cookies left by an SSO login were sent on every request, enough for a strict server to
+  answer 400; `get_cookies_for_host` drops them.
+- **app-context analysis crashed on malformed LLM fields (`dast/discovery/app_context.py`)** — list
+  fields that came back as strings or non-dict items are skipped.
+- **findings import (`dast/importers/findings_reader.py`)** — a present-but-null `cwe` crashed the
+  attack-type inference, and "SQL Injection via unescaped ..." was classified as XSS.
+- **Scan-settings switches had no effect (`dast/ai/purpose_gate.py`, `scan_worker.py`,
+  `passive_scanner.py`)** — "Active scanning", "Enable passive scanner", the LLM planner, LLM
+  validator, passive AI and discovery-classification switches were saved but never read, so turning
+  them off still sent probes or LLM calls. They now apply from startup, a disabled LLM purpose never
+  reaches the provider (cache included), and endpoints skipped while active scanning is off are
+  reported as skipped, not safe.
+- **SQLi, LFI and SSTI matches already present in the baseline (`sqli_agent.py`,
+  `file_read_agent.py`, `ssti_agent.py`)** — error-based SQLi, LFI and SSTI introspection matches
+  are checked against the clean response, so text the page always shows is no longer a finding.
+- **SSTI false positives and misses (`dast/agents/ssti_agent.py`)** — an arithmetic hit needs a
+  result absent from the baseline and a second independent expression; detector tokens that are part
+  of the payload (Twig, FreeMarker class names) and bare words like `os`/`sys` no longer confirm;
+  "java" no longer matches "javascript". The expected product for `{{9173*9181}}` was wrong and
+  could never match. Stored SSTI is confirmed when the second product persists on a fresh page.
+- **JWT tester false positives (`dast/plugins/jwt_tester.py`)** — a 401/403 on both the baseline and
+  the forged-token probe was read as acceptance because identical error bodies matched by length. A
+  shared rejection status is now a rejection, public endpoints are skipped, and a 401/403 -> 200
+  bypass needs a JSON/XML response and is held for review.
+- **cmdi probed header and cookie entry points as query parameters (`dast/agents/cmdi_agent.py`)** —
+  `?user-agent=;id` and similar were sent with the full sweep; header and cookie parameters are now
+  injected where they live.
+- **NoSQL agent (`dast/agents/nosql_agent.py`)** — query-string operator payloads sent the whole
+  `[$ne]=null` string as the parameter name, so the operator never reached the parser; JSON-body
+  parameters are now always NoSQL candidates, error signatures already in the baseline are ignored,
+  and the length-growth heuristic compares against the full baseline body instead of an 8000-char
+  cut.
+- **XSS browser confirmation used port 8080 (`scan_worker.py`, `check_target_adapter.py`)** — the
+  confirmation browser always dialled `:8080` and failed on any other or fallback proxy port; it now
+  uses the live listener, and one failed load is retried once.
+- **Secrets agent credit-card matches (`dast/agents/secrets_agent.py`)** — a card-number match must
+  pass the Luhn check, which drops coordinates and random IDs.
+- **Discovered routes filed under the wrong host (`dast/proxy/suggestions.py`)** — synthetic
+  discovery entries used the bare hostname, so on a non-default port they landed under a different
+  site-map host and never deduplicated against real requests.
+
+### Security
+- **untrusted response bodies fenced in six more LLM prompts (`dast/ai/`, `dast/agents/`)** — the
+  coordinator's baseline summary, the IDOR, cross-session IDOR and business-logic evaluators, the
+  response analyzer and the payload generator passed target-controlled bodies to the LLM with only
+  the denylist sanitizer. They use `wrap_untrusted` with the untrusted-content directive.
+- **plugins ran on out-of-scope traffic (`dast/proxy/plugin_manager.py`)** — every plugin's
+  `on_entry` ran for entries the proxy tagged out-of-scope, so the JWT tester fired its active
+  attacks at any third-party host carrying a JWT and the passive scanner replayed requests with
+  cookies for its CORS proof. Out-of-scope entries no longer reach plugins, and the JWT tester skips
+  the scanner's own probes.
+- **credentials were written into findings (`dast/plugins/credential_in_url.py`)** — the plugin
+  stored the raw value. It is limited to password-class parameters and masks values with the shared
+  `dast/utils/redact.redact_secret`.
+
+### Removed
+- **report validator tab and `/api/h1/*` routes** — the Extras sub-tab that validated a pasted
+  vulnerability report in one shot, and its routes, are gone. Report triage runs through the
+  copilot's `triage_report` tool.
+- **AI > Suggestions sub-tab and Agent Activity Log (`dast/proxy/ui/`)** — the recon suggestions
+  table (with Scan All) and the activity log block in AI Settings were removed from the dashboard;
+  the Copilot tab and the Logs tab replace them. The `/api/ai/suggestions` routes remain.
 
 ### Added (sub-agents & mission loop round 5-C)
 - **AttackSubagent — the XBOW pattern** (5-C-1) — candidates the scan could not
@@ -217,8 +1023,7 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   a confirmed CWE-79 high with `bypass_validation` (remote execution proven
   without a browser). When the inject response looks stored (JSON/204), the
   likely render pages are visited in the headless browser via the proxy to
-  fire the callback now. interactsh fallback is a documented follow-up (the
-  `OobCorrelator` is a long-lived plugin construct).
+  fire the callback now.
 - **SSRF redirect-chain bypass + metadata impact** (5-B-2) — the collaborator
   listener now answers `GET /redirect/<token>?to=<internal>` with a 302 (the
   `to` target is restricted to internal/private space; external → 403 — never
@@ -323,9 +1128,6 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   targets now dispatch it, with a per-(host, port) probe memo in the agent
   (h2 handling is a server-level property) so exactly one ALPN handshake +
   desync probe happens per host — no duplicate "HTTP/2 Enabled" markers.
-- (env) this volume's `.venv` was repaired via `uv sync --frozen`: `h2`/
-  `hpack` were missing and the editable install pointed at a stale
-  `/Users/zero` path — the http2 tests could not pass here at all.
 
 ### Added (copilot intelligence round 5-A)
 - **Progress scratchpad** (5-A-1) — the per-turn transcript died at every
@@ -518,9 +1320,8 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   `_invoke_raw` wiring (failover/repair/cache paths) and the route round-trip.
 
 ### Changed (roadmap re-baseline vs ARTEX 0.7.0)
-- `docs/ROADMAP.md` §4 re-baselined against upstream `BaaRai/ARTEX` 0.7.0
-  (2026-11-21; the old local `/opt/tools/artex-global` copy no longer exists on
-  this machine — GitHub is the source now): the "no rate limit" weakness is
+- `docs/ROADMAP.md` re-baselined against upstream `BaaRai/ARTEX` 0.7.0
+  (2026-11-21): the "no rate limit" weakness is
   fixed upstream (noise governor), guardrails are far harder (closed-question
   judge, untrusted boundary), and the updated borrow-list feeds new rounds
   **3-G** (noise governor), **3-H** (coverage ledger) and **3-I** (match&replace
@@ -618,7 +1419,7 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   button sits in the history filter bar.
 
 ### Added (new agents round 3-E)
-- **Active request-smuggling agent** (`request_smuggling_agent`) — the passive
+- **Active request-smuggling agent** (`smuggling_agent`) — the passive
   framing-ambiguity hints now arm `focus_attack_types` (the coordinator honours
   them additively) and a structural rule keys on CL+TE requests; the agent
   CONFIRMS desync with direct raw-socket probes (the MITM and `_send` re-frame
@@ -627,7 +1428,9 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   framing header, the SAME connection answers twice (original + bogus path);
   a consistently framed control answers once. Mirror probes for TE.CL and
   CL.TE; ≤6 connections, benign GET to a random path (nothing mutated or
-  poisoned for other users).
+  poisoned for other users). The response-count verdict was withdrawn before
+  release: ordinary keep-alive pipelining gives the same two answers, so the
+  agent logs the observation and reports no finding.
 - **JWT VulnAgent** (`jwt_agent`) — the jwt.yaml attacks became a registered,
   dispatchable agent: token discovery across Authorization/cookie/params
   (`_PARAM_ATTACK_MAP["token"]` now dispatches token params to it, fulfilling

@@ -179,6 +179,8 @@ class CmdiAgent(VulnAgent):
                           url=target.url, finding="Command Injection", source="agent")
                 return AgentFinding(
                     title="OS Command Injection — Output Reflected",
+                    proof_level=4,
+                    proof_step="command_output",
                     severity="critical",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -202,6 +204,8 @@ class CmdiAgent(VulnAgent):
                 raw_req, raw_resp = _fmt_http_pair(resp)
                 return AgentFinding(
                     title="OS Command Injection — Shell Error Disclosure",
+                    proof_level=2,
+                    proof_step="shell_error",
                     severity="high",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -251,6 +255,8 @@ class CmdiAgent(VulnAgent):
                           url=target.url, finding="Command Injection", source="agent")
                 return AgentFinding(
                     title="OS Command Injection — WAF Bypass",
+                    proof_level=4,
+                    proof_step="command_output",
                     severity="critical",
                     cwe="CWE-78",
                     attack_type="cmdi",
@@ -416,6 +422,8 @@ class CmdiAgent(VulnAgent):
                       url=target.url, finding="Blind CMDi", source="agent")
             return AgentFinding(
                 title="OS Command Injection — Time-Based Blind",
+                proof_level=3,
+                proof_step="time_scaling",
                 severity="critical",
                 cwe="CWE-78",
                 attack_type="cmdi",

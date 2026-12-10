@@ -461,6 +461,10 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                         finding_dict["extracted_data"] = {
                             str(k): str(v)[:200] for k, v in extracted_data.items()
                         }
+                    proof_level = getattr(f, "proof_level", None)
+                    if isinstance(proof_level, int):
+                        finding_dict["proof_level"] = max(0, min(4, proof_level))
+                        finding_dict["proof_step"] = str(getattr(f, "proof_step", "") or "")[:40]
                     runner._store.add_finding(entry_id, finding_dict, "vulnerable")
                     log_event(
                         getattr(f, "attack_type", "agent"),

@@ -48,6 +48,10 @@ class EndpointResult:
     path: str
     expected: Set[str]
     found: Set[str] = field(default_factory=set)
+    # Proof regression gate. ``min_poe`` (spec, per endpoint) is the
+    # PoE every TP here must reach; ``poe`` is the best level observed per class.
+    min_poe: int = 0
+    poe: Dict[str, int] = field(default_factory=dict)
 
     @property
     def true_positives(self) -> Set[str]:
@@ -56,6 +60,10 @@ class EndpointResult:
     @property
     def false_negatives(self) -> Set[str]:
         return self.expected - self.found
+
+    @property
+    def poe_shortfalls(self) -> Set[str]:
+        return {a for a in self.true_positives if self.poe.get(a, 0) < self.min_poe}
 
 
 @dataclass
@@ -80,6 +88,10 @@ class BenchReport:
     @property
     def total_held_for_review(self) -> int:
         return len(self.held_for_review)
+
+    @property
+    def total_poe_shortfall(self) -> int:
+        return sum(len(e.poe_shortfalls) for e in self.endpoints)
 
     @property
     def recall(self) -> float:
@@ -333,7 +345,11 @@ class ProxyBench:
     # ── scoring ──────────────────────────────────────────────────────────────
 
     def _collect_findings(self) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
-        """Return (confirmed_by_path, review_by_path) for scoped active findings."""
+        """Return (confirmed_by_path, review_by_path) for scoped active findings.
+        Side effect: ``self.poe_by_path`` = best PoE per (path, attack)."""
+        from dast.report.poc import derive_poe
+
+        self.poe_by_path: Dict[str, Dict[str, int]] = {}
         ignore = set(self.spec.get("ignore_attack_types", []))
         findings = httpx.get(f"{self.dashboard}/api/findings", timeout=10).json()
         scope = self.spec.get("scope", {})
@@ -351,6 +367,8 @@ class ProxyBench:
                 review_by_path.setdefault(path, set()).add(attack)
             elif f.get("confirmed"):
                 confirmed_by_path.setdefault(path, set()).add(attack)
+                best = self.poe_by_path.setdefault(path, {})
+                best[attack] = max(best.get(attack, 0), derive_poe(f))
         return confirmed_by_path, review_by_path
 
     def _collect_confirmed(self) -> Dict[str, Set[str]]:
@@ -370,7 +388,9 @@ class ProxyBench:
             expected_by_path.setdefault(ep["path"], set()).update(expected)
             found_here = confirmed_by_path.get(ep["path"], set())
             report.endpoints.append(
-                EndpointResult(path=ep["path"], expected=expected, found=found_here & expected)
+                EndpointResult(path=ep["path"], expected=expected, found=found_here & expected,
+                               min_poe=int(ep.get("min_poe", 0) or 0),
+                               poe=dict(getattr(self, "poe_by_path", {}).get(ep["path"], {})))
             )
 
         # False positives: on explicitly listed endpoints (including safe
@@ -418,7 +438,12 @@ def _print_report(report: BenchReport) -> None:
     for ep in report.endpoints:
         for attack in sorted(ep.expected):
             mark = "TP " if attack in ep.true_positives else "FN!"
-            print(f"  [{mark}] {attack:<8} {ep.path}")
+            poe = ""
+            if attack in ep.true_positives:
+                poe = f"  PoE={ep.poe.get(attack, 0)}" + (f" (min {ep.min_poe})" if ep.min_poe else "")
+                if attack in ep.poe_shortfalls:
+                    mark = "PoE!"
+            print(f"  [{mark}] {attack:<8} {ep.path}{poe}")
     for path, attack in report.false_positives:
         print(f"  [FP!] {attack:<8} {path}")
     for path, attack in report.held_for_review:
@@ -426,7 +451,7 @@ def _print_report(report: BenchReport) -> None:
     print("-" * 68)
     print(
         f"  TP={report.total_tp}  FN={report.total_fn}  FP={report.total_fp}"
-        f"  REV={report.total_held_for_review}"
+        f"  REV={report.total_held_for_review}  PoE_SHORT={report.total_poe_shortfall}"
     )
     print(f"  recall={report.recall:.0%}  precision={report.precision:.0%}")
     print("=" * 68 + "\n")
@@ -441,6 +466,7 @@ def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bo
         "total_fn": report.total_fn,
         "total_fp": report.total_fp,
         "total_held_for_review": report.total_held_for_review,
+        "total_poe_shortfall": report.total_poe_shortfall,
         "recall": round(report.recall, 4),
         "precision": round(report.precision, 4),
         "endpoints": [
@@ -450,6 +476,9 @@ def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bo
                 "found": sorted(ep.found),
                 "true_positives": sorted(ep.true_positives),
                 "false_negatives": sorted(ep.false_negatives),
+                "min_poe": ep.min_poe,
+                "poe": dict(sorted(ep.poe.items())),
+                "poe_shortfalls": sorted(ep.poe_shortfalls),
             }
             for ep in report.endpoints
         ],
@@ -515,6 +544,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if report.recall < args.min_recall:
         print(f"FAIL: recall {report.recall:.0%} < required {args.min_recall:.0%}", file=sys.stderr)
+        return 1
+    if report.total_poe_shortfall:
+        print(f"FAIL: {report.total_poe_shortfall} TP(s) below their spec min_poe", file=sys.stderr)
         return 1
     return 0
 

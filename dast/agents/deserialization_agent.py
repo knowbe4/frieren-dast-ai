@@ -172,6 +172,8 @@ class DeserializationAgent(VulnAgent):
                                   url=target.url, finding="URLDNS callback", source="agent")
                         findings.append(AgentFinding(
                             title="Insecure Deserialization — URLDNS Callback Confirmed",
+                            proof_level=2,
+                            proof_step="urldns",
                             severity="critical",
                             cwe="CWE-502",
                             attack_type="deserialization",

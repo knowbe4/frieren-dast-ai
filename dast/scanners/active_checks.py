@@ -113,6 +113,10 @@ class CheckTarget:
     # know when the session cookie set at /login already enforces SameSite even
     # though the POST response does not re-emit Set-Cookie.
     cookie_samesite: Optional[Dict[str, str]] = None
+    # A form CSRF token that may rotate per request. Set by the
+    # adapter: {"param", "location", "source_url"}; probe_common keeps the
+    # runtime state ("state": unknown|rotating|static, "token") in it.
+    csrf_form: Optional[Dict[str, str]] = None
 
     @property
     def path(self) -> str:

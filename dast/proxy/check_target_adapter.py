@@ -156,6 +156,32 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
     return extra_params
 
 
+# Form/query CSRF token parameter names (exact, case-insensitive).
+_CSRF_PARAM_NAMES = frozenset({
+    "csrf", "_csrf", "csrf_token", "csrftoken", "csrfmiddlewaretoken", "_token",
+    "authenticity_token", "user_token", "__requestverificationtoken", "xsrf_token",
+    "_xsrf", "anticsrf", "csrf-token", "token_csrf", "form_token", "formkey",
+})
+
+
+def _csrf_form_spec(entry: "ProxyEntry", params: list) -> Optional[dict]:
+    """Which param carries a form CSRF token and where a fresh one is served:
+    the same-host Referer (the page with the form) or the URL itself."""
+    from urllib.parse import urlparse
+
+    param = next((p for p in params
+                  if p.get("location") in ("query", "body")
+                  and str(p.get("name", "")).lower() in _CSRF_PARAM_NAMES
+                  and str(p.get("value", "")).strip()), None)
+    if param is None:
+        return None
+    referer = next((v for k, v in entry.request_headers.items() if k.lower() == "referer"), "")
+    source = entry.url
+    if referer and urlparse(referer).netloc == urlparse(entry.url).netloc:
+        source = referer
+    return {"param": param["name"], "location": param["location"], "source_url": source}
+
+
 def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional[int] = None):
     """Convert a ProxyEntry into a CheckTarget for the active scanner.
 
@@ -487,4 +513,5 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         only_attack_types=list(getattr(entry, "only_attack_types", None) or []) or None,
         cookie_samesite=cookie_samesite or None,
         proxy_port=int(proxy_port) if proxy_port else 8080,
+        csrf_form=_csrf_form_spec(entry, params),
     )

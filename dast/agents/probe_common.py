@@ -119,6 +119,64 @@ def build_probe_request(
     return None
 
 
+_TOKEN_CAP = 512
+
+
+def _extract_form_token(html: str, name: str) -> Optional[str]:
+    """Value of hidden input / meta ``name`` in ``html`` (either attribute order)."""
+    import re as _re
+
+    n = _re.escape(name)
+    for pattern in (
+        rf"<input[^>]*name=[\"']{n}[\"'][^>]*value=[\"']([^\"']{{1,{_TOKEN_CAP}}})[\"']",
+        rf"<input[^>]*value=[\"']([^\"']{{1,{_TOKEN_CAP}}})[\"'][^>]*name=[\"']{n}[\"']",
+        rf"<meta[^>]*name=[\"']{n}[\"'][^>]*content=[\"']([^\"']{{1,{_TOKEN_CAP}}})[\"']",
+    ):
+        m = _re.search(pattern, html or "", _re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return None
+
+
+async def _with_fresh_csrf(target: "CheckTarget", client, param: dict,
+                           transport: Send) -> "CheckTarget":
+    """Re-extract a rotating form CSRF token before a probe. Once two
+    consecutive fetches return the same token it is static: reuse it, stop
+    fetching. Never touches the probe when the CSRF param itself is the one
+    under test, or when no fresh token can be read (the probe goes as before)."""
+    import dataclasses
+
+    form = getattr(target, "csrf_form", None)
+    if not form or param.get("name") == form.get("param"):
+        return target
+    token = form.get("token")
+    if form.get("state") != "static":
+        headers = {k: v for k, v in (target.headers or {}).items()
+                   if k.lower() not in ("content-type", "content-length")}
+        try:
+            page = await transport(client, "GET", form["source_url"], headers, None)
+        except Exception:  # noqa: BLE001 — a failed refresh never blocks the probe
+            page = None
+        fresh = _extract_form_token(getattr(page, "text", "") or "", form["param"]) if page is not None else None
+        if fresh is None:
+            if form.get("state") is None:
+                form["state"] = "static"  # the source page does not serve it: stop trying
+            return target if token is None else _replace_csrf(target, form, token, dataclasses)
+        form["state"] = "static" if fresh == token else "rotating"
+        form["token"] = token = fresh
+    if token is None:
+        return target
+    return _replace_csrf(target, form, token, dataclasses)
+
+
+def _replace_csrf(target, form, token, dataclasses):
+    if form["location"] == "query":
+        return dataclasses.replace(target, url=_inject_query(target.url, form["param"], token))
+    body = _inject_body(target.body or "", form["param"], token,
+                        (target.headers or {}).get("content-type", ""), location="body")
+    return dataclasses.replace(target, body=body)
+
+
 async def send_probe(
     target: "CheckTarget",
     client: "httpx.AsyncClient",
@@ -142,6 +200,8 @@ async def send_probe(
     is_cookie = param.get("location") == "cookie"
     if is_cookie and is_control_cookie(target.url, param.get("name", "")):
         return None  # The app resets this cookie — probing it tests nothing
+    if getattr(target, "csrf_form", None):
+        target = await _with_fresh_csrf(target, client, param, transport)
     request = build_probe_request(target, param, payload,
                                   locations=locations, query_fallback=query_fallback)
     if request is None:

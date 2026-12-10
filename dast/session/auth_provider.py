@@ -94,12 +94,57 @@ def decode_jwt_exp(token: str) -> Optional[float]:
         return None
 
 
+# Refresh this long BEFORE exp: a token that expires while the
+# request is in flight fails exactly like an expired one. Capped at 10% of the
+# token's lifetime so short-lived tokens are never treated as always-stale.
+EXPIRY_MARGIN_S = 30.0
+
+
+def expiry_margin(exp: Optional[float], captured_at: Optional[float]) -> float:
+    if exp is None:
+        return 0.0
+    if captured_at:
+        lifetime = float(exp) - float(captured_at)
+        if lifetime > 0:
+            return min(EXPIRY_MARGIN_S, lifetime * 0.1)
+    return EXPIRY_MARGIN_S
+
+
 def rec_is_fresh(rec: Optional[Dict[str, Any]], now: Optional[float] = None) -> bool:
-    """A Bearer record is usable when it has a token and is not past its ``exp``."""
+    """A Bearer record is usable when it has a token and is not within the
+    expiry margin of its ``exp``."""
     if not isinstance(rec, dict) or not rec.get("token"):
         return False
     exp = rec.get("exp")
-    return exp is None or exp > (now if now is not None else _time.time())
+    if exp is None:
+        return True
+    now = now if now is not None else _time.time()
+    # Lifetime from the token's own iat when it has one: collectors stamp
+    # captured_at with the collection time, which says nothing about lifetime.
+    issued = _jwt_iat(str(rec.get("token", ""))) or rec.get("captured_at")
+    return float(exp) - expiry_margin(exp, issued) > now
+
+
+def _jwt_iat(token: str) -> Optional[float]:
+    try:
+        from dast.utils.jwt import decode_jwt_claims
+        iat = (decode_jwt_claims(token) or {}).get("iat")
+        return float(iat) if isinstance(iat, (int, float)) else None
+    except Exception:
+        return None
+
+
+def bearer_needs_swap(authorization: str, now: Optional[float] = None) -> bool:
+    """True when an ``Authorization: Bearer <jwt>`` value is expired or inside
+    the expiry margin (no lifetime known → full margin). Non-JWT tokens: False."""
+    value = (authorization or "").strip()
+    if not value.lower().startswith("bearer "):
+        return False
+    exp = decode_jwt_exp(value[7:].strip())
+    if exp is None:
+        return False
+    now = now if now is not None else _time.time()
+    return exp - EXPIRY_MARGIN_S <= now
 
 
 def _field(entry: Any, name: str) -> Any:

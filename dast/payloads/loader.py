@@ -30,7 +30,13 @@ def _payload_path(filename: str) -> str:
         raise ValueError("invalid payload category")
     base = os.path.realpath(_PAYLOADS_DIR)
     path = os.path.realpath(os.path.join(base, filename))
-    if os.path.dirname(path) != base or not os.path.isfile(path):
+    # Normalise, then prefix-check (the recognised containment idiom) BEFORE any
+    # filesystem call on the path, isfile() included.
+    if not path.startswith(base + os.sep):
+        raise FileNotFoundError("unknown payload category")
+    if os.path.dirname(path) != base:
+        raise FileNotFoundError("unknown payload category")
+    if not os.path.isfile(path):
         raise FileNotFoundError("unknown payload category")
     return path
 

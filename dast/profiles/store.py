@@ -44,6 +44,9 @@ def _path_for(slug: str) -> Path:
         raise ValueError("invalid profile slug")
     base = os.path.abspath(profiles_dir())
     path = os.path.normpath(os.path.join(base, f"{slug}.json"))
+    # Normalise, then prefix-check: the containment idiom static analysis recognises.
+    if not path.startswith(base + os.sep):
+        raise ValueError("invalid profile slug")
     if os.path.dirname(path) != base:
         raise ValueError("invalid profile slug")
     return Path(path)
@@ -62,7 +65,8 @@ def save_profile(profile: LoginProfile) -> LoginProfile:
     path = _path_for(profile.slug)
     payload = json.dumps(profile.to_storage_dict(), indent=2)
     profiles_dir().mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(profiles_dir()), prefix=f".{profile.slug}.", suffix=".tmp")
+    # prefix from the checked path (its stem IS the slug), not from profile.slug.
+    fd, tmp_name = tempfile.mkstemp(dir=str(profiles_dir()), prefix=f".{path.stem}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)

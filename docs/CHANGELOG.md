@@ -42,6 +42,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NON_SCAN_PURPOSES`, enforced by an AST drift test in `test_ai_feature_toggles.py`.
 
 ### Fixed
+- **model tiers: `AI_FAST_MODEL` / `AI_VALIDATION_MODEL` honoured in proxy mode
+  (`dast/proxy/api/context.py`)** — the dashboard context seeded the runtime tier override
+  from the HAIKU / OPUS tier defaults, which shadowed the explicit variables. It now seeds
+  from the explicit value when set. Unchanged: the `AI_*_MODELS` chains still win, a
+  dashboard change still wins over both, and setups with only the tier defaults behave as before.
+- **config: `.env` now applies to the variables read from the process environment
+  (`dast/config.py`)** — `GATEWAY_JWT`, `GATEWAY_KEYCHAIN_SERVICE`, `BROWSER_HEADLESS`,
+  `DAST_PROFILES_KEY`, `DAST_TRAFFIC_DB`, `DAST_SCHEDULER`, `DAST_PROBE_DELAY_MS`,
+  `DAST_SSO_DOMAINS` and `DAST_TEST_ACCOUNT_SUFFIXES` were ignored unless exported in the
+  shell. Only these names are copied from `.env`; the shell always wins, and
+  `DAST_DISABLE_DOTENV=1` turns it off. No other `.env` entry (API keys, AWS credentials)
+  is exported. Behaviour change: a `.env` copied from `.env.example` has
+  `BROWSER_HEADLESS=true`, so the agent browser now starts headless there; set it to
+  `false` (or remove it) to keep the window visible.
 - **DVWA timeout false negatives (`file_read_agent.py`, `xss_agent.py`, `sqli_agent.py`,
   `coordinator.py`)** — `FileReadAgent` and `XssAgent` now return immediately once a
   deterministic `bypass_validation=True` finding is confirmed instead of timing out while

@@ -40,6 +40,7 @@ logger = get_logger(__name__)
 
 _CONNECT_TIMEOUT_S = 10.0
 _HANDSHAKE_TIMEOUT_S = 15.0
+_BODY_IDLE_TIMEOUT_S = 15.0
 _MAX_HEAD_BYTES = 64 * 1024
 _CHUNK = 64 * 1024
 
@@ -221,17 +222,42 @@ async def pump_frames(
             logger.debug("ws relay: half-close failed", error=str(exc))
 
 
-async def _pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """Copy bytes until EOF (non-101 response bodies)."""
+async def _pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                    length: Optional[int] = None) -> None:
+    """Copy a non-101 response body: exactly ``length`` bytes when the origin
+    declared a Content-Length, else until EOF. A refused handshake is usually
+    answered on a keep-alive connection, so waiting for EOF would park this
+    task (and both sockets) until the origin's idle timeout — bounded here by
+    ``_BODY_IDLE_TIMEOUT_S`` of silence."""
+    remaining = length
     try:
-        while True:
-            data = await reader.read(_CHUNK)
+        while remaining is None or remaining > 0:
+            want = _CHUNK if remaining is None else min(_CHUNK, remaining)
+            data = await asyncio.wait_for(reader.read(want), timeout=_BODY_IDLE_TIMEOUT_S)
             if not data:
                 break
+            if remaining is not None:
+                remaining -= len(data)
             writer.write(data)
             await writer.drain()
+    except asyncio.TimeoutError:
+        logger.debug("ws relay: raw pipe idle — closing")
     except (ConnectionError, OSError) as exc:
         logger.debug("ws relay: raw pipe closed", error=str(exc))
+
+
+def _declared_length(status: int, response_headers: Dict[str, str]) -> Optional[int]:
+    """Body length to read for a non-101 response: 0 for a status that cannot
+    carry a body (204, 304) regardless of headers, otherwise the Content-Length
+    of a non-chunked response, or None (read until EOF)."""
+    if status in (204, 304):
+        return 0
+    if "chunked" in (response_headers.get("transfer-encoding") or "").lower():
+        return None
+    try:
+        return max(0, int(response_headers.get("content-length", "")))
+    except ValueError:
+        return None
 
 
 async def relay_websocket(
@@ -268,49 +294,63 @@ async def relay_websocket(
             entry_id = store.new_entry("GET", url, dict(headers), None, source=source)
 
     start = time.time()
+
+    def _complete_as_bad_gateway() -> None:
+        # Every failed handshake must close its history entry — otherwise it
+        # stays "pending" in the history forever.
+        if entry_id and store is not None:
+            store.complete_entry(entry_id, status=502, response_headers={},
+                                 response_body=b"", duration_ms=(time.time() - start) * 1000)
+
     try:
         upstream_reader, upstream_writer = await _open_upstream(host, port, use_tls)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ws relay: upstream connect failed", url=url, error=str(exc))
         await _write_bad_gateway(client_writer)
-        if entry_id and store is not None:
-            store.complete_entry(entry_id, status=502, response_headers={},
-                                 response_body=b"", duration_ms=(time.time() - start) * 1000)
+        _complete_as_bad_gateway()
         return None
 
     connection: Optional[WsConnection] = None
     try:
-        upstream_writer.write(build_upstream_handshake(url, headers))
-        await upstream_writer.drain()
         try:
+            upstream_writer.write(build_upstream_handshake(url, headers))
+            await upstream_writer.drain()
             head = await asyncio.wait_for(
                 upstream_reader.readuntil(b"\r\n\r\n"), timeout=_HANDSHAKE_TIMEOUT_S)
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError,
-                asyncio.TimeoutError) as exc:
+                asyncio.TimeoutError, ConnectionError, OSError) as exc:
             logger.warning("ws relay: no handshake response", url=url, error=str(exc))
             await _write_bad_gateway(client_writer)
+            _complete_as_bad_gateway()
             return None
         parsed_head = parse_response_head(head[:-4])
         if parsed_head is None:
             logger.warning("ws relay: malformed handshake response", url=url)
             await _write_bad_gateway(client_writer)
+            _complete_as_bad_gateway()
             return None
         status, _reason, pairs = parsed_head
         response_headers = {name.lower(): value for name, value in pairs}
         duration_ms = (time.time() - start) * 1000
 
+        # Complete the history entry BEFORE touching the client socket: the head
+        # and duration are already known, complete_entry sends nothing on the
+        # wire, so ordering relative to the browser write is unaffected — but a
+        # browser that hangs up during the write then still leaves a completed
+        # entry instead of one stuck "pending".
+        if entry_id and store is not None:
+            store.complete_entry(entry_id, status=status, response_headers=response_headers,
+                                 response_body=b"", duration_ms=duration_ms)
+
         # Browser first: it must see the 101 before any server frame.
         client_writer.write(head)
         await client_writer.drain()
 
-        if entry_id and store is not None:
-            store.complete_entry(entry_id, status=status, response_headers=response_headers,
-                                 response_body=b"", duration_ms=duration_ms)
         logger.info("ws relay: handshake", url=url, status=status,
                     captured=capture is not None and not hidden and not out_of_scope)
 
         if status != 101:
-            await _pipe_raw(upstream_reader, client_writer)
+            await _pipe_raw(upstream_reader, client_writer, _declared_length(status, response_headers))
             return None
 
         capture_frames = capture is not None and not hidden and not out_of_scope

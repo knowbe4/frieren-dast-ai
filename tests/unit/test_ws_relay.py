@@ -19,13 +19,18 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+import contextlib
+
+from dast.proxy import ws_relay
 from dast.proxy.proxy_server import ProxyServer
 from dast.proxy.session_store import SessionStore
 from dast.proxy.ws_capture import WebSocketCaptureStore
 from dast.proxy.ws_relay import (
+    _declared_length,
     build_upstream_handshake,
     is_websocket_upgrade,
     parse_response_head,
+    relay_websocket,
 )
 
 
@@ -331,3 +336,142 @@ def test_close_frames_are_stored_as_code_and_reason() -> None:
     message = capture.add_message(conn, "server", "close", (1008).to_bytes(2, "big") + b"policy")
     assert message.data == "1008 policy"
     assert capture.add_message(conn, "client", "close", b"").data == ""
+
+
+# -- direct relay_websocket drive (no sockets) --------------------------------
+
+_UPGRADE_HEADERS = {
+    "host": "app.test", "upgrade": "websocket", "connection": "Upgrade",
+    "sec-websocket-key": "abc", "sec-websocket-version": "13",
+}
+
+
+class _FakeWriter:
+    """Collects written bytes; drain/wait_closed are async no-ops. ``write_exc``/
+    ``drain_exc`` make the socket raise, modelling a peer that hangs up."""
+
+    def __init__(self, write_exc=None, drain_exc=None) -> None:
+        self.data = bytearray()
+        self._write_exc = write_exc
+        self._drain_exc = drain_exc
+
+    def write(self, b: bytes) -> None:
+        if self._write_exc is not None:
+            raise self._write_exc
+        self.data.extend(b)
+
+    async def drain(self) -> None:
+        if self._drain_exc is not None:
+            raise self._drain_exc
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+def _fed_reader(payload: bytes = b"", *, eof: bool = True) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader()
+    if payload:
+        reader.feed_data(payload)
+    if eof:
+        reader.feed_eof()
+    return reader
+
+
+async def _drive(monkeypatch, upstream_reader, *, upstream_writer=None, client_writer=None):
+    store = SessionStore()
+    upstream_writer = upstream_writer or _FakeWriter()
+    client_writer = client_writer or _FakeWriter()
+
+    async def fake_open(host, port, use_tls):
+        return upstream_reader, upstream_writer
+
+    monkeypatch.setattr(ws_relay, "_open_upstream", fake_open)
+    result = await relay_websocket(
+        asyncio.StreamReader(), client_writer, "http://app.test/ws",
+        dict(_UPGRADE_HEADERS), store=store, settings=None)
+    return result, client_writer, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["eof", "malformed", "reset_on_write"])
+async def test_failed_handshake_completes_entry_as_502(monkeypatch, mode) -> None:
+    upstream_writer = None
+    if mode == "eof":
+        reader = _fed_reader(b"")                       # immediate EOF, no head
+    elif mode == "malformed":
+        reader = _fed_reader(b"garbage\r\n\r\n")         # unparseable head
+    else:  # reset_on_write
+        reader = _fed_reader(b"", eof=False)
+        upstream_writer = _FakeWriter(drain_exc=ConnectionResetError())
+
+    result, client_writer, store = await _drive(
+        monkeypatch, reader, upstream_writer=upstream_writer)
+
+    assert result is None
+    assert bytes(client_writer.data).startswith(b"HTTP/1.1 502")
+    (entry,) = store.all_entries()
+    assert entry.response_status == 502
+
+
+@pytest.mark.asyncio
+async def test_refused_handshake_returns_after_content_length_on_keepalive(monkeypatch) -> None:
+    # 403 on a keep-alive connection (no EOF): the relay reads exactly the
+    # declared body and returns, rather than parking until an idle timeout.
+    reader = _fed_reader(
+        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\n\r\nnope", eof=False)
+    result, client_writer, store = await asyncio.wait_for(
+        _drive(monkeypatch, reader), timeout=2)
+    assert result is None
+    assert bytes(client_writer.data).startswith(b"HTTP/1.1 403")
+    assert bytes(client_writer.data).endswith(b"nope")
+    (entry,) = store.all_entries()
+    assert entry.response_status == 403
+
+
+@pytest.mark.asyncio
+async def test_refused_handshake_without_length_bounded_by_idle_timeout(monkeypatch) -> None:
+    monkeypatch.setattr(ws_relay, "_BODY_IDLE_TIMEOUT_S", 0.05)
+    reader = _fed_reader(
+        b"HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n", eof=False)
+    result, _client_writer, store = await asyncio.wait_for(
+        _drive(monkeypatch, reader), timeout=2)
+    assert result is None
+    (entry,) = store.all_entries()
+    assert entry.response_status == 403
+
+
+def test_declared_length() -> None:
+    assert _declared_length(200, {"transfer-encoding": "chunked", "content-length": "5"}) is None
+    assert _declared_length(200, {"content-length": "0"}) == 0
+    assert _declared_length(200, {"content-length": "abc"}) is None
+    assert _declared_length(200, {}) is None
+    # A2: a body-less status wins over any header.
+    assert _declared_length(204, {}) == 0
+    assert _declared_length(304, {"content-length": "10"}) == 0
+    assert _declared_length(403, {"content-length": "4"}) == 4
+
+
+@pytest.mark.asyncio
+async def test_handshake_write_failure_still_completes_entry(monkeypatch) -> None:
+    # A2 reorder: the history entry is completed from the upstream handshake
+    # BEFORE the browser write, so a browser that hangs up on that write still
+    # leaves a completed entry (status 101) rather than one stuck pending.
+    reader = _fed_reader(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n")
+    client_writer = _FakeWriter(write_exc=ConnectionResetError())
+    store = SessionStore()
+
+    async def fake_open(host, port, use_tls):
+        return reader, _FakeWriter()
+
+    monkeypatch.setattr(ws_relay, "_open_upstream", fake_open)
+    with contextlib.suppress(ConnectionResetError):
+        await relay_websocket(
+            asyncio.StreamReader(), client_writer, "http://app.test/ws",
+            dict(_UPGRADE_HEADERS), store=store, settings=None)
+
+    (entry,) = store.all_entries()
+    assert entry.response_status == 101
+

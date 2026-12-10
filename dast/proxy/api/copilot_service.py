@@ -1147,6 +1147,17 @@ class CopilotService:
                 logger.debug("snapshot persist failed", session_id=sid, error=str(exc))
 
     # ── Autonomous orchestrator run ──────────────────────────────────────────────
+    def _autonomous_run_live(self) -> bool:
+        """True when some OTHER autonomous run is already driving. Concurrent runs
+        (e.g. a validation batch) then share one LLM-call window instead of each
+        resetting it; a brand-new run with none other live starts a fresh count."""
+        for s in self._sessions.values():
+            auto, task = s.get("autonomous"), s.get("_task")
+            if (auto is not None and task is not None and not task.done()
+                    and auto.get("status") in ("starting", "running", "paused")):
+                return True
+        return False
+
     def run_autonomous(
         self,
         objective: str,
@@ -1199,6 +1210,10 @@ class CopilotService:
                 "page or stay unauthenticated, the profile login failed — report it as a blocker "
                 "(record_finding or reply to the operator); do not guess credentials."
             )
+
+        # Whether THIS run starts a fresh LLM-call window: only when no other
+        # autonomous run is live. Decided before new_session() adds this one.
+        fresh_budget = not self._autonomous_run_live()
 
         sid = self.new_session(focus_hosts=hosts)
         session = self._sessions[sid]
@@ -1301,6 +1316,12 @@ class CopilotService:
                            session_id=sid, error=str(exc))
             self._sessions.pop(sid, None)
             raise
+        # Start this run's LLM-call window now that the driver is actually live —
+        # only if no other run was already driving (concurrent runs share it), and
+        # only after the spawn succeeds so a failed start never wipes a live window.
+        if fresh_budget:
+            from dast.ai import purpose_gate
+            purpose_gate.reset_call_budget()
         logger.info("autonomous copilot run started", session_id=sid,
                     hosts=hosts, profile=profile_slug or None, config=cfg)
         return sid

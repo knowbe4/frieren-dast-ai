@@ -118,9 +118,12 @@ class AiBudgetExhaustedError(AiPurposeDisabledError):
         self.purpose = purpose
 
 
-# Per-run cap on LLM calls that reach a provider (cache hits are
-# free and never counted). 0 = unlimited. Setting a NEW limit starts a new
-# run's count; re-applying the same config does not.
+# Per-run cap on LLM calls that reach a provider (cache hits are free and never
+# counted). 0 = unlimited. A "run" (the window the count covers) starts when an
+# autonomous run begins with no other autonomous run already active — concurrent
+# runs share the one window — or when the limit itself changes. Ambient scanning
+# between runs counts toward the current window. Setting a NEW limit starts a
+# fresh count; re-applying the same config does not.
 _MAX_CALL_BUDGET = 1_000_000
 _budget_lock = threading.Lock()
 _budget = {"limit": 0, "used": 0, "refused": 0}

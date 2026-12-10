@@ -1081,3 +1081,68 @@ async def test_driver_aborts_when_profile_login_fails():
     assert session["autonomous"]["status"] == "error"
     assert "login failed" in session["autonomous"]["detail"]
     assert send.await_count == 0  # no turns ran
+
+
+# ── LLM call budget window (C) ────────────────────────────────────────────────
+
+@pytest.fixture
+def budget():
+    """The purpose_gate budget is process-global; restore it after each test."""
+    from dast.ai import purpose_gate
+    try:
+        yield purpose_gate
+    finally:
+        purpose_gate.reset()
+
+
+async def _cancel(session) -> None:
+    task = session.get("_task")
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_new_autonomous_run_starts_fresh_llm_budget(budget):
+    budget.set_call_budget(2)
+    budget.consume_call("copilot_step")
+    budget.consume_call("copilot_step")
+    assert budget.budget_status()["used"] == 2
+
+    service = CopilotService(_FakeCtx())
+    sid = service.run_autonomous("obj", focus_hosts=["h"])
+    try:
+        assert budget.budget_status()["used"] == 0  # fresh window for the new run
+    finally:
+        await _cancel(service.get(sid))
+
+
+@pytest.mark.asyncio
+async def test_concurrent_runs_share_the_budget(budget):
+    service = CopilotService(_FakeCtx())
+    sid_a = service.run_autonomous("obj-a", focus_hosts=["h"])
+    budget.consume_call("copilot_step")       # one call during run A
+    sid_b = service.run_autonomous("obj-b", focus_hosts=["h"], validation_only=True)
+    try:
+        # B started while A was still live → it must NOT reset A's window.
+        assert budget.budget_status()["used"] == 1
+    finally:
+        await _cancel(service.get(sid_a))
+        await _cancel(service.get(sid_b))
+
+
+@pytest.mark.asyncio
+async def test_finished_run_does_not_block_reset(budget):
+    service = CopilotService(_FakeCtx())
+    sid_a = service.run_autonomous("obj-a", focus_hosts=["h"])
+    service.get(sid_a)["engine"].send = AsyncMock(side_effect=[_Reply("done", "complete")])
+    await service.get(sid_a)["_task"]
+    assert service.get(sid_a)["autonomous"]["status"] == "complete"
+
+    budget.consume_call("copilot_step")
+    sid_b = service.run_autonomous("obj-b", focus_hosts=["h"])
+    try:
+        # A is finished, so B is a brand-new window → reset.
+        assert budget.budget_status()["used"] == 0
+    finally:
+        await _cancel(service.get(sid_b))

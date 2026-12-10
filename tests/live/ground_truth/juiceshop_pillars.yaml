@@ -48,8 +48,10 @@ expect_discovered_routes:
 endpoints:
   # GET /rest/basket/1 as admin (basket 1 belongs to admin, UserId 1). Unauth
   # -> 401; jim's token -> 200 with the same basket and UserId: deterministic
-  # cross-account read (CWE-639) with the owner field as impact.
+  # cross-account read (CWE-639) with the owner field as impact. The same gap
+  # is a role-ladder failure too (customer reads an admin-owned object, auth
+  # stripped -> 401): authz_ladder reports it as CWE-862, so both are expected.
   - path: /rest/basket/1
     method: GET
     auth: true
-    expect: [cross_session_idor]
+    expect: [cross_session_idor, authz_ladder]

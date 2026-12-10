@@ -15,7 +15,7 @@ SPEC = yaml.safe_load(open("tests/live/ground_truth/juiceshop_pillars.yaml"))
 
 def test_spec_shape() -> None:
     assert SPEC["target"]["secondary_auth"]["email"] != SPEC["target"]["auth"]["email"]
-    assert SPEC["endpoints"][0]["expect"] == ["cross_session_idor"]
+    assert SPEC["endpoints"][0]["expect"] == ["cross_session_idor", "authz_ladder"]
     assert "/main.js" in SPEC["passive_assets"]
 
 

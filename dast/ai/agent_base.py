@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 from dast.utils.logger import get_logger
 
@@ -61,6 +61,8 @@ class AgentFinding:
     confirmed: bool = True
     bypass_validation: bool = False  # skip LLM validator for deterministic findings
     ai_validated: bool = False  # True only when the red-team LLM call succeeded and returned a verdict
+    needs_review: bool = False  # True when the AI validator could not run (offline/errored) but
+                                # pattern confidence was plausible — held for human review, NOT confirmed
     reasoning: str = ""
     raw_response_snippet: str = ""
     browser_confirmed: Optional[bool] = None   # None = not attempted, True/False = browser result
@@ -69,6 +71,16 @@ class AgentFinding:
     raw_response: str = ""       # original intercepted response (baseline)
     probe_request: str = ""      # exploit proof request (when a before/after pair exists)
     probe_response: str = ""     # exploit proof response
+    # Read-only data extracted while proving impact (e.g. DBMS version/name/user
+    # for SQLi). Keys are free-form; presence means the injection was exploited,
+    # not merely detected. Rendered as concrete proof in the dashboard.
+    extracted_data: Dict[str, str] = field(default_factory=dict)
+    confidence: Optional[float] = None  # red-team final confidence (None = not validated)
+    # Proof ladder: the PoE level THIS oracle reached (0-4) and its
+    # name. Deterministic, set by the agent; derive_poe trusts it over the
+    # generic field-based inference (a URLDNS callback is PoE 2, not 3).
+    proof_level: Optional[int] = None
+    proof_step: str = ""
 
 
 class VulnAgent(ABC):
@@ -92,8 +104,18 @@ class VulnAgent(ABC):
     attack_type: str = ""
     description: str = ""
 
+    # Agents that drive a browser through the live MITM proxy (XSS confirmation)
+    # must be constructed with the scan's proxy port instead of the default 8080.
+    accepts_proxy_port: bool = False
+
     def __init__(self) -> None:
         self.observations: List[AgentObservation] = []
+        # Number of probes this agent actually sent during run(). Reset by
+        # run_safe(); incremented by active_checks._send via the task-local
+        # _CURRENT_AGENT contextvar. Zero probes + zero findings means the
+        # agent self-gated (nothing applicable here) — not that the attack
+        # class was tested and found absent.
+        self.probe_count: int = 0
 
     def observe(self, kind: str, payload: str = "", signal: str = "") -> None:
         """Record a non-finding observation for the coordinator to consume."""
@@ -120,6 +142,10 @@ class VulnAgent(ABC):
         collaborator: Optional["CollaboratorService"] = None,
     ) -> List[AgentFinding]:
         """Wrapper that catches all exceptions so one agent can't kill others."""
+        from dast.scanners.active_checks import _CURRENT_AGENT
+
+        self.probe_count = 0
+        token = _CURRENT_AGENT.set(self)
         try:
             return await self.run(target, client, collaborator)
         except asyncio.CancelledError:
@@ -127,3 +153,5 @@ class VulnAgent(ABC):
         except Exception as exc:
             logger.warning("Agent crashed", agent=type(self).__name__, url=getattr(target, "url", ""), error=str(exc))
             return []
+        finally:
+            _CURRENT_AGENT.reset(token)

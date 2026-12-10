@@ -28,6 +28,13 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         url = body.get("url", "").strip()
         if not url:
             return JSONResponse({"error": "url required"}, status_code=400)
+        # Same gate as /api/discovery: the crawler clicks through the app, so it
+        # must never be started against an out-of-scope host.
+        if settings is not None and not settings.is_in_scope(url):
+            return JSONResponse(
+                {"error": "url is out of scope — add it to the Target scope first"},
+                status_code=400,
+            )
 
         async def log_cb(msg: str) -> None:
             await ctx.broadcast_crawl_log(msg)
@@ -92,22 +99,6 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         # the UI's "log in first" nudge matches what the crawl will actually use.
         cookies = store.get_crawl_cookies()
         return {"cookie_count": len(cookies)}
-
-    @router.post("/api/sessions/save")
-    async def save_named_session(body: dict):
-        """Save current proxy cookie jar as a named session (legacy flow)."""
-        name = (body.get("name") or "").strip()
-        role = (body.get("role") or "user").strip()
-        if not name:
-            return JSONResponse({"error": "name required"}, status_code=400)
-        session = store.save_named_session(name, role)
-        return {
-            "ok": True,
-            "name": session.name,
-            "role": session.role,
-            "cookie_count": len(session.cookies),
-            "auth_header_count": len(session.auth_headers),
-        }
 
     @router.post("/api/sessions/browser")
     async def open_named_browser(body: dict):
@@ -251,6 +242,63 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             for s in store.get_named_sessions()
         ]
 
+    @router.post("/api/named-sessions")
+    async def create_named_session(body: dict):
+        """Register a named session (multi-account) from cookies/headers the
+        operator already has — no browser needed.
+
+        Body: {name, role?, domain?, cookies?: {name: value} | [playwright cookie
+        dicts], auth_headers?: {header: value}, replace?: bool}. A {name: value}
+        cookie map needs ``domain`` (the host the cookies belong to)."""
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"}, status_code=400)
+        unknown = sorted(set(body) - {"name", "role", "domain", "cookies", "auth_headers", "replace"})
+        if unknown:
+            return JSONResponse({"error": f"unexpected field(s): {', '.join(unknown)}"}, status_code=400)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            return JSONResponse({"error": "name required"}, status_code=400)
+        role = str(body.get("role") or "user").strip()
+        raw_cookies = body.get("cookies") or {}
+        auth_headers = body.get("auth_headers") or {}
+        if not isinstance(auth_headers, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in auth_headers.items()):
+            return JSONResponse({"error": "auth_headers must be a {header: value} object"}, status_code=400)
+        domain = str(body.get("domain") or "").strip().lstrip(".").lower()
+        if isinstance(raw_cookies, dict):
+            if raw_cookies and not domain:
+                return JSONResponse({"error": "domain required with a {name: value} cookie map"},
+                                    status_code=400)
+            cookies = [{"name": str(k), "value": str(v), "domain": domain, "path": "/"}
+                       for k, v in raw_cookies.items()]
+        elif isinstance(raw_cookies, list) and all(isinstance(c, dict) for c in raw_cookies):
+            cookies = [dict(c, domain=(c.get("domain") or domain)) for c in raw_cookies]
+            if any(not c.get("domain") for c in cookies):
+                return JSONResponse({"error": "every cookie needs a domain"}, status_code=400)
+        else:
+            return JSONResponse({"error": "cookies must be an object or a list"}, status_code=400)
+        if not cookies and not auth_headers:
+            return JSONResponse({"error": "provide cookies and/or auth_headers"}, status_code=400)
+        exists = any(s.name == name for s in store.get_named_sessions())
+        if exists and not body.get("replace"):
+            return JSONResponse({"error": f"session {name!r} exists (pass replace: true)"},
+                                status_code=409)
+        session = store.save_named_session_from_playwright(name, role, cookies, auth_headers)
+        return {"ok": True, "name": session.name, "role": session.role,
+                "cookie_count": len(session.cookies), "auth_headers": sorted(session.auth_headers)}
+
+    @router.get("/api/named-sessions/diff")
+    async def diff_named_sessions(a: str, b: str):
+        """Structural diff of two named sessions: which cookies and
+        auth headers carry the identity, which JWT claims differ — names and
+        claim keys only, never values."""
+        from dast.session.session_diff import diff_sessions
+        by_name = {s.name: s for s in store.get_named_sessions()}
+        missing = [n for n in (a, b) if n not in by_name]
+        if missing:
+            return JSONResponse({"error": f"unknown session(s): {', '.join(missing)}"}, status_code=404)
+        return diff_sessions(by_name[a], by_name[b]).to_dict()
+
     @router.delete("/api/named-sessions/{name}")
     async def delete_named_session(name: str):
         ok = store.delete_named_session(name)
@@ -276,18 +324,66 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": "browser failed to open"}, status_code=500)
         return result
 
+    @router.post("/api/browse/navigate")
+    async def browse_navigate(body: dict):
+        """Navigate the active browse session to a new URL."""
+        if not browse_queue:
+            return JSONResponse({"error": "browse not available"}, status_code=503)
+        url = (body.get("url") or "").strip()
+        if not url:
+            return JSONResponse({"error": "url required"}, status_code=400)
+        result: dict = {}
+        done = asyncio.Event()
+
+        def result_cb(r: dict) -> None:
+            result.update(r)
+            done.set()
+
+        await browse_queue.put({
+            "action": "navigate",
+            "url": url,
+            "name": body.get("name"),
+            "result_cb": result_cb,
+        })
+        try:
+            await asyncio.wait_for(done.wait(), timeout=35)
+        except asyncio.TimeoutError:
+            return JSONResponse({"error": "navigate timed out"}, status_code=500)
+        if not result.get("ok"):
+            return JSONResponse({"error": result.get("error", "unknown")}, status_code=400)
+        return result
+
+    @router.post("/api/browse/refresh")
+    async def browse_refresh(body: dict = None):
+        """Reload the current page in the active browse session."""
+        if not browse_queue:
+            return JSONResponse({"error": "browse not available"}, status_code=503)
+        body = body or {}
+        result: dict = {}
+        done = asyncio.Event()
+
+        def result_cb(r: dict) -> None:
+            result.update(r)
+            done.set()
+
+        await browse_queue.put({
+            "action": "refresh",
+            "name": body.get("name"),
+            "result_cb": result_cb,
+        })
+        try:
+            await asyncio.wait_for(done.wait(), timeout=35)
+        except asyncio.TimeoutError:
+            return JSONResponse({"error": "refresh timed out"}, status_code=500)
+        if not result.get("ok"):
+            return JSONResponse({"error": result.get("error", "unknown")}, status_code=400)
+        return result
+
     @router.post("/api/browse/stop")
     async def browse_stop():
         if browse_queue:
             await browse_queue.put({"action": "stop"})
         return {"ok": True}
-
-    @router.get("/api/browse/status")
-    async def browse_status():
-        return {
-            "active": store.active_browse_session_id is not None,
-            "session_id": store.active_browse_session_id,
-        }
 
     @router.get("/api/plugins")
     async def get_plugins():

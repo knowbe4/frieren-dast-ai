@@ -26,11 +26,12 @@ async function gqlLoadEndpoints() {
         : '<option value="">No endpoints discovered yet</option>';
       if (urls.includes(current)) sel.value = current;
     }
-    // Note: we deliberately do NOT auto-select the first endpoint here — doing
-    // so would auto-fetch/auto-introspect on the user's behalf. The user picks
-    // an endpoint explicitly, and introspection is always a manual action.
+    // When the dropdown auto-selects an endpoint (first option), sync the schema
+    // view to it so the user does not have to click the already-selected entry.
     if (_gqlSelectedEndpoint && !urls.includes(_gqlSelectedEndpoint)) {
       await gqlSelectEndpoint('');
+    } else if (sel && sel.value && sel.value !== _gqlSelectedEndpoint) {
+      await gqlSelectEndpoint(sel.value);
     }
   } catch (e) {
     console.error('gqlLoadEndpoints:', e);
@@ -82,7 +83,7 @@ function _gqlOpRowHtml(kind, field, info, onClick) {
   const color = kind === 'query' ? 'var(--green)' : 'var(--blue)';
   return `<div class="gql-op-item" style="padding:6px 8px;cursor:pointer;border-radius:3px;font-size:11px;line-height:1.5"
     onmouseover="this.style.background='var(--hov)'" onmouseout="this.style.background=''"
-    onclick="${onClick}('${kind}', '${esc(field)}')">
+    onclick="${onClick}(${jsArg(kind)}, ${jsArg(field)})">
     <span style="color:${color};font-weight:600">${esc(field)}</span>
     <span style="color:var(--txt2)">(${esc(args)})</span>
   </div>`;
@@ -120,7 +121,7 @@ function _gqlHeadersToText(headers) {
 }
 
 function _gqlHeadersFromText(text) {
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of (text || '').split('\n')) {
     const idx = line.indexOf(':');
     if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
@@ -341,7 +342,7 @@ async function gqlFuzzStart() {
   if (!url) { showToast('Enter a target URL first', true); return; }
 
   const headersRaw = document.getElementById('gql-fuzz-headers').value;
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of headersRaw.split('\n')) {
     const idx = line.indexOf(':');
     if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
@@ -425,16 +426,16 @@ function _gqlFuzzRenderResults(results) {
   for (const r of results) {
     const tr = document.createElement('tr');
     if (r.hit) tr.style.cssText = 'background:rgba(255,140,0,.12)';
-    const payload = String(r.payload || '').slice(0, 80).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const payload = esc(String(r.payload ?? '').slice(0, 80));  // attribute-safe: quotes escaped too
     const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
     const errBadge = r.errors_present ? '<span style="color:var(--yellow)">yes</span>' : '';
     tr.innerHTML = `
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.n}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.n)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.variable)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr);max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${payload}">${payload}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.status_code ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.duration_ms ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.length_bytes ?? ''}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.status_code ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.duration_ms ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.length_bytes ?? '')}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${errBadge}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${hitBadge}</td>
     `;
@@ -459,21 +460,36 @@ function switchProxySub(sub) {
   const isHistory   = sub === 'history';
   const isIntercept = sub === 'intercept';
   const isSitemap   = sub === 'sitemap';
-  const isIssues    = sub === 'issues';
-  const isSettings  = sub === 'psettings';
-  document.getElementById('proxy-history').style.display   = isHistory   ? 'flex' : 'none';
-  document.getElementById('proxy-intercept').style.display = isIntercept ? 'flex' : 'none';
-  document.getElementById('proxy-sitemap').style.display   = isSitemap   ? 'flex' : 'none';
-  document.getElementById('proxy-issues').style.display    = isIssues    ? 'flex' : 'none';
-  document.getElementById('proxy-settings').style.display  = isSettings  ? 'flex' : 'none';
-  document.getElementById('st-history').classList.toggle('on',   isHistory);
-  document.getElementById('st-intercept').classList.toggle('on', isIntercept);
-  document.getElementById('st-sitemap').classList.toggle('on',   isSitemap);
-  document.getElementById('st-issues').classList.toggle('on',    isIssues);
-  document.getElementById('st-psettings').classList.toggle('on', isSettings);
-  if (isSettings) { loadSettings(); loadScanConfig(); loadMatchReplace(); updateSetupPort(); updateSetupAiStatus(); }
+  const isWebsockets = sub === 'websockets';
+  const setDisp = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? 'flex' : 'none'; };
+  const setOn   = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', on); };
+  setDisp('proxy-history', isHistory);
+  setDisp('proxy-intercept', isIntercept);
+  setDisp('proxy-sitemap', isSitemap);
+  setDisp('proxy-websockets', isWebsockets);
+  setOn('st-history', isHistory);
+  setOn('st-intercept', isIntercept);
+  setOn('st-sitemap', isSitemap);
+  setOn('st-websockets', isWebsockets);
   if (isIntercept) { interceptLoadStatus(); }
   if (isSitemap) renderSmHostList();
-  if (isIssues) renderAllIssues();
+  if (isWebsockets && typeof wsLoadConnections === 'function') wsLoadConnections();
+}
+
+// Settings tab sub-navigation: "AI & Models" (the relocated #ai-sub-settings) and
+// "Scope & Rules" (the relocated #proxy-settings). Both blocks keep their original
+// ids and handlers; this only toggles which one is visible and re-fires the same
+// load* dispatch the AI tab and the Proxy▸Settings sub-tab ran before the move.
+function switchSettingsSub(sub) {
+  const isAi = sub !== 'proxy';
+  const ai = document.getElementById('ai-sub-settings');
+  const px = document.getElementById('proxy-settings');
+  if (ai) ai.style.display = isAi ? '' : 'none';
+  if (px) px.style.display = isAi ? 'none' : 'flex';
+  const setOn = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', on); };
+  setOn('st-set-ai', isAi);
+  setOn('st-set-proxy', !isAi);
+  if (isAi) { loadAiPanel(); loadScanConfig(); }
+  else { loadSettings(); loadScanConfig(); loadMatchReplace(); updateSetupPort(); updateSetupAiStatus(); }
 }
 

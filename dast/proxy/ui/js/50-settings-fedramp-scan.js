@@ -69,8 +69,8 @@ function showAddScopeForm(kind) {
              style="width:80px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:11px">
       <input id="inp-${kind}-file" placeholder="File (e.g. /api/.*)"
              style="flex:2;min-width:100px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:monospace;font-size:11px">
-      <button class="tbtn pri" style="font-size:10px;padding:3px 10px" onclick="submitAddScopeRule('${kind}')">Add</button>
-      <button class="tbtn" style="font-size:10px;padding:3px 10px" onclick="document.getElementById('${formId}').style.display='none'">Cancel</button>
+      <button class="tbtn pri" style="font-size:10px;padding:3px 10px" onclick="submitAddScopeRule(${jsArg(kind)})">Add</button>
+      <button class="tbtn" style="font-size:10px;padding:3px 10px" onclick="document.getElementById(${jsArg(formId)}).style.display='none'">Cancel</button>
     </div>`;
 }
 
@@ -83,7 +83,7 @@ async function submitAddScopeRule(kind) {
     file:     document.getElementById(`inp-${kind}-file`).value.trim(),
     kind:     kind,
   };
-  if (!rule.host) { alert('Host is required'); return; }
+  if (!rule.host) { showToast('Host is required', true); return; }
   await fetch('/api/settings/scope', {
     method: 'POST',
     headers: {'content-type': 'application/json'},
@@ -161,7 +161,7 @@ function renderBypassList(items) {
   el.innerHTML = items.map(d =>
     `<div style="display:flex;align-items:center;padding:2px 8px;border-bottom:1px solid var(--bdr)">
       <span style="flex:1;font-size:11px;color:var(--txt);font-family:monospace">${esc(d)}</span>
-      <button class="tbtn del" style="padding:1px 6px;font-size:10px;flex-shrink:0" onclick="removeBypass('${esc(d)}')">x</button>
+      <button class="tbtn del" style="padding:1px 6px;font-size:10px;flex-shrink:0" onclick="removeBypass(${jsArg(d)})">x</button>
     </div>`).join('');
 }
 function renderExtList(items) {
@@ -177,7 +177,7 @@ function renderExtList(items) {
                 border-radius:3px;padding:1px 4px 1px 7px;font-size:10px;font-family:monospace;color:var(--txt)">
       ${esc(e)}
       <button style="background:none;border:none;color:var(--txt2);cursor:pointer;padding:0 2px;font-size:11px;line-height:1"
-              onclick="removeExt('${esc(e)}')" title="Remove">x</button>
+              onclick="removeExt(${jsArg(e)})" title="Remove">x</button>
     </div>`).join('');
 }
 async function addBypass() {
@@ -252,7 +252,7 @@ async function fedrampLoad() {
       const color = _STATUS_COLOR[item.status] || 'var(--txt2)';
       const covColor = _COV_COLOR[item.coverage] || 'var(--txt2)';
       html += `<div style="border:1px solid var(--bdr);border-radius:4px;padding:8px 12px;margin-bottom:6px;background:var(--bg2)">
-        <div style="display:flex;align-items:center;gap:8px;cursor:pointer" onclick="fedrampToggleDetail('${esc(item.id)}')">
+        <div style="display:flex;align-items:center;gap:8px;cursor:pointer" onclick="fedrampToggleDetail(${jsArg(item.id)})">
           <span style="color:${color};font-size:14px" title="${item.status}">${icon}</span>
           <span style="font-size:var(--fs-sm);font-weight:600;color:var(--txt)">${esc(item.title)}</span>
           <span style="font-size:var(--fs-xs);color:${covColor};padding:1px 6px;border:1px solid ${covColor};border-radius:3px">${item.coverage}</span>
@@ -274,7 +274,7 @@ async function fedrampLoad() {
           </div>` : ''}
           <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
             <select style="font-size:var(--fs-xs);background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:2px 6px;border-radius:3px"
-                    onchange="fedrampSetStatus('${item.id}',this.value)">
+                    onchange="fedrampSetStatus(${jsArg(item.id)},this.value)">
               <option value="pending" ${item.status==='pending'?'selected':''}>Pending</option>
               <option value="passed" ${item.status==='passed'?'selected':''}>Passed</option>
               <option value="failed" ${item.status==='failed'?'selected':''}>Failed</option>
@@ -347,7 +347,7 @@ async function fedrampExport() {
 }
 
 async function fedrampReset() {
-  if (!confirm('Reset all FedRAMP checklist progress?')) return;
+  if (!(await confirmDlg('Reset all FedRAMP checklist progress?'))) return;
   await fetch('/api/fedramp/reset', {method:'POST'});
   fedrampLoad();
   showToast('Assessment reset');
@@ -355,10 +355,125 @@ async function fedrampReset() {
 
 // ── Setup ──────────────────────────────────────────────────────────────────
 
-function updateSetupPort() {
-  const p = parseInt(location.port) || 8088;
-  document.getElementById('proxy-addr').textContent = `Host: 127.0.0.1\nPort: ${p - 8}`;
+// Current proxy listener bind host/port, cached from /api/status so the editor
+// can preselect the right radio and prefill the port when opened.
+let _currentBindHost = '127.0.0.1';
+let _currentBindPort = null;
+
+function _isLoopbackHost(h) {
+  h = (h || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h.startsWith('127.');
 }
+
+// The host implied by the currently-selected radio ("" if incomplete).
+function _selectedBindHost() {
+  const mode = (document.querySelector('input[name="bind-mode"]:checked') || {}).value;
+  if (mode === 'loopback') return '127.0.0.1';
+  if (mode === 'all') return '0.0.0.0';
+  if (mode === 'specific') return (document.getElementById('bind-host-input').value || '').trim();
+  return '';
+}
+
+function _refreshBindHostWarning() {
+  const warn = document.getElementById('bind-host-warning');
+  if (!warn) return;
+  const h = _selectedBindHost();
+  if (h && !_isLoopbackHost(h)) {
+    warn.style.display = 'block';
+    warn.textContent = 'Warning: binding to ' + h + ' turns Frieren into an open proxy '
+      + 'reachable by other machines on the network. Only do this on a trusted network.';
+  } else {
+    warn.style.display = 'none';
+  }
+}
+
+function onBindModeChange() {
+  const input = document.getElementById('bind-host-input');
+  const specific = (document.querySelector('input[name="bind-mode"]:checked') || {}).value === 'specific';
+  if (input) { input.disabled = !specific; if (specific) input.focus(); }
+  _refreshBindHostWarning();
+}
+
+function openListenerEditor() {
+  const editor = document.getElementById('listener-editor');
+  if (!editor) return;
+  editor.style.display = 'block';
+  // Preselect the radio matching the current bind host.
+  const h = _currentBindHost;
+  let mode = 'specific';
+  if (h === '127.0.0.1' || h === '::1' || h === 'localhost') mode = 'loopback';
+  else if (h === '0.0.0.0' || h === '::') mode = 'all';
+  const radio = document.querySelector(`input[name="bind-mode"][value="${mode}"]`);
+  if (radio) radio.checked = true;
+  const input = document.getElementById('bind-host-input');
+  if (input) input.value = (mode === 'specific') ? h : '';
+  const portInput = document.getElementById('bind-port-input');
+  if (portInput) portInput.value = _currentBindPort || '';
+  onBindModeChange();
+}
+
+function closeListenerEditor() {
+  const editor = document.getElementById('listener-editor');
+  if (editor) editor.style.display = 'none';
+}
+
+async function updateSetupPort() {
+  const iface = document.getElementById('listener-interface');
+  if (!iface) return;
+  // Read the actual proxy listen host/port from the backend — the runner may bump
+  // the port via _find_free_port when 8080 is busy, and the bind host is
+  // user-configurable, so we must not guess from the URL.
+  let host = '127.0.0.1', port = null;
+  try {
+    const s = await (await fetch('/api/status')).json();
+    if (s && s.proxy_port) { host = s.proxy_host || host; port = s.proxy_port; }
+  } catch (e) { /* fall back below */ }
+  if (!port) port = (parseInt(location.port) || 8088) - 8;  // best-effort fallback
+  _currentBindHost = host;
+  _currentBindPort = port;
+  iface.textContent = `${host}:${port}`;
+}
+
+async function applyBindHost() {
+  const btn = document.getElementById('bind-host-apply');
+  const host = _selectedBindHost();
+  if (!host) { showToast('Enter a bind address'); return; }
+  const portRaw = (document.getElementById('bind-port-input') || {}).value;
+  const payload = { host };
+  if (portRaw !== undefined && String(portRaw).trim() !== '') {
+    const port = parseInt(portRaw, 10);
+    if (!(port >= 1 && port <= 65535)) { showToast('Port must be between 1 and 65535'); return; }
+    payload.port = port;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Applying…'; }
+  try {
+    const r = await fetch('/api/settings/bind-host', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const res = await r.json();
+    if (!r.ok || res.error) {
+      showToast('Bind failed: ' + (res.error || 'unknown error'));
+    } else {
+      if (res.applied === false) showToast('Saved — applies on proxy restart');
+      else showToast(`Proxy now listening on ${res.host}:${res.port}`);
+      closeListenerEditor();
+    }
+    await updateSetupPort();
+  } catch (e) {
+    showToast('Bind failed: ' + e);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Apply'; }
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('bind-host-apply');
+  const input = document.getElementById('bind-host-input');
+  if (btn) btn.addEventListener('click', applyBindHost);
+  if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyBindHost(); });
+});
 
 // ── scan ───────────────────────────────────────────────────────────────
 function toggleAll(chk) {
@@ -411,5 +526,7 @@ function updateStats() {
   const total   = realEntries.length;
   const vuln    = realEntries.filter(id => entries[id]?.scan_result === 'vulnerable').length;
   const queued  = order.filter(id => entries[id]?.queued_for_scan && !entries[id]?.scan_result).length;
+  // Keep the top-level Findings tab badge in sync with every entry update.
+  if (typeof updateFindingsBadge === 'function') updateFindingsBadge();
 }
 

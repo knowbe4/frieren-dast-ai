@@ -9,6 +9,37 @@ let _issuesPage = 0;
 let _issuesAll = [];      // confirmed findings
 let _issuesFP = [];       // dismissed / AI-rejected false positives
 let _issuesActiveTab = 'all';  // 'all' | 'fp'
+let _issuesFilterText = '';    // free-text filter over title/host/path/parameter
+let _issuesFilterSev = '';     // '' = all, else a severity name
+let _issuesFilterEntryId = null;  // set by the detail-pane findings badge
+
+// Read the filter controls and re-render. Wired to the Issues filter input/select.
+function filterIssues() {
+  const box = document.getElementById('issues-filter');
+  const sev = document.getElementById('issues-sev-filter');
+  _issuesFilterText = (box ? box.value : '').trim().toLowerCase();
+  _issuesFilterSev = sev ? sev.value : '';
+  _renderIssuesPage();
+}
+
+// Apply the active text + severity filter to an issues list.
+function _applyIssuesFilter(list) {
+  const text = _issuesFilterText;
+  const sev = _issuesFilterSev;
+  const entryId = _issuesFilterEntryId;
+  if (!text && !sev && !entryId) return list;
+  // _buildIssuesList dedups by title|path|parameter, so a finding of this
+  // entry may be listed under a sibling entry with the same host + path.
+  const entry = entryId ? entries[entryId] : null;
+  return list.filter(({ host, f }) => {
+    if (entryId && f._entryId !== entryId
+        && !(entry && host === entry.host && f._path === entry.path)) return false;
+    if (sev && (f.severity || 'info').toLowerCase() !== sev) return false;
+    if (!text) return true;
+    const hay = [f.title, host, f._path, f.parameter].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(text);
+  });
+}
 
 function switchIssuesTab(tab) {
   _issuesActiveTab = tab;
@@ -75,20 +106,32 @@ function _renderIssuesPage() {
   const wrap = document.getElementById('issues-wrap');
   const pager = document.getElementById('issues-pager');
   const lbl = document.getElementById('issues-page-lbl');
-  const list = _issuesActiveTab === 'fp' ? _issuesFP : _issuesAll;
+  const fullList = _issuesActiveTab === 'fp' ? _issuesFP : _issuesAll;
+  const list = _applyIssuesFilter(fullList);
   const total = list.length;
+  _renderIssuesEntryChip();
+
+  // Match counter reflects how many pass the current filter, out of the total.
+  const matchLbl = document.getElementById('issues-match-count');
+  if (matchLbl) {
+    const filtering = _issuesFilterText || _issuesFilterSev || _issuesFilterEntryId;
+    matchLbl.textContent = filtering ? `${total} of ${fullList.length}` : '';
+  }
 
   if (!total) {
-    wrap.innerHTML = _issuesActiveTab === 'fp'
-      ? '<div class="empty">No false positives yet.\nDismissed findings appear here.</div>'
-      : '<div class="empty">No findings yet.\nScan requests to discover vulnerabilities.</div>';
+    const filtering = _issuesFilterText || _issuesFilterSev || _issuesFilterEntryId;
+    wrap.innerHTML = filtering
+      ? '<div class="empty">No findings match the current filter.</div>'
+      : (_issuesActiveTab === 'fp'
+          ? '<div class="empty">No false positives yet.\nDismissed findings appear here.</div>'
+          : '<div class="empty">No findings yet.\nScan requests to discover vulnerabilities.</div>');
     if (pager) pager.style.display = 'none';
     return;
   }
   if (pager) pager.style.display = 'none';
 
-  // Group by severity
-  const groups = {};
+  // Group by severity (a finding's own string, so "__proto__"/"constructor" must not hit Object.prototype)
+  const groups = Object.create(null);
   list.forEach(({ host, f }, idx) => {
     const sev = (f.severity || 'info').toLowerCase();
     if (!groups[sev]) groups[sev] = [];
@@ -102,7 +145,7 @@ function _renderIssuesPage() {
     const collapsed = _issueSevCollapsed[sev];
     const color = _SEV_COLOR[sev] || 'var(--txt2)';
     html += `<div style="margin-bottom:6px">
-      <div onclick="toggleIssueGroup('${sev}')"
+      <div onclick="toggleIssueGroup(${jsArg(sev)})"
            style="display:flex;align-items:center;gap:8px;padding:5px 8px;
                   background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;
                   cursor:pointer;user-select:none;margin-bottom:4px">
@@ -153,6 +196,16 @@ function _buildIssueCard(host, f, globalIdx) {
   const sc = _SEV_CLASS[sev] || 'I';
   const uid = esc(f._entryId) + '-' + globalIdx;
   const entryId = esc(f._entryId);
+  // Ground the finding in a REAL captured request+response. Prefer the backend-provided
+  // proof ids (evidence_entry_ids[0]); fall back to the finding's own linked entry. When the
+  // finding is synthetic (no real capture matched), there is nothing real to open.
+  const _evIds = Array.isArray(f.evidence_entry_ids) ? f.evidence_entry_ids : [];
+  const _hasRealEvidence = _evIds.length > 0;
+  const isSynthetic = !!f.evidence_synthetic && !_hasRealEvidence;
+  const primaryEntryId = (_evIds[0] || f._entryId || '') + '';
+  const hasRealEntry = !!primaryEntryId && !isSynthetic;
+  const rrvId = 'rrv-' + uid;
+  const rrvDetailsId = 'rrvdet-' + uid;
   const evidence = esc(f.evidence || '');
   const cwe = f.cwe ? `<div class="iissue-cwe">${esc(f.cwe)}</div>` : '';
   const payload = f.payload ? `<div class="iissue-cwe">Payload: <code>${esc(f.payload)}</code></div>` : '';
@@ -163,7 +216,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'AI validated',passive:'Passive',imported:'Imported',
     browser:'Browser confirmed',time_based:'Time-based',oob_callback:'OOB callback',
     error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',
-    response_diff:'Response diff',pattern:'Pattern match',
+    response_diff:'Response diff',pattern:'Pattern match',unvalidated:'Needs review',
     // legacy single-string values
     'passive+ai':'Passive+AI',
   };
@@ -171,7 +224,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'vbdg-ai',passive:'vbdg-passive',imported:'vbdg-imported',
     browser:'vbdg-browser',time_based:'vbdg-time_based',oob_callback:'vbdg-oob_callback',
     error_pattern:'vbdg-error_pattern',file_match:'vbdg-file_match',secret_pattern:'vbdg-secret_pattern',
-    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',
+    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',unvalidated:'vbdg-unvalidated',
     'passive+ai':'vbdg-pai',
   };
   const vBadge = _vbyList.map(v => {
@@ -181,10 +234,22 @@ function _buildIssueCard(host, f, globalIdx) {
     const lbl = _VBY_LABEL[v] || v;
     const cls = _VBY_CLASS[v] || 'vbdg-pattern';
     const tip = (v === 'ai' && f.validated_at)
-      ? 'AI validated ' + f.validated_at.replace('T', ' ').slice(0, 16)
+      ? 'AI validated ' + String(f.validated_at).replace('T', ' ').slice(0, 16)
       : 'Detection method: ' + lbl;
-    return `<span class="vbdg ${cls}" title="${tip}">${lbl}</span>`;
+    // v and validated_at come from the finding (an imported session file can set them).
+    return `<span class="vbdg ${esc(cls)}" title="${esc(tip)}">${esc(lbl)}</span>`;
   }).join('');
+  // 5-B-5: POE proof level + retest verdict badges (server computes `poe` on
+  // every /api/findings row; retest_state arrives after a retest runs).
+  const poeBadge = (f.poe != null && f.poe >= 2)
+    ? `<span class="vbdg vbdg-imported" title="Proof-of-Exploit level: 2 evidence linked · 3 validated · 4 impact demonstrated">POE-${f.poe}</span>`
+    : '';
+  const _rt = f.retest_state;
+  const _rtLabel = { still_reproducible: 'Still-reproducible', fixed: 'Fixed (retest)', cannot_confirm: 'Cannot-confirm' };
+  const retestBadge = (_rt && _rt.verdict)
+    ? `<span class="vbdg ${_rt.verdict === 'fixed' ? 'vbdg-dismissed' : (_rt.verdict === 'still_reproducible' ? 'vbdg-oob_callback' : 'vbdg-pattern')}"
+        title="Retest ${esc(_rt.at || '')}: proof request replayed — ${esc(_rt.verdict)}${_rt.status ? ' (HTTP ' + esc(_rt.status) + ')' : ''}">${_rtLabel[_rt.verdict] || esc(_rt.verdict)}</span>`
+    : '';
   const importStatus = f.import_status;
   const _importTip = esc(f.reasoning || '');
   const importBadge = importStatus
@@ -216,7 +281,7 @@ function _buildIssueCard(host, f, globalIdx) {
              <div style="font-size:10.5px;color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
            </div>`
         : `<div style="margin-top:6px;padding:5px 8px;background:#1a1a2a;border-left:3px solid var(--acc);border-radius:2px">
-             <div style="font-size:9px;font-weight:600;color:var(--acc);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">AI validator reasoning</div>
+             <div style="font-size:9px;font-weight:600;color:var(--acc);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">${_vbyList.includes('ai') ? 'AI validator reasoning' : 'Reasoning'}</div>
              <div style="font-size:10.5px;color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
            </div>`)
     : '';
@@ -251,49 +316,89 @@ function _buildIssueCard(host, f, globalIdx) {
       <pre style="margin:0;padding:8px;background:#0a1a0a;border:1px solid var(--bdr);border-radius:3px;font-size:10px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#7ef7a0;max-height:260px">${_hlHttp(respText, hlTerms, '#ffe066', '#2a2000')}</pre>
     </div>` : ''}`;
   const hasProbe = f.probe_request || f.probe_response;
-  const httpDetails = (f.raw_request || f.raw_response) ? `
+  // HTTP Request / Response section. When the finding is grounded in a REAL captured entry
+  // (hasRealEntry), lazy-load request AND response from /api/entry/{id} into the shared
+  // viewer on first open. Otherwise fall back to the legacy raw_request/raw_response pair
+  // (scanner/imported findings), or a note when the capture is synthetic.
+  const _probeBlock = hasProbe ? `
+      <div style="margin-top:12px;padding:6px 8px;background:#0a200a;border-left:2px solid #4caf50;border-radius:2px;font-size:9px;color:#4caf50;margin-bottom:4px">
+        Exploit Proof — probe with payload injected; confirms the vulnerability is exploitable
+      </div>
+      ${_httpPair(f.probe_request, f.probe_response, 'Probe Request', 'Probe Response', [f.evidence, f.payload])}` : '';
+  // Use the real-entry viewer for findings grounded in explicit evidence ids, or for
+  // findings with a real linked entry but no legacy raw_request to show (copilot findings).
+  // Scanner/import findings that already carry raw_request keep their existing rendering.
+  const _hasLegacyRaw = !!(f.raw_request || f.raw_response);
+  const useEntryViewer = hasRealEntry && (_hasRealEvidence || !_hasLegacyRaw);
+  let httpDetails;
+  if (useEntryViewer) {
+    httpDetails = `
+    <details id="${rrvDetailsId}" style="margin-top:8px" ontoggle="if(this.open&&!_rrvState[${jsArg(rrvId)}])_rrvLoadEntry(${jsArg(rrvId)},${jsArg(primaryEntryId)})">
+      <summary style="cursor:pointer;font-size:10px;color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:#4caf50">+ Exploit Proof</span>' : ''}</summary>
+      <div id="${rrvId}" style="margin-top:8px"><div class="dp-none" style="padding:10px;font-size:10px;color:var(--txt2)">Open to load the captured request and response.</div></div>
+      ${_probeBlock}
+    </details>`;
+  } else if (f.raw_request || f.raw_response) {
+    httpDetails = `
     <details style="margin-top:8px">
       <summary style="cursor:pointer;font-size:10px;color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:#4caf50">+ Exploit Proof</span>' : ''}</summary>
       ${hasProbe ? `<div style="margin-top:8px;padding:6px 8px;background:#0a1a0a;border-left:2px solid var(--txt3);border-radius:2px;font-size:9px;color:var(--txt3);margin-bottom:4px">
         Baseline — clean request with original parameter value (no payload)
       </div>` : ''}
       ${_httpPair(f.raw_request, f.raw_response, 'Request', 'Response', [f.evidence, f.payload])}
-      ${hasProbe ? `<div style="margin-top:12px;padding:6px 8px;background:#0a200a;border-left:2px solid #4caf50;border-radius:2px;font-size:9px;color:#4caf50;margin-bottom:4px">
-        Exploit Proof — probe with payload injected; confirms the vulnerability is exploitable
-      </div>
-      ${_httpPair(f.probe_request, f.probe_response, 'Probe Request', 'Probe Response', [f.evidence, f.payload])}` : ''}
-    </details>` : '';
+      ${_probeBlock}
+    </details>`;
+  } else if (isSynthetic) {
+    httpDetails = `<div style="margin-top:8px;font-size:10px;color:var(--txt2);font-style:italic">${esc(f.evidence_note || 'No captured request for this finding — re-run the proof through send_request/browser_fetch so it is grounded in real traffic.')}</div>`;
+  } else {
+    httpDetails = '';
+  }
   const hostBadge = `<span style="font-size:9px;color:var(--txt2);margin-left:6px">${esc(host)}</span>`;
   const hasAiValidation = _vbyList.includes('ai');
   const fidx = f._fidx ?? globalIdx;
-  const validateBtn = !hasAiValidation
+  // Only offer AI validation for findings that are NOT already confirmed and have
+  // not been AI-validated. A finding already confirmed (by the copilot, operator,
+  // browser, OOB, etc.) does not need re-validation — showing the button there
+  // was confusing.
+  const validateBtn = (!hasAiValidation && !f.confirmed && !f.dismissed)
     ? `<button class="tbtn" id="vbtn-${uid}" style="font-size:9px;padding:1px 7px;flex-shrink:0;color:var(--acc);border-color:var(--acc)"
         title="Ask the Red-Team Validator (LLM) to confirm or reject this finding"
-        onclick="event.stopPropagation();validateFindingWithAI('${entryId}',${fidx},'${uid}')">Validate with AI</button>`
+        onclick="event.stopPropagation();validateFindingWithAI(${jsArg(entryId)},${fidx},${jsArg(uid)})">Validate with AI</button>`
+    : '';
+  const retestBtn = (hasRealEntry && !f.dismissed)
+    ? `<button class="tbtn" id="rtbtn-${uid}" style="font-size:9px;padding:1px 7px;flex-shrink:0;color:var(--acc2,var(--acc))"
+        title="Replay the proof request against the live target — verdict: Still-reproducible / Fixed / Cannot-confirm (original evidence preserved)"
+        onclick="event.stopPropagation();retestFinding(${jsArg(entryId)},${fidx},${jsArg(uid)})">Retest</button>`
     : '';
   const dismissBtn = f.dismissed
     ? `<button class="tbtn" style="font-size:9px;padding:1px 7px;margin-left:auto;flex-shrink:0;color:#4caf50;border-color:#2a5a2a"
         title="Restore to active findings"
-        onclick="event.stopPropagation();restoreFinding('${entryId}',${fidx})">Restore</button>`
+        onclick="event.stopPropagation();restoreFinding(${jsArg(entryId)},${fidx})">Restore</button>`
     : `<button class="tbtn" style="font-size:9px;padding:1px 7px;margin-left:auto;flex-shrink:0;color:var(--txt2)"
         title="Mark as false positive — moves to False Positives tab"
-        onclick="event.stopPropagation();dismissFinding('${entryId}',${globalIdx})">Dismiss FP</button>`;
-  return `<div class="iissue" id="iissue-${uid}" data-entry-id="${entryId}" onclick="toggleIssue('${uid}','${entryId}')">
+        onclick="event.stopPropagation();dismissFinding(${jsArg(entryId)},${globalIdx})">Dismiss FP</button>`;
+  return `<div class="iissue" id="iissue-${uid}" data-entry-id="${entryId}" onclick="toggleIssue(${jsArg(uid)},${jsArg(entryId)})">
     <div class="iissue-row">
       <span class="iissue-sev s${sc}">${_SEV_LABEL[sev]}</span>
       <div class="iissue-info">
-        <div class="iissue-title">${esc(f.title || 'Finding')}${vBadge}${browserBadge}${importBadge}</div>
+        <div class="iissue-title">${esc(f.title || 'Finding')}${vBadge}${poeBadge}${retestBadge}${browserBadge}${importBadge}</div>
         <div class="iissue-meta">${esc(f.attack_type || 'passive')} · ${esc(f._path)}${hostBadge}</div>
       </div>
       ${validateBtn}
+      ${retestBtn}
       ${dismissBtn}
       <span class="iissue-arrow" style="margin-left:6px">▶</span>
     </div>
     <div class="iissue-detail" onclick="event.stopPropagation()">
+      ${(typeof _buildFindingSteps === 'function') ? _buildFindingSteps(f, useEntryViewer ? rrvId : '', useEntryViewer ? rrvDetailsId : '') : ''}
       <div class="iissue-evidence">${evidence}</div>
       ${paramHtml}${snippetHtml}${reasoningHtml}${cwe}${payload}${httpDetails}
-      <span class="iissue-goto" onclick="goToEntry('${entryId}')">Go to request →</span>
-      <span class="iissue-goto" style="margin-left:12px" onclick="repLoadEntry('${entryId}')">Send to Repeater →</span>
+      ${hasRealEntry
+        ? `<span class="iissue-goto" onclick="goToEntry(${jsArg(primaryEntryId)})">Go to request →</span>`
+        : `<span class="iissue-goto" style="opacity:.45;cursor:not-allowed;text-decoration:none" title="no captured request for this finding">Go to request →</span>`}
+      ${hasRealEntry
+        ? `<span class="iissue-goto" style="margin-left:12px" onclick="repLoadEntry(${jsArg(primaryEntryId)})">Send to Repeater →</span>`
+        : ''}
     </div>
   </div>`;
 }
@@ -360,10 +465,55 @@ async function validateFindingWithAI(entryId, fidx, uid) {
   }
 }
 
+async function retestFinding(entryId, fidx, uid) {
+  const btn = document.getElementById('rtbtn-' + uid);
+  if (btn) { btn.disabled = true; btn.textContent = 'Retesting...'; }
+  try {
+    const r = await fetch(`/api/findings/${encodeURIComponent(entryId)}/${fidx}/retest`, { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { showToast(d.error || 'Retest failed', 'error'); return; }
+    const label = { still_reproducible: 'Still-reproducible', fixed: 'Fixed', cannot_confirm: 'Cannot-confirm' }[d.verdict] || d.verdict;
+    showToast('Retest: ' + label);
+    _buildIssuesList();
+    _renderIssuesPage();
+  } catch (e) {
+    showToast('Retest error', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Retest'; }
+  }
+}
+
 function renderAllIssues() {
   _issuesPage = 0;
   _buildIssuesList();
   _renderIssuesPage();
+}
+
+// Live count badge on the top-level Findings tab, so open findings are visible
+// at a glance from any tab. Colored by the highest severity present. Counts
+// non-dismissed, in-scope findings straight from the entries state so it stays
+// current on every WS entry update (called from updateStats), not only when the
+// Findings tab is open.
+function updateFindingsBadge() {
+  const badge = document.getElementById('findings-tab-badge');
+  if (!badge || typeof entries === 'undefined') return;
+  const rank = { critical: 0, high: 1, medium: 2, low: 3, info: 4, informational: 4 };
+  let count = 0, top = 99;
+  for (const id in entries) {
+    const e = entries[id];
+    if (!e || e.source === 'out-of-scope') continue;
+    for (const f of (e.findings || [])) {
+      if (f.dismissed) continue;
+      count++;
+      const r = rank[(f.severity || 'info').toLowerCase()] ?? 4;
+      if (r < top) top = r;
+    }
+  }
+  if (!count) { badge.style.display = 'none'; return; }
+  badge.textContent = count > 99 ? '99+' : String(count);
+  badge.style.display = '';
+  badge.style.background = top <= 1 ? 'var(--bad, #e5484d)'
+    : top === 2 ? 'var(--orange, #e5a23b)' : 'var(--txt2, #8b949e)';
 }
 
 function toggleIssue(uid, entryId) {
@@ -372,12 +522,59 @@ function toggleIssue(uid, entryId) {
   el.classList.toggle('open');
 }
 
+// Detail-pane findings badge: open the Findings view scoped to one request.
+// Lands on the False Positives tab when the entry only has dismissed findings.
+function showEntryFindings(entryId) {
+  const entry = entries[entryId];
+  const active = (entry?.findings || []).some(f => f.title && !f.dismissed);
+  _issuesFilterEntryId = entryId;
+  switchMain('findings');
+  switchIssuesTab(active ? 'all' : 'fp');
+}
+
+function clearIssuesEntryFilter() {
+  _issuesFilterEntryId = null;
+  _renderIssuesPage();
+}
+
+function _renderIssuesEntryChip() {
+  const chip = document.getElementById('issues-entry-chip');
+  if (!chip) return;
+  const entry = _issuesFilterEntryId ? entries[_issuesFilterEntryId] : null;
+  if (!entry) {
+    chip.style.display = 'none';
+    chip.innerHTML = '';
+    return;
+  }
+  chip.style.display = '';
+  chip.innerHTML = `<span title="${esc(entry.url || '')}">Request: ${esc(entry.method || '')} ${esc(entry.path || '')}</span>
+    <button onclick="clearIssuesEntryFilter()" title="Show findings for all requests" aria-label="Clear request filter">&times;</button>`;
+}
+
 function goToEntry(id) {
-  switchProxySub('history');
   switchMain('proxy');
+  switchProxySub('history');
   selectRow(id);
-  setDTab('findings');
   setTimeout(() => document.getElementById('row-' + id)?.scrollIntoView({ block: 'nearest' }), 50);
+}
+
+function goToFinding(entryId, title) {
+  _issuesFilterEntryId = null;
+  switchMain('findings');
+  switchIssuesTab('all');
+  setTimeout(() => {
+    const cards = document.querySelectorAll('.iissue[data-entry-id="' + entryId + '"]');
+    let target = cards[0];
+    if (title && cards.length > 1) {
+      for (const c of cards) {
+        if (c.querySelector('.iissue-title')?.textContent?.includes(title)) { target = c; break; }
+      }
+    }
+    if (target) {
+      if (!target.classList.contains('open')) target.classList.add('open');
+      target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+  }, 100);
 }
 
 // ── import findings modal ──────────────────────────────────────────────
@@ -432,32 +629,6 @@ function importFileSelected(input) {
     document.getElementById('import-content').value = e.target.result;
   };
   reader.readAsText(file);
-}
-
-async function testSuggestion(host, method, path, attackType, parameter) {
-  const btn = event.target;
-  btn.textContent = '...';
-  btn.disabled = true;
-  try {
-    const r = await fetch('/api/ai/suggestions/test', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({host, method, path, attack_type: attackType, parameter}),
-    });
-    const d = await r.json();
-    if (d.ok) {
-      btn.textContent = 'queued';
-      btn.style.background = 'var(--orange)';
-    } else {
-      btn.textContent = 'no entry';
-      btn.style.background = 'var(--txt3)';
-      btn.title = d.message || 'No matching proxy entry — browse to this endpoint first';
-      btn.disabled = false;
-    }
-  } catch(e) {
-    btn.textContent = 'error';
-    btn.disabled = false;
-  }
 }
 
 function importAddManualHost() {
@@ -586,7 +757,7 @@ async function _pollImportJob(jobId, statusEl, btn) {
     statusEl.textContent = msg;
     statusEl.style.color = '#4caf50';
 
-    if (document.getElementById('st-issues').classList.contains('on')) renderAllIssues();
+    if (document.getElementById('mt-findings')?.classList.contains('on')) renderAllIssues();
 
     // Parsing is done and the scan is now queued on the server — it runs in the
     // background whether or not this modal stays open. Auto-close and surface the

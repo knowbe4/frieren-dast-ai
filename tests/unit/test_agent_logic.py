@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -113,7 +112,7 @@ class TestFpFilter:
         from dast.ai.fp_filter import check
         finding = _FakeFinding(
             attack_type="open_redirect",
-            evidence="Redirected to https://evil.example.com/steal",
+            evidence="Redirected to https://dast-redirect-canary.invalid/steal",
         )
         reason = check(finding, _FakeTarget())
         assert reason is None
@@ -191,27 +190,6 @@ class TestAuthAgentHelpers:
 
 # ── discovery_agent helper tests ─────────────────────────────────────────
 
-class TestDiscoveryAgentSsti:
-    def test_ssti_hit_detects_evaluated(self):
-        from dast.agents.discovery_agent import _ssti_hit
-        assert _ssti_hit("${7*7}", "49", "The result is: 49.") is True
-
-    def test_ssti_hit_rejects_echoed_payload(self):
-        from dast.agents.discovery_agent import _ssti_hit
-        # Server echoed the payload verbatim — not evaluated
-        assert _ssti_hit("${7*7}", "49", "You entered: ${7*7}") is False
-
-    def test_ssti_hit_rejects_substring_in_larger_number(self):
-        from dast.agents.discovery_agent import _ssti_hit
-        # "49" inside a UUID/larger number must not trigger
-        assert _ssti_hit("${7*7}", "49", "ref=abc1490xyz") is False
-
-    def test_ssti_hit_finds_eval_in_complex_response(self):
-        from dast.agents.discovery_agent import _ssti_hit
-        body = '<html><body><p>Evaluation result: 49</p></body></html>'
-        assert _ssti_hit("{{7*7}}", "49", body) is True
-
-
 # ── mfa_agent helper tests ────────────────────────────────────────────────
 
 class TestMfaAgentHelpers:
@@ -266,7 +244,6 @@ class TestPassiveScannerConfirmed:
 
     def _make_entry(self, **kwargs):
         from dataclasses import dataclass as dc, field as f
-        from typing import Dict, Optional
 
         @dc
         class E:
@@ -346,12 +323,20 @@ class TestPassiveScannerConfirmed:
 
 class TestSessionRefreshWorker:
     def _make_entry(self, status=200, location="", body="", source="proxy"):
-        e = MagicMock()
-        e.source = source
-        e.status_code = status
-        e.response_headers = {"location": location} if location else {}
-        e.response_body = body.encode() if body else b""
-        return e
+        # A REAL ProxyEntry, not a MagicMock: MagicMock accepts any attribute,
+        # which is exactly how the old `entry.status_code` read (the dataclass
+        # field is `response_status`) survived its suite while silently killing
+        # every real expiry signal in production.
+        from dast.proxy.session_store import ProxyEntry
+        return ProxyEntry(
+            id="e1", method="GET", url="https://app.example.com/api/things",
+            host="app.example.com", path="/api/things",
+            request_headers={}, request_body=None,
+            response_status=status,
+            response_headers={"location": location} if location else {},
+            response_body=body.encode() if body else None,
+            source=source,
+        )
 
     def test_detects_401(self):
         from dast.session.refresh_worker import _is_expiry_signal

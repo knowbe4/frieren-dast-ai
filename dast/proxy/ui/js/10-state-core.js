@@ -1,16 +1,19 @@
 // ── state ──────────────────────────────────────────────────────────────
-const entries = {};
+// entries/hosts are keyed by strings the target or an imported file controls
+// (entry ids, host names such as "__proto__" or "constructor"), so they have no
+// prototype: every key is an ordinary own property.
+const entries = Object.create(null);
 const order   = [];
-const hosts   = {};
+const hosts   = Object.create(null);
 let seq       = 0;
 let selId     = null;
 let selHost   = null;
-let dtab      = 'rr';
 let detail    = null;
 let selSmHost = null;
 let selSmId   = null;
-let smDtab    = 'rr';
 let smDetail  = null;
+let smSortCol = null;   // null = insertion order; else 'method'|'path'|'status'|'ms'
+let smSortDir = 'asc';
 let sortCol   = null;   // null = newest-first (insertion order)
 let sortDir   = 'desc'; // 'asc' | 'desc'
 
@@ -82,30 +85,203 @@ document.addEventListener('click', e => {
   _applyColVisToDOM(vis);
 })();
 
-// ── column resize ─────────────────────────────────────────────────────
-(function initColResize() {
-  let dragging = null; // { th, startX, startW }
+// ── HTTP-history column layout: resize + reorder + persist ──────────────
+// Three persisted facets of the history table, all keyed by the stable column
+// CSS class (c1, csrc, cm, …): visibility (above), WIDTH (drag a .col-resizer),
+// and ORDER (drag a header). c0 (the row checkbox) is fixed and never moves.
+const _COL_WIDTH_KEY = 'dast-col-width';
+const _COL_ORDER_KEY = 'dast-col-order';
+// Canonical left-to-right order, matching the <th>s in index.html. Also the
+// whitelist of known column classes (c0 excluded — it is pinned first).
+const _COL_ORDER_DEFAULT = ['c1', 'csrc', 'cm', 'cs', 'ch', 'cp', 'cb', 'cpl', 'cz'];
+let _colOrder = _loadColOrder();
+
+function _colClassOf(el) {
+  // The known column class carried by a <th> or <td> (ignores sortable/status
+  // helper classes like "sortable" or the status "s2" tint).
+  if (!el || !el.classList) return null;
+  for (const c of el.classList) {
+    if (_COL_ORDER_DEFAULT.includes(c) || c === 'c0') return c;
+  }
+  return null;
+}
+
+function _loadColOrder() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(_COL_ORDER_KEY) || 'null');
+    if (!Array.isArray(saved)) return [..._COL_ORDER_DEFAULT];
+    // Keep only known columns, then append any default column the saved list is
+    // missing (e.g. a column added in a newer build) so none silently vanish.
+    const known = saved.filter(c => _COL_ORDER_DEFAULT.includes(c));
+    for (const c of _COL_ORDER_DEFAULT) if (!known.includes(c)) known.push(c);
+    return known;
+  } catch { return [..._COL_ORDER_DEFAULT]; }
+}
+
+function _saveColOrder() {
+  try { localStorage.setItem(_COL_ORDER_KEY, JSON.stringify(_colOrder)); } catch {}
+}
+
+function _loadColWidths() {
+  try { return JSON.parse(localStorage.getItem(_COL_WIDTH_KEY) || '{}') || {}; }
+  catch { return {}; }
+}
+
+function _saveColWidth(cls, w) {
+  const widths = _loadColWidths();
+  widths[cls] = w;
+  try { localStorage.setItem(_COL_WIDTH_KEY, JSON.stringify(widths)); } catch {}
+}
+
+// Reorder the <th>s in the history header to match _colOrder (c0 stays first).
+function applyColOrderToHeader() {
+  const tr = document.querySelector('.tbl-wrap thead tr');
+  if (!tr) return;
+  const byCls = {};
+  tr.querySelectorAll('th').forEach(th => {
+    const c = _colClassOf(th);
+    if (c) byCls[c] = th;
+  });
+  for (const cls of _colOrder) {
+    if (byCls[cls]) tr.appendChild(byCls[cls]); // appendChild moves the node
+  }
+}
+
+// Reorder one body row's <td>s to match _colOrder. Called after each renderRow
+// (which rewrites innerHTML in the source order) so rows track the header.
+function applyColOrderToRow(tr) {
+  if (!tr) return;
+  const byCls = {};
+  tr.querySelectorAll('td').forEach(td => {
+    const c = _colClassOf(td);
+    if (c) byCls[c] = td;
+  });
+  for (const cls of _colOrder) {
+    if (byCls[cls]) tr.appendChild(byCls[cls]);
+  }
+}
+
+function applyColOrder() {
+  applyColOrderToHeader();
+  document.querySelectorAll('#tbody tr').forEach(applyColOrderToRow);
+}
+
+// Restore persisted widths onto the header <th>s (td widths follow via
+// table-layout:fixed). Safe to call repeatedly.
+function applyColWidths() {
+  const widths = _loadColWidths();
+  document.querySelectorAll('.tbl-wrap thead th').forEach(th => {
+    const c = _colClassOf(th);
+    if (c && widths[c] != null) th.style.width = widths[c] + 'px';
+  });
+}
+
+(function initColLayout() {
+  // ── resize: drag a .col-resizer handle, persist the resulting width ──
+  let rz = null; // { th, cls, startX, startW, handle }
   document.addEventListener('mousedown', e => {
     if (!e.target.classList.contains('col-resizer')) return;
     const th = e.target.closest('th');
-    dragging = { th, startX: e.clientX, startW: th.offsetWidth, handle: e.target };
+    if (!th || !th.closest('.tbl-wrap')) return; // history table only
+    rz = { th, cls: _colClassOf(th), startX: e.clientX, startW: th.offsetWidth, handle: e.target };
     e.target.classList.add('dragging');
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     e.preventDefault();
+    e.stopPropagation(); // never let a resize start a header reorder-drag
   });
   document.addEventListener('mousemove', e => {
-    if (!dragging) return;
-    const w = Math.max(40, dragging.startW + e.clientX - dragging.startX);
-    dragging.th.style.width = w + 'px';
+    if (!rz) return;
+    const w = Math.max(40, rz.startW + e.clientX - rz.startX);
+    rz.th.style.width = w + 'px';
   });
   document.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging.handle.classList.remove('dragging');
+    if (!rz) return;
+    rz.handle.classList.remove('dragging');
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
-    dragging = null;
+    if (rz.cls) _saveColWidth(rz.cls, rz.th.offsetWidth);
+    rz = null;
   });
+
+  // ── reorder: drag a header onto another to move the column ──
+  // A small pixel threshold separates a reorder-drag from a sort-click; a plain
+  // click never crosses it, so setSort still fires normally. When a drag DID
+  // happen we swallow the trailing click (capture phase) so it does not sort.
+  const DRAG_THRESHOLD = 5;
+  let drag = null; // { th, cls, startX, moved }
+  let _suppressNextHeaderClick = false;
+
+  document.addEventListener('mousedown', e => {
+    if (e.target.classList.contains('col-resizer')) return; // resize owns this
+    const th = e.target.closest('th');
+    if (!th || !th.closest('.tbl-wrap')) return;
+    const cls = _colClassOf(th);
+    if (!cls || cls === 'c0') return; // the checkbox column is pinned
+    drag = { th, cls, startX: e.clientX, moved: false };
+  });
+  document.addEventListener('mousemove', e => {
+    if (!drag) return;
+    if (!drag.moved) {
+      if (Math.abs(e.clientX - drag.startX) < DRAG_THRESHOLD) return;
+      drag.moved = true;
+      drag.th.classList.add('col-dragging');
+      document.body.style.cursor = 'grabbing';
+      document.body.style.userSelect = 'none';
+    }
+    // Highlight the header currently under the cursor as the drop target.
+    const over = document.elementFromPoint(e.clientX, e.clientY);
+    const overTh = over && over.closest ? over.closest('.tbl-wrap thead th') : null;
+    document.querySelectorAll('.tbl-wrap thead th.col-drop-target')
+      .forEach(t => t.classList.remove('col-drop-target'));
+    if (overTh && overTh !== drag.th) {
+      const oc = _colClassOf(overTh);
+      if (oc && oc !== 'c0') overTh.classList.add('col-drop-target');
+    }
+  });
+  document.addEventListener('mouseup', e => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    d.th.classList.remove('col-dragging');
+    document.querySelectorAll('.tbl-wrap thead th.col-drop-target')
+      .forEach(t => t.classList.remove('col-drop-target'));
+    if (!d.moved) return; // was a click → leave it for setSort
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    const over = document.elementFromPoint(e.clientX, e.clientY);
+    const overTh = over && over.closest ? over.closest('.tbl-wrap thead th') : null;
+    const targetCls = overTh ? _colClassOf(overTh) : null;
+    if (targetCls && targetCls !== 'c0' && targetCls !== d.cls) {
+      const from = _colOrder.indexOf(d.cls);
+      let to = _colOrder.indexOf(targetCls);
+      if (from !== -1 && to !== -1) {
+        _colOrder.splice(from, 1);
+        to = _colOrder.indexOf(targetCls);
+        // Dropping onto a column to the right lands AFTER it, else before.
+        _colOrder.splice(e.clientX > overTh.getBoundingClientRect().left
+          + overTh.offsetWidth / 2 ? to + 1 : to, 0, d.cls);
+        _saveColOrder();
+        applyColOrder();
+      }
+    }
+    // Swallow the click this drag produced so it does not trigger setSort.
+    _suppressNextHeaderClick = true;
+  }, true);
+
+  // Capture-phase click guard: cancels the sort-click that follows a reorder.
+  document.addEventListener('click', e => {
+    if (!_suppressNextHeaderClick) return;
+    _suppressNextHeaderClick = false;
+    if (e.target.closest && e.target.closest('.tbl-wrap thead th')) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  }, true);
+
+  // Restore persisted order + widths once the header exists.
+  applyColOrder();
+  applyColWidths();
 })();
 
 // ── panel resize (hosts | list | detail columns) ──────────────────────
@@ -341,6 +517,7 @@ function connect() {
     _wsReconnectDelay = 2000;  // reset backoff on successful connect
     _startHeartbeat();
     loadAiStatus();
+    startMcpStatusPolling();
     loadAppVersion();
     loadMode();
     interceptLoadStatus();
@@ -447,13 +624,43 @@ function dot(on) {
   document.getElementById('ws-lbl').textContent = on ? 'connected' : 'disconnected';
 }
 
+// Path shown in the history table: path + query string when one exists.
+// Prefer an explicit e.query field; otherwise parse it from e.url (substring
+// after the first '?'). Falls back to the path parsed from e.url when e.path
+// is empty. Never throws.
+function pathWithQuery(e) {
+  if (!e) return '';
+  let path = e.path || '';
+  let query = e.query || '';
+  try {
+    if (!query && e.url) {
+      const qi = e.url.indexOf('?');
+      if (qi !== -1) query = e.url.slice(qi + 1);
+    }
+    if (!path && e.url) {
+      const noFrag = e.url.split('#')[0];
+      const qi = noFrag.indexOf('?');
+      const beforeQuery = qi !== -1 ? noFrag.slice(0, qi) : noFrag;
+      const schemeEnd = beforeQuery.indexOf('://');
+      if (schemeEnd !== -1) {
+        const afterScheme = beforeQuery.slice(schemeEnd + 3);
+        const slash = afterScheme.indexOf('/');
+        path = slash !== -1 ? afterScheme.slice(slash) : '/';
+      } else {
+        path = beforeQuery;
+      }
+    }
+  } catch (_) { /* fall through to best-effort values */ }
+  return query ? path + '?' + query : path;
+}
+
 // ── column sort ────────────────────────────────────────────────────────
 const _SORT_KEY = {
   seq:    e => e._seq ?? 0,
   method: e => e.method || '',
   status: e => e.status || 0,
   host:   e => e.host || '',
-  path:   e => e.path || '',
+  path:   e => pathWithQuery(e),
   ms:     e => e.duration_ms ?? 0,
 };
 
@@ -594,9 +801,9 @@ function renderHostItem(host) {
     </div>
     <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
       <button class="tbtn" style="font-size:10px;padding:1px 6px"
-        onclick="event.stopPropagation();crawlHost('${esc(host)}')">Crawl</button>
+        onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
       <button class="tbtn" style="font-size:10px;padding:1px 6px"
-        onclick="event.stopPropagation();scanHost('${esc(host)}')">Scan all</button>
+        onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
     </div>`;
   el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';
   el.onmouseleave = () => el.querySelector('.host-actions').style.display = 'none';
@@ -613,25 +820,49 @@ function selectHost(host) {
 }
 
 // ── proxy request table ────────────────────────────────────────────────
-const _SRC_TAG = {
+const _SRC_TAG = Object.assign(Object.create(null), {
   proxy:          '<span class="src-tag src-proxy"    title="Manual browser via proxy">proxy</span>',
   browse:         '<span class="src-tag src-browse"   title="Headless browse session">browse</span>',
   crawler:        '<span class="src-tag src-crawler"  title="SPA crawler">crawl</span>',
   agent:          '<span class="src-tag src-agent"    title="AI agent probe (LLM-driven)">agent</span>',
   scan:           '<span class="src-tag src-scan"     title="Deterministic scan probe (code-driven)">scan</span>',
+  copilot:        '<span class="src-tag src-copilot"  title="Autonomous copilot request">copilot</span>',
   imported:       '<span class="src-tag src-imported" title="Imported finding replay">import</span>',
+  replay:         '<span class="src-tag src-proxy"    title="Operator replay through the proxy (mini-Repeater)">replay</span>',
   'out-of-scope': '<span class="src-tag src-oos"      title="Outside configured scope">oos</span>',
-};
+});
+
+// Entry fields can come from an imported session file (untrusted JSON), so the
+// status class and the duration are derived from real numbers only; the cell
+// text itself always goes through esc().
+function _entryStatusClass(status) {
+  const n = Number(status);
+  return Number.isInteger(n) && n > 0 ? 's' + String(n)[0] : '';
+}
+
+function _entryMs(e) {
+  return typeof e.duration_ms === 'number' && Number.isFinite(e.duration_ms) ? e.duration_ms : null;
+}
 
 function renderRow(entry, isNew) {
   let tr = document.getElementById('row-' + entry.id);
-  const sc  = entry.status ? 's' + String(entry.status)[0] : '';
+  const sc  = _entryStatusClass(entry.status);
+  const ms  = _entryMs(entry);
+  const probePayload = entry.probe_payload == null ? '' : String(entry.probe_payload);
   const rc  = entry.scan_result === 'vulnerable' ? 'r-v'
             : entry.scan_result === 'safe'       ? 'r-s'
             : entry.queued_for_scan              ? 'r-q'
             : entry.source === 'crawler'         ? 'r-c'
             : entry.source === 'out-of-scope'    ? 'r-oos' : '';
-  const srcTag = _SRC_TAG[entry.source] || _SRC_TAG.proxy;
+  // Dual-label an out-of-scope entry with the tool that originated it (origin), so a
+  // copilot/agent request to an out-of-scope host reads as "oos · copilot" instead of
+  // looking like stray proxy traffic. Scope tag (source) is unchanged.
+  let srcTag = _SRC_TAG[entry.source] || _SRC_TAG.proxy;
+  if (entry.source === 'out-of-scope' && entry.origin && entry.origin !== 'out-of-scope') {
+    const originTag = _SRC_TAG[entry.origin]
+      || `<span class="src-tag" title="Originating tool">${esc(entry.origin)}</span>`;
+    srcTag = srcTag + ' ' + originTag;
+  }
   const scanBdg = entry.queued_for_scan && !entry.scan_result ? '<span class="sbdg q">queued</span>' : '';
   // Probe legend: a scanner request injects a test value to observe how the
   // endpoint reacts. Detection is based on the RESPONSE (reflected value,
@@ -651,6 +882,7 @@ function renderRow(entry, isNew) {
     ? `<span title="${esc(entry.body_preview)}">${esc(entry.body_preview.slice(0,80))}${entry.body_preview.length > 80 ? '…' : ''}</span>`
     : '';
   if (isNew) {
+    _scheduleHistoryResearch();  // pick up header/body matches in new traffic
     tr = document.createElement('tr');
     tr.id = 'row-' + entry.id;
     tr.onclick = () => selectRow(entry.id);
@@ -665,15 +897,16 @@ function renderRow(entry, isNew) {
   tr.innerHTML = `
     <td class="c0"><input type="checkbox" class="rchk" data-id="${esc(entry.id)}"
       onclick="event.stopPropagation();updateSelBtn()"></td>
-    <td class="c1">${entry._seq ?? ''}</td>
+    <td class="c1">${esc(entry._seq ?? '')}</td>
     <td class="csrc">${srcTag}</td>
     <td class="cm ${esc(entry.method)}">${esc(entry.method)}</td>
-    <td class="cs ${sc}">${entry.status || ''}</td>
+    <td class="cs ${sc}">${esc(entry.status || '')}</td>
     <td class="ch" title="${esc(entry.host)}">${esc(entry.host)}</td>
-    <td class="cp" title="${esc(entry.path)}">${esc(entry.path)}${scanBdg}</td>
+    <td class="cp" title="${esc(pathWithQuery(entry))}">${esc(pathWithQuery(entry))}${scanBdg}</td>
     <td class="cb">${bodyCell}</td>
-    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${entry.probe_payload ? `<span title="${esc(_isProbe ? _probeTip : entry.probe_payload)}">${esc(entry.probe_payload.slice(0,40))}${entry.probe_payload.length > 40 ? '…' : ''}</span>` : ''}</td>
-    <td class="cz" style="${entry.duration_ms > 2000 ? 'color:var(--red)' : entry.duration_ms > 500 ? 'color:var(--yellow)' : ''}">${entry.duration_ms != null ? entry.duration_ms.toFixed(0) : ''}</td>`;
+    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
+    <td class="cz" style="${ms > 2000 ? 'color:var(--red)' : ms > 500 ? 'color:var(--yellow)' : ''}">${ms != null ? ms.toFixed(0) : ''}</td>`;
+  applyColOrderToRow(tr);  // keep cell order in sync with the (persisted) header order
   applyFilterRow(tr, entry);
   if (selId === entry.id) tr.classList.add('on');
 }
@@ -701,8 +934,113 @@ function applyFilter() {
     if (entries[id]) applyFilterRow(tr, entries[id]);
   });
 }
+// ── global history search ──────────────────────────────────────────────
+// The table only holds a body preview, so the search runs server-side over
+// full headers and bodies and returns matching IDs. Until the reply lands (and
+// for rows that arrive after it) rows fall back to a local URL/preview match.
+let _historySearchIds   = null;  // Set of matching entry IDs, null = no server result
+let _historySearchTimer = null;
+let _historySearchSeq   = 0;
+
+function onHistorySearchInput() {
+  clearTimeout(_historySearchTimer);
+  _historySearchTimer = setTimeout(runHistorySearch, 250);
+  applyFilter();
+}
+
+// Throttled (not debounced): steady scan traffic must not postpone it forever.
+let _historyResearchTimer = null;
+function _scheduleHistoryResearch() {
+  if (_historyResearchTimer || !document.getElementById('filter').value.trim()) return;
+  _historyResearchTimer = setTimeout(() => {
+    _historyResearchTimer = null;
+    runHistorySearch();
+  }, 1500);
+}
+
+async function runHistorySearch() {
+  const query   = document.getElementById('filter').value.trim();
+  const countEl = document.getElementById('filter-count');
+  const requestSeq = ++_historySearchSeq;
+  if (!query) {
+    _historySearchIds = null;
+    if (countEl) countEl.textContent = '';
+    applyFilter();
+    return;
+  }
+  try {
+    const r = await fetch('/api/history/search?q=' + encodeURIComponent(query));
+    const data = await r.json();
+    if (requestSeq !== _historySearchSeq) return;  // a newer search superseded this one
+    _historySearchIds = new Set(data.ids || []);
+    if (countEl) countEl.textContent = `${_historySearchIds.size} match${_historySearchIds.size === 1 ? '' : 'es'}`;
+  } catch (err) {
+    console.warn('history search failed', err);
+    _historySearchIds = null;
+    if (countEl) countEl.textContent = '';
+  }
+  applyFilter();
+}
+
+// ── durable archive search: every past run, not just this process ──
+function openArchiveSearch() {
+  const m = document.getElementById('archive-search-modal');
+  if (!m) return;
+  m.style.display = 'flex';
+  const q = document.getElementById('archive-q');
+  if (q && !q.value) q.value = document.getElementById('filter').value.trim();
+  runArchiveSearch();
+}
+
+function closeArchiveSearch() {
+  const m = document.getElementById('archive-search-modal');
+  if (m) m.style.display = 'none';
+}
+
+async function runArchiveSearch() {
+  const q = (document.getElementById('archive-q')?.value || '').trim();
+  const list = document.getElementById('archive-results');
+  const stats = document.getElementById('archive-stats');
+  if (!list) return;
+  list.innerHTML = '<div style="padding:8px;color:var(--txt2)">Searching…</div>';
+  try {
+    const r = await fetch('/api/history/archive/search?limit=300&q=' + encodeURIComponent(q));
+    const data = await r.json();
+    if (!r.ok) { list.innerHTML = `<div style="padding:8px;color:var(--txt2)">${esc(data.error || 'archive unavailable')}</div>`; return; }
+    const st = data.stats || {};
+    if (stats) stats.textContent = `${data.results.length} hit(s) · dropped ${st.dropped || 0}`;
+    list.innerHTML = data.results.map(h => `<div class="archive-hit" data-id="${esc(h.archive_id)}"
+        style="padding:3px 8px;cursor:pointer;border-bottom:1px solid var(--bdr);font-family:monospace"
+        onclick="showArchiveEntry(${Number(h.archive_id)})">
+        <span style="color:var(--txt3)">${esc(h.run_id)}</span>
+        <b>${esc(h.method)}</b> ${esc(h.status ?? '')} ${esc(h.url)}</div>`).join('')
+      || '<div style="padding:8px;color:var(--txt2)">No matches.</div>';
+  } catch (err) {
+    list.innerHTML = `<div style="padding:8px;color:var(--red)">${esc(String(err))}</div>`;
+  }
+}
+
+async function showArchiveEntry(id) {
+  const pre = document.getElementById('archive-detail');
+  if (!pre) return;
+  const r = await fetch('/api/history/archive/' + id);
+  const e = await r.json();
+  if (!r.ok) { pre.textContent = e.error || 'not found'; return; }
+  const hdrs = h => Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+  pre.textContent = `${e.method} ${e.url}\n${hdrs(e.request_headers)}\n\n${e.request_body || ''}`
+    + `\n\n──── ${e.status} (${e.run_id}) ────\n${hdrs(e.response_headers)}\n\n${e.response_body || ''}`;
+}
+
+function _matchesHistorySearch(e, q) {
+  if (!q) return true;
+  if (_historySearchIds && _historySearchIds.has(e.id)) return true;
+  return (e.url || '').toLowerCase().includes(q)
+      || (e.body_preview || '').toLowerCase().includes(q)
+      || (e.probe_payload || '').toLowerCase().includes(q);
+}
+
 function applyFilterRow(tr, e) {
-  const q       = document.getElementById('filter').value.toLowerCase();
+  const q       = document.getElementById('filter').value.trim().toLowerCase();
   const hConn   = document.getElementById('chk-conn').checked;
   const hVuln   = document.getElementById('chk-vuln').checked;
   const showProxy   = document.getElementById('chk-src-proxy').checked;
@@ -710,6 +1048,7 @@ function applyFilterRow(tr, e) {
   const showCrawler = document.getElementById('chk-src-crawler').checked;
   const showAgent   = document.getElementById('chk-src-agent').checked;
   const showScan    = document.getElementById('chk-src-scan').checked;
+  const showCopilot = document.getElementById('chk-src-copilot')?.checked ?? true;
   const showOos     = document.getElementById('chk-src-oos').checked;
   const src = e.source || 'proxy';
   const srcOk = (src === 'proxy'          && showProxy)
@@ -717,10 +1056,11 @@ function applyFilterRow(tr, e) {
              || (src === 'crawler'        && showCrawler)
              || (src === 'agent'          && showAgent)
              || (src === 'scan'           && showScan)
+             || (src === 'copilot'        && showCopilot)
              || (src === 'imported'       && showProxy)
              || (src === 'out-of-scope'   && showOos);
   const show = srcOk
-             && (!q || e.path.toLowerCase().includes(q) || (e.body_preview || '').toLowerCase().includes(q) || (e.probe_payload || '').toLowerCase().includes(q))
+             && _matchesHistorySearch(e, q)
              && (selHost === null || e.host === selHost)
              && !(hConn && e.method === 'CONNECT')
              && !(hVuln && e.scan_result !== 'vulnerable');
@@ -738,40 +1078,27 @@ function selectRow(id) {
 
 async function refreshDetail(id) {
   const r = await fetch('/api/entry/' + id);
-  detail = await r.json();
-  _paneViewMode.req  = 'raw';
-  _paneViewMode.resp = 'raw';
-  _paneViewMode.gql  = false;
+  const data = await r.json();
+  // A 404 means the row is stale — e.g. the backend was restarted and this
+  // entry no longer exists. Say so instead of rendering a misleading "pending".
+  if (!r.ok || (data && data.error)) {
+    detail = null;
+    const body = document.getElementById('dbody');
+    if (body) body.innerHTML = '<div class="dp-none" style="padding:16px">'
+      + 'This request is no longer in history (the proxy may have been restarted or history cleared). '
+      + 'Reload the dashboard to resync.</div>';
+    return;
+  }
+  detail = data;
+  _paneViewMode.gql  = false;  // req/resp Pretty|Raw stay sticky across selections
   renderDetail();
 }
 
-function setDTab(t) {
-  dtab = t;
-  document.querySelectorAll('#dtabs .dtab').forEach(d => d.classList.remove('on'));
-  document.getElementById('dt-' + t).classList.add('on');
-  renderDetail();
-}
-
+// Findings live in the Findings view; the detail pane only shows a badge
+// that links there (see 61-detail-pane.js).
 function renderDetail() {
   if (!detail) return;
-  document.getElementById('dbody').innerHTML =
-    dtab === 'rr' ? buildRRHtml(detail) : buildFindingsHtml(detail);
-  // Update passive bar visibility
-  const passiveFindings = (detail.findings || []).filter(f =>
-    f.validated_by === 'passive' || f.validated_by === 'passive+ai'
-  );
-  const bar = document.getElementById('passive-bar');
-  const barTxt = document.getElementById('passive-bar-txt');
-  if (bar) {
-    if (passiveFindings.length > 0 && dtab !== 'findings') {
-      const names = passiveFindings.slice(0, 2).map(f => f.title || f.attack_type).join(', ');
-      const extra = passiveFindings.length > 2 ? ` +${passiveFindings.length - 2} more` : '';
-      barTxt.textContent = `passive: ${names}${extra}`;
-      bar.style.display = 'flex';
-    } else {
-      bar.style.display = 'none';
-    }
-  }
+  document.getElementById('dbody').innerHTML = buildRRHtml(detail);
 }
 
 // ── target site map ────────────────────────────────────────────────────
@@ -800,9 +1127,9 @@ function renderSmHostList() {
       </div>
       <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
         <button class="tbtn" style="font-size:10px;padding:1px 6px"
-          onclick="event.stopPropagation();crawlHost('${esc(host)}')">Crawl</button>
+          onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
         <button class="tbtn" style="font-size:10px;padding:1px 6px"
-          onclick="event.stopPropagation();scanHost('${esc(host)}')">Scan all</button>
+          onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
       </div>`;
     el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';
     el.onmouseleave = () => el.querySelector('.host-actions').style.display = 'none';
@@ -836,7 +1163,8 @@ function renderSmContents(host) {
     const e = entries[id];
     if (!e) continue;
     if (!showOos && e.source === 'out-of-scope') continue;
-    const sc = e.status ? 's' + String(e.status)[0] : '';
+    const sc = _entryStatusClass(e.status);
+    const ms = _entryMs(e);
     let tr = document.getElementById('smrow-' + id);
     if (!tr) {
       tr = document.createElement('tr');
@@ -848,9 +1176,62 @@ function renderSmContents(host) {
     tr.innerHTML = `
       <td class="cm ${esc(e.method)}">${esc(e.method)}</td>
       <td title="${esc(e.path)}">${esc(e.path)}</td>
-      <td class="cs ${sc}">${e.status || ''}</td>
-      <td class="cz">${e.duration_ms != null ? e.duration_ms.toFixed(0) : ''}</td>`;
+      <td class="cs ${sc}">${esc(e.status || '')}</td>
+      <td class="cz">${ms != null ? ms.toFixed(0) : ''}</td>`;
   }
+  // Reorder the DOM rows (appendChild moves existing nodes, so listeners and
+  // selection state are preserved). With no active sort we fall back to the
+  // host's insertion order, matching the HTTP-history table's "sort off" state.
+  const rows = [...tbody.querySelectorAll('tr')];
+  if (smSortCol) {
+    rows.sort((ra, rb) => {
+      const va = _smSortValue(entries[ra.id.replace('smrow-', '')], smSortCol);
+      const vb = _smSortValue(entries[rb.id.replace('smrow-', '')], smSortCol);
+      if (va < vb) return smSortDir === 'asc' ? -1 : 1;
+      if (va > vb) return smSortDir === 'asc' ? 1 : -1;
+      return 0;
+    });
+  } else {
+    const seq = new Map(h.ids.map((id, i) => [id, i]));
+    rows.sort((ra, rb) =>
+      (seq.get(ra.id.replace('smrow-', '')) ?? 0) - (seq.get(rb.id.replace('smrow-', '')) ?? 0));
+  }
+  rows.forEach(r => tbody.appendChild(r));
+}
+
+function _smSortValue(e, col) {
+  if (!e) return col === 'status' || col === 'ms' ? -1 : '';
+  switch (col) {
+    case 'method': return (e.method || '').toLowerCase();
+    case 'path':   return (e.path || '').toLowerCase();
+    case 'status': return e.status || 0;
+    case 'ms':     return e.duration_ms != null ? e.duration_ms : -1;
+  }
+  return '';
+}
+
+// Header click: asc -> desc -> off, mirroring the HTTP-history table.
+function setSmSort(col) {
+  if (smSortCol === col) {
+    if (smSortDir === 'asc') { smSortDir = 'desc'; }
+    else { smSortCol = null; smSortDir = 'asc'; }
+  } else {
+    smSortCol = col; smSortDir = 'asc';
+  }
+  ['method', 'path', 'status', 'ms'].forEach(c => {
+    const th = document.getElementById('smth-' + c);
+    if (!th) return;
+    th.classList.toggle('sort-on', smSortCol === c);
+    const existing = th.querySelector('.sort-arrow');
+    if (existing) existing.remove();
+    if (smSortCol === c) {
+      const arrow = document.createElement('span');
+      arrow.className = 'sort-arrow';
+      arrow.textContent = smSortDir === 'asc' ? '▲' : '▼';
+      th.appendChild(arrow);
+    }
+  });
+  if (selSmHost) renderSmContents(selSmHost);
 }
 
 function selectSmRow(id) {
@@ -866,17 +1247,46 @@ async function refreshSmDetail(id) {
   renderSmDetail();
 }
 
-function setSmDTab(t) {
-  smDtab = t;
-  document.querySelectorAll('#sm-detail-body').forEach(() => {});
-  document.getElementById('sdt-rr').classList.toggle('on', t === 'rr');
-  document.getElementById('sdt-findings').classList.toggle('on', t === 'findings');
-  renderSmDetail();
-}
-
 function renderSmDetail() {
   if (!smDetail) return;
-  document.getElementById('sm-detail-body').innerHTML =
-    smDtab === 'rr' ? buildRRHtml(smDetail) : buildFindingsHtml(smDetail);
+  document.getElementById('sm-detail-body').innerHTML = buildRRHtml(smDetail);
 }
 
+
+// ── HAR export (3-I): download the in-scope history as a HAR 1.2 file ──
+function exportHistoryHar() {
+  // Plain navigation — the route answers with Content-Disposition attachment.
+  window.location.href = '/api/history/export/har';
+}
+
+
+// ── HAR import (4-C) ──────────────────────────────────────────────────────────
+async function importHistoryHarFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    // Paged import (4-C): files >2000 entries import in repeated calls using
+    // the next_offset the route reports (capped at 50 pages defensively).
+    let imported = 0, failed = 0, page = 0, offset = 0, last = null;
+    while (page < 50) {
+      const r = await fetch('/api/history/import/har?offset=' + offset, {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: text,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { showToast(`HAR import failed: ${d.error || r.status}`, true); return; }
+      imported += d.imported || 0;
+      failed += d.failed || 0;
+      last = d;
+      if (d.next_offset == null) break;
+      offset = d.next_offset;
+      page += 1;
+    }
+    showToast(`HAR imported: ${imported} entries (${failed} failed)`);
+    if (typeof loadAllEntries === 'function') await loadAllEntries();
+  } catch (e) {
+    showToast('HAR import failed', true);
+  } finally {
+    input.value = '';
+  }
+}

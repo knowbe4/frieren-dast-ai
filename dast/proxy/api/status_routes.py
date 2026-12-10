@@ -8,7 +8,7 @@ import asyncio
 import json
 import uuid
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from dast.proxy.api.context import DashboardContext
@@ -48,7 +48,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             from dast.proxy.dashboard_server import _detect_aws_sso_profile
 
             ai_ok = False
-            ai_model = cfg.ai_model_id
+            # The EFFECTIVE model, not the raw setting: under a non-Bedrock provider
+            # a Bedrock ARN in settings is auto-healed to a catalogue model NAME, and
+            # the badge must show what will actually be used (the ARN "labelled sonnet"
+            # is exactly what hid the provider/model mismatch that broke the copilot).
+            ai_model = bedrock_client.get_active_model()
             ai_error = None
             aws_identity = None
 
@@ -113,8 +117,16 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 "ai_enabled": ai_ok,
                 "ai_model": ai_model,
                 "ai_model_label": cfg.ai_model_label,
+                # True when LLM calls go to a local/self-hosted server (Ollama etc.),
+                # so the UI can mark the connection as local.
+                "ai_local": bedrock_client.is_local_provider(),
                 "aws_identity": aws_identity,
                 "ai_error": ai_error,
+                # Actual proxy listen host/port. The runner may bump either port
+                # via _find_free_port when the default is busy, so the UI must
+                # read the effective value here instead of guessing from the URL.
+                "proxy_host": ctx.proxy_host,
+                "proxy_port": ctx.proxy_port,
                 "attack_types": [
                     "xss", "sqli", "idor", "ssrf",
                     "open_redirect", "auth_bypass", "mass_assignment", "graphql_injection",
@@ -127,7 +139,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         except Exception as e:
             logger.error("AI status endpoint error", error=str(e))
             return JSONResponse({"ai_enabled": False, "ai_error": str(e), "ai_model": None,
-                                 "aws_identity": None, "attack_types": []}, status_code=200)
+                                 "aws_identity": None, "proxy_host": ctx.proxy_host,
+                                 "proxy_port": ctx.proxy_port, "attack_types": []}, status_code=200)
 
     @router.post("/api/ai/resume")
     async def resume_ai():
@@ -186,8 +199,137 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     @router.get("/api/ai/availability")
     async def ai_availability():
         from dast.ai import bedrock_client as _bc
+        from dast.ai import provider_health as _ph
         paused = ctx.scan_queue_state.paused if ctx.scan_queue_state else False
-        return {"available": _bc.is_ai_available(), "scan_queue_paused": paused}
+        return {
+            "available": _bc.is_ai_available(),
+            "scan_queue_paused": paused,
+            # Which provider is serving (failover may have promoted a fallback)
+            # plus per-provider health/cooldown state, so the UI can show a
+            # failover in progress without a separate polling endpoint.
+            "provider": _bc.get_active_provider(),
+            "failover_health": _ph.snapshot(),
+        }
+
+    @router.get("/api/ai/models")
+    async def ai_models():
+        """
+        List models for the active provider, for the Settings dropdowns. Runs the
+        (blocking) provider HTTP call in a thread so the event loop is not stalled.
+        Never errors out: falls back to static presets with an ``error`` message.
+        """
+        import asyncio
+        from dast.ai import bedrock_client as _bc
+        return await asyncio.get_running_loop().run_in_executor(None, _bc.list_models)
+
+    @router.post("/api/ai/test")
+    async def ai_test(request: Request):
+        """
+        Test connection: ONE tiny completion against the current provider/model
+        (optional ``{"tier": "active" | "fast" | "validation"}``). Returns
+        ``{ok, provider, model, latency_ms, error_kind, status}`` — a classified
+        failure, never exception text. An operator diagnostic: it bypasses the
+        purpose toggles and the per-run LLM call budget, and never fails over.
+        A test already running makes this return ``busy`` (HTTP 409) at once.
+        """
+        import functools
+        from dast.ai import bedrock_client as _bc
+        tier = "active"
+        try:
+            body = await request.json()
+        except Exception:
+            body = None  # an empty body tests the active tier
+        if isinstance(body, dict) and body.get("tier"):
+            tier = str(body["tier"]).strip().lower()
+        if tier not in _bc.CONNECTION_TEST_TIERS:
+            return JSONResponse(
+                {"ok": False, "provider": _bc.get_active_provider(), "model": "",
+                 "latency_ms": None, "error_kind": "bad_request", "status": None,
+                 "error": "tier must be one of: " + ", ".join(_bc.CONNECTION_TEST_TIERS)},
+                status_code=400)
+        run = functools.partial(_bc.check_connection, tier)
+        try:
+            # The provider call has its own short timeout; this is a backstop
+            # for a hung model-catalogue lookup during model resolution.
+            result = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, run),
+                timeout=_bc.CONNECTION_TEST_TIMEOUT_S + 10)
+        except asyncio.TimeoutError:
+            logger.warning("AI connection test timed out", tier=tier)
+            result = {"ok": False, "provider": _bc.get_active_provider(), "model": "",
+                      "latency_ms": None, "error_kind": "timeout", "status": None}
+        if result.get("error_kind") == "busy":
+            return JSONResponse(result, status_code=409)
+        return result
+
+    @router.get("/api/ai/usage")
+    async def ai_usage():
+        """LLM-call usage snapshot (round 3-F recorder): totals by outcome,
+        per-purpose/per-model counts, recent attempts and response-cache stats."""
+        from dast.ai import llm_recorder
+        return llm_recorder.usage_snapshot()
+
+
+    @router.get("/api/ai/context")
+    async def ai_context():
+        """Per-purpose prompt-size telemetry (4-F context telemetry): calls,
+        prompt byte totals/averages and p50/p90 per purpose — what cost and
+        safeguard investigations need per call type."""
+        from dast.ai import llm_recorder
+        return llm_recorder.context_summary()
+
+    @router.post("/api/ai/usage/clear")
+    async def ai_usage_clear():
+        """Reset the in-memory usage counters/ring (the JSONL record is kept)."""
+        from dast.ai import llm_recorder
+        llm_recorder.clear()
+        return {"ok": True}
+
+    @router.get("/api/noise-status")
+    async def noise_status():
+        """Noise-governor state (3-G): active profile + per-host pacing counters,
+        merged with the legacy adaptive rate-limit multipliers (which were
+        tracked since before but never surfaced anywhere)."""
+        from dast.scanners import active_checks as _ac
+        from dast.scanners import noise_governor as _ng
+        snap = _ng.snapshot()
+        return {
+            "profile": _ng.profile_name(),
+            "user_agent_set": bool(_ng.user_agent()),
+            "hosts": snap["hosts"],
+            "total_sent": snap["total_sent"],
+            "rate_limit_multipliers": _ac.get_rate_limit_state(),
+        }
+
+    @router.get("/api/coverage")
+    async def coverage_status():
+        """Coverage ledger (3-H): per-host outcome histogram, open follow-ups and
+        reported findings — what was examined / ruled out / left open, so an
+        absent finding is never read as a clean target."""
+        from dast.coverage import ledger as _cov
+        return _cov.snapshot()
+
+    # MCP server liveness. The MCP process (`dast-ai mcp`) is separate from the
+    # dashboard and drives it over HTTP, so the dashboard only knows the MCP
+    # server is up if it posts a heartbeat. `_MCP_STALE_SECONDS` must exceed the
+    # MCP heartbeat interval so a single missed post doesn't flap the badge.
+    _MCP_STALE_SECONDS = 30.0
+
+    @router.post("/api/mcp/heartbeat")
+    async def mcp_heartbeat():
+        """Called periodically by the running MCP server to signal it is alive."""
+        import time as _t
+        ctx.mcp_last_heartbeat[0] = _t.time()
+        return {"ok": True}
+
+    @router.get("/api/mcp/status")
+    async def mcp_status():
+        """UI badge source: is an MCP server currently connected to this instance?"""
+        import time as _t
+        last = ctx.mcp_last_heartbeat[0]
+        age = _t.time() - last if last else None
+        connected = last > 0 and age is not None and age < _MCP_STALE_SECONDS
+        return {"connected": connected, "last_seen_seconds_ago": age}
 
     @router.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
@@ -241,7 +383,8 @@ async def prefetch_ai_status(ctx: DashboardContext) -> None:
         from dast.ai import bedrock_client
         from dast.proxy.dashboard_server import _detect_aws_sso_profile
 
-        ai_model = cfg.ai_model_id
+        # Effective model (auto-healed for non-Bedrock providers), not the raw setting.
+        ai_model = bedrock_client.get_active_model()
         aws_identity = None
         provider = bedrock_client.get_active_provider()
 
@@ -282,8 +425,13 @@ async def prefetch_ai_status(ctx: DashboardContext) -> None:
             "ai_enabled": ai_ok,
             "ai_model": ai_model,
             "ai_model_label": cfg.ai_model_label,
+            # True when LLM calls go to a local/self-hosted server (Ollama etc.),
+            # so the UI can mark the connection as local.
+            "ai_local": bedrock_client.is_local_provider(),
             "aws_identity": aws_identity,
             "ai_error": None if ai_ok else f"AI not reachable for provider '{provider}'",
+            "proxy_host": ctx.proxy_host,
+            "proxy_port": ctx.proxy_port,
             "attack_types": [
                 "xss", "sqli", "idor", "ssrf",
                 "open_redirect", "auth_bypass", "mass_assignment", "graphql_injection",
@@ -300,6 +448,8 @@ async def prefetch_ai_status(ctx: DashboardContext) -> None:
             "ai_model": None,
             "aws_identity": None,
             "ai_error": str(exc).split("\n")[0],
+            "proxy_host": ctx.proxy_host,
+            "proxy_port": ctx.proxy_port,
             "attack_types": [],
         })
         ctx.status_cache_ts[0] = _time.monotonic()

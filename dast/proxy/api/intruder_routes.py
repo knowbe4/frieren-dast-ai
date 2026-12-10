@@ -10,7 +10,12 @@ import uuid
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from dast.proxy.api.context import DashboardContext
+from dast.proxy.api.http_utils import strip_recomputed_headers
+from dast.proxy.api.context import DashboardContext, prune_jobs
+from dast.utils.logger import get_logger
+from dast.utils.tasks import spawn_tracked
+
+logger = get_logger(__name__)
 
 
 def make_router(ctx: DashboardContext) -> APIRouter:
@@ -59,8 +64,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                         if p not in _seen:
                             _seen.add(p)
                             payloads.append(p)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("failed to load YAML payloads for attack type", attack_type=atype, error=str(exc))
         elif payload_src == "llm":
             try:
                 from dast.ai import bedrock_client as _bc
@@ -90,8 +95,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                             if p not in _seen2:
                                 _seen2.add(p)
                                 payloads.append(p)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("failed to load fallback YAML payloads for attack type", attack_type=atype, error=str(exc))
 
         if not payloads:
             return JSONResponse({"error": "No payloads available for the selected configuration."}, status_code=400)
@@ -104,15 +109,14 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             "cancel": False,
         }
         intruder_jobs[job_id] = job
+        prune_jobs(intruder_jobs)
 
         headers: dict = {}
         for line in headers_raw.splitlines():
             idx = line.find(":")
             if idx > 0:
                 headers[line[:idx].strip()] = line[idx + 1:].strip()
-        for hop in ("host", "content-length", "transfer-encoding", "connection", "accept-encoding"):
-            headers.pop(hop, None)
-            headers.pop(hop.title(), None)
+        headers = strip_recomputed_headers(headers)
 
         _error_sigs = [
             r"sql syntax",
@@ -218,8 +222,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                             if _findings:
                                 finding_title = _findings[0].title
                                 hit = True
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("intruder active-check on payload response failed", error=str(exc))
 
                     job["results"].append({
                         "n":            idx + 1,
@@ -234,7 +238,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
 
             job["status"] = "done"
 
-        asyncio.ensure_future(_run_job())
+        spawn_tracked(_run_job(), name=f"intruder-{job_id}")
         return {"job_id": job_id, "total": len(payloads)}
 
     @router.get("/api/intruder/results/{job_id}")

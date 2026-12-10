@@ -1,0 +1,57 @@
+# Juice Shop "pillars" spec: the multi-account and passive
+# discovery capabilities, measured on the live target.
+#
+# - Multi-account: the harness logs in TWO seeded accounts and registers both
+#   as named sessions through POST /api/named-sessions (no browser). The
+#   cross-session IDOR agent then replays the admin's basket request with the
+#   customer's token: Juice Shop serves basket 1 to any authenticated user
+#   (the "View Basket" challenge), with the owner's UserId.
+# - Passive discovery: main.js is loaded through the proxy; the JS route
+#   extractor must turn routes it references into sitemap entries.
+#
+# Bring the target up first:
+#   docker compose -f tests/live/docker-compose.yml up -d juiceshop
+
+target:
+  name: juiceshop_pillars
+  base_url: http://127.0.0.1:3000
+  auth:
+    type: juiceshop
+    name: admin
+    role: admin
+    email: admin@juice-sh.op
+    password: admin123
+  secondary_auth:
+    type: juiceshop
+    name: jim
+    role: customer
+    email: jim@juice-sh.op
+    password: ncc-1701
+
+scope:
+  host: 127.0.0.1
+  port: "3000"
+
+ignore_attack_types:
+  - passive
+  - jwt
+
+passive_assets:
+  - /main.js
+
+# Routes main.js references that the bench never requests itself.
+expect_discovered_routes:
+  - /rest/user/whoami
+  - /api/Challenges
+  - /rest/country-mapping
+
+endpoints:
+  # GET /rest/basket/1 as admin (basket 1 belongs to admin, UserId 1). Unauth
+  # -> 401; jim's token -> 200 with the same basket and UserId: deterministic
+  # cross-account read (CWE-639) with the owner field as impact. The same gap
+  # is a role-ladder failure too (customer reads an admin-owned object, auth
+  # stripped -> 401): authz_ladder reports it as CWE-862, so both are expected.
+  - path: /rest/basket/1
+    method: GET
+    auth: true
+    expect: [cross_session_idor, authz_ladder]

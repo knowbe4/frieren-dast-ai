@@ -12,6 +12,7 @@ import pytest
 from dast.proxy.api.proxy_routes import (
     _build_reproduce_html,
     _form_fields_from_body,
+    _is_web_url,
     _unreproducible_headers,
 )
 
@@ -149,6 +150,72 @@ class TestBuildReproduceHtml:
         assert 'onclick="document.getElementById(\'repro-form\').submit()"' in html
 
 
+# ── scheme rule: only http(s) URLs become a link or a form action ────────────
+
+_NON_WEB_URLS = [
+    "javascript:alert(document.domain)",
+    "JavaScript:alert(1)",
+    " javascript:alert(1)",
+    "\x01\x02javascript:alert(1)",
+    "java\tscript:alert(1)",
+    "java\nscript:alert(1)",
+    "jav\r\nascript:alert(1)",
+    "\tjavascript:alert(1)\n",
+    "vbscript:msgbox(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd",
+    "/api/entries",
+    "//evil.test/x",
+    "",
+]
+
+
+class TestIsWebUrl:
+    @pytest.mark.parametrize("url", [
+        "http://example.com/", "https://example.com/x?a=1", "HTTPS://EXAMPLE.COM/",
+        " https://example.com/", "ht\ttps://example.com/",
+    ])
+    def test_http_and_https_allowed(self, url):
+        assert _is_web_url(url) is True
+
+    @pytest.mark.parametrize("url", _NON_WEB_URLS)
+    def test_other_schemes_and_relative_urls_rejected(self, url):
+        assert _is_web_url(url) is False
+
+    @pytest.mark.parametrize("url", [None, 123, ["https://example.com/"]])
+    def test_non_string_rejected(self, url):
+        assert _is_web_url(url) is False
+
+
+class TestReproduceSchemeRule:
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "PUT"])
+    @pytest.mark.parametrize("url", _NON_WEB_URLS)
+    def test_non_web_url_has_no_link_and_no_form(self, method, url):
+        html = _build_reproduce_html({
+            "method": method, "url": url,
+            "request_headers": {}, "request_body": "a=1",
+        })
+        assert "<a " not in html
+        assert "href=" not in html
+        assert "<form" not in html
+        assert "repro-form" not in html
+        assert "not an http or https URL" in html
+
+    def test_non_web_url_still_shown_as_text(self):
+        html = _build_reproduce_html({
+            "method": "GET", "url": "javascript:alert(1)",
+            "request_headers": {}, "request_body": None,
+        })
+        assert "<code>GET javascript:alert(1)</code>" in html
+
+    def test_post_https_url_keeps_form(self):
+        html = _build_reproduce_html({
+            "method": "POST", "url": "HTTPS://example.com/api",
+            "request_headers": {}, "request_body": "a=1",
+        })
+        assert '<form id="repro-form" method="POST" action="HTTPS://example.com/api">' in html
+
+
 # ── /api/reproduce/{entry_id} endpoint ───────────────────────────────────────
 
 class TestReproduceEndpoint:
@@ -160,7 +227,7 @@ class TestReproduceEndpoint:
 
         store = SessionStore()
         app = build_app(store=store, scan_queue=asyncio.Queue())
-        with TestClient(app) as c:
+        with TestClient(app, base_url="http://127.0.0.1") as c:
             c._store = store
             yield c
 
@@ -174,6 +241,18 @@ class TestReproduceEndpoint:
         assert resp.status_code == 200
         assert "text/html" in resp.headers["content-type"]
         assert "https://example.com/page" in resp.text
+
+    def test_imported_javascript_url_entry_has_no_link(self, client):
+        # An imported session controls the stored URL; the page that renders it
+        # is on the dashboard origin.
+        client._store.load_from_session_data([{
+            "id": "imported-1", "method": "GET", "url": "javascript:alert(document.domain)",
+            "status": 200,
+        }], {})
+        resp = client.get("/api/reproduce/imported-1")
+        assert resp.status_code == 200
+        assert "href=" not in resp.text
+        assert "javascript:alert(document.domain)" in resp.text
 
     def test_post_entry_returns_html_with_form(self, client):
         entry_id = client._store.new_entry(

@@ -1,10 +1,10 @@
 {
   "name": "dast-ai-desktop",
-  "version": "0.8.1",
+  "version": "1.0.0",
   "description": "Frieren DAST-AI desktop launcher — native window for the proxy + dashboard",
   "main": "main.js",
   "author": "Frieren DAST-AI contributors",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true,
   "scripts": {
     "start": "electron .",
@@ -16,8 +16,8 @@
     "dist:linux": "electron-builder --linux AppImage"
   },
   "devDependencies": {
-    "electron": "^31.0.0",
-    "electron-builder": "^24.13.3",
+    "electron": "^43.4.0",
+    "electron-builder": "^26.15.3",
     "playwright": "^1.61.1"
   },
   "build": {
@@ -25,6 +25,7 @@
     "productName": "Frieren DAST-AI",
     "files": [
       "main.js",
+      "navigation-policy.js",
       "loading.html",
       "build/icon.png"
     ],

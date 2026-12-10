@@ -4,15 +4,18 @@ Proxy core routes: entries, scan, scan-queue, clear, overview, hosts, ca.crt.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from html import escape as _esc
 from importlib.metadata import version as _pkg_version
+from typing import Optional
 from urllib.parse import parse_qsl
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from dast.proxy.api.context import DashboardContext
+from dast.proxy.history_search import search_entries
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -77,6 +80,28 @@ def _form_fields_from_body(body: str) -> tuple:
     return fields, [warning]
 
 
+# Browsers drop leading/trailing C0 controls and spaces from a URL and remove
+# tab/CR/LF anywhere in it before reading the scheme, so "\x01 java\tscript:"
+# is still javascript:. Same normalisation here before the scheme check.
+_URL_EDGE_STRIP = "".join(chr(c) for c in range(0x21))
+_URL_INNER_STRIP = str.maketrans("", "", "\t\n\r")
+
+
+def _is_web_url(url) -> bool:
+    """True only for an http:/https: URL, the only schemes this page may link to.
+
+    The page is served on the dashboard origin, so a javascript: (or data:,
+    file:, custom-handler) URL from an imported session would run or open with
+    the dashboard's privileges when the operator clicks the link or submits
+    the form.
+    """
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip(_URL_EDGE_STRIP).translate(_URL_INNER_STRIP)
+    scheme, sep, _ = cleaned.partition(":")
+    return bool(sep) and scheme.lower() in ("http", "https")
+
+
 def _build_reproduce_html(entry_dict: dict) -> str:
     method = (entry_dict.get("method") or "GET").upper()
     url = entry_dict.get("url") or ""
@@ -98,7 +123,13 @@ def _build_reproduce_html(entry_dict: dict) -> str:
         f'<ul class="warn">{warning_html}</ul>' if warnings else ""
     )
 
-    if is_get_like:
+    if not _is_web_url(url):
+        # No link and no form: the URL is shown as text below, never navigable.
+        body_html = ""
+        warning_block += ('<ul class="warn"><li>This request\'s URL is not an http or https '
+                          'URL, so it cannot be opened from here.</li></ul>')
+        action_html = ""
+    elif is_get_like:
         body_html = ""
         action_html = f'<a class="go" href="{_esc(url)}">OK — go to URL</a>'
     else:
@@ -161,6 +192,25 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             headers={"Content-Disposition": "attachment; filename=dast-ai-ca.crt"},
         )
 
+    @router.get("/api/proxy-env")
+    async def get_proxy_env(shell: str = "sh"):
+        """Env vars that route the operator's CLI tools through this proxy and
+        trust its CA (curl, requests/httpx, node, git, pip, aws)."""
+        from dast.proxy.proxy_env import proxy_env, render
+        if ctx.ca is None:
+            return JSONResponse({"error": "CA not available"}, status_code=404)
+        host = ctx.proxy_host if ctx.proxy_host not in ("0.0.0.0", "::") else "127.0.0.1"
+        try:
+            env = proxy_env(host, ctx.proxy_port, ca_cert_path=ctx.ca.ca_cert_path)
+        except FileNotFoundError as exc:
+            # Fixed message, detail only in the log: never echo the CA path back
+            # to the client (CodeQL py/stack-trace-exposure).
+            logger.warning("proxy-env: CA missing", error=str(exc))
+            return JSONResponse(
+                {"error": "CA certificate not found — start `dast-ai proxy` once to create it"},
+                status_code=404)
+        return {"env": env, "script": render(env, shell if shell in ("sh", "fish", "powershell") else "sh")}
+
     @router.post("/api/client-error")
     async def client_error(body: dict):
         from dast.utils.logger import get_logger
@@ -180,19 +230,25 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         all_entries = [e for e in store.all_entries() if e.source != "out-of-scope"]
         all_findings = [f for e in all_entries for f in e.findings if not f.get("dismissed")]
 
-        _seen: set = set()
-        _recent_deduped = []
+        from dast.tools.findings_tools import semantic_finding_key
+        _sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+        # Collapse duplicate findings by semantic key, keeping the best representative
+        # (confirmed beats unconfirmed, then higher severity) — same rule as
+        # findings_tools._dedup_rows so the dashboard count/severity match the tool.
+        _best: dict = {}
         for e in all_entries:
             for f in e.findings:
                 if not f.get("title"):
                     continue
                 if f.get("dismissed"):
                     continue
-                key = (f.get("title", ""), e.host, e.path, f.get("parameter", ""), f.get("attack_type", ""))
-                if key in _seen:
-                    continue
-                _seen.add(key)
-                _recent_deduped.append({
+                key = semantic_finding_key({
+                    "title": f.get("title", ""), "host": e.host,
+                    "path": e.path, "url": e.url,
+                    "attack_type": f.get("attack_type", ""),
+                    "cwe": f.get("cwe", ""), "parameter": f.get("parameter", ""),
+                })
+                row = {
                     "title":        f.get("title", ""),
                     "severity":     f.get("severity", "info"),
                     "cwe":          f.get("cwe", ""),
@@ -201,14 +257,27 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     "entry_id":     e.id,
                     "validated_by": f.get("validated_by") or [],
                     "validated_at": f.get("validated_at"),
-                })
+                    "_confirmed":   bool(f.get("confirmed")),
+                }
+                prev = _best.get(key)
+                if prev is None:
+                    _best[key] = row
+                    continue
+                if row["_confirmed"] and not prev["_confirmed"]:
+                    _best[key] = row
+                elif row["_confirmed"] == prev["_confirmed"]:
+                    if (_sev_rank.get(row["severity"], 4)
+                            < _sev_rank.get(prev["severity"], 4)):
+                        _best[key] = row
+        _recent_deduped = list(_best.values())
+        for _r in _recent_deduped:
+            _r.pop("_confirmed", None)
 
         sev_counts: dict = {}
         for f in _recent_deduped:
             sev = f.get("severity", "info")
             sev_counts[sev] = sev_counts.get(sev, 0) + 1
 
-        _sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
         recent = sorted(_recent_deduped, key=lambda x: _sev_rank.get(x["severity"], 5))[:20]
 
         # Active scan detection methods — findings produced by agent probing, not passive rules.
@@ -275,12 +344,293 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def get_entries():
         return [e.to_dict() for e in store.all_entries()]
 
+    @router.get("/api/history/search")
+    async def search_history(q: str = ""):
+        """Full-text search over URL, headers and bodies of every history entry."""
+        ids = await asyncio.to_thread(search_entries, store.all_entries(), q)
+        return {"query": q, "ids": ids}
+
+    @router.get("/api/history/archive/search")
+    async def search_archive(q: str = "", host: str = "", run_id: str = "",
+                             status: Optional[int] = None, limit: int = 100):
+        """Full-text search across the durable archive — every run, not just
+        this process. Terms are matched literally (no FTS syntax)."""
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        settings = getattr(store, "_settings", None)
+        rows = await asyncio.to_thread(ts.search, q, host=host, run_id=run_id,
+                                       status=status, limit=limit)
+        if settings is not None:
+            rows = [r for r in rows if settings.is_in_scope(r["url"])]
+        return {"results": rows, "stats": ts.stats()}
+
+    @router.get("/api/history/archive/runs")
+    async def archive_runs():
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        return {"runs": await asyncio.to_thread(ts.runs), "stats": ts.stats()}
+
+    @router.get("/api/history/archive/{archive_id}")
+    async def archive_entry(archive_id: int):
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        rec = await asyncio.to_thread(ts.get, archive_id)
+        settings = getattr(store, "_settings", None)
+        if rec is None or (settings is not None and not settings.is_in_scope(rec["url"])):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return rec
+
+    @router.post("/api/history/import/har")
+    async def import_history_har(request: "Request"):
+        """Import a HAR 1.2 file into the history (4-G): ≤256 MiB body,
+        streamed in batches of 500 entries (bounded memory), per-entry errors
+        counted (never fatal), deterministic keys for de-dup, no match&replace
+        applied. Imported rows carry source 'imported'."""
+        try:
+            offset = max(0, int(request.query_params.get("offset", "0")))
+        except ValueError:
+            offset = 0
+
+        raw = await request.body()
+        if len(raw) > 256 * 1024 * 1024:
+            return JSONResponse({"error": "HAR file too large (256 MiB cap)"}, status_code=413)
+
+        # Streaming import (4-G): batches of 500 entries decoded incrementally —
+        # bounded memory, so files far beyond the old 32 MiB/2000-entry caps
+        # import fine. Idempotency (har_key) applies per batch.
+        from dast.proxy.har_import import import_har_incremental
+        imported = 0
+        failed = 0
+        errors: list = []
+        total_entries = 0
+        truncated = False
+        try:
+            for batch, stats in import_har_incremental(raw, offset=offset):
+                existing_keys = {e.import_key for e in store.all_entries()
+                                 if e.import_key}
+                for pl in batch:
+                    if pl["har_key"] in existing_keys:
+                        continue
+                    eid = store.new_entry(pl["method"], pl["url"],
+                                          pl["request_headers"],
+                                          pl["request_body"] or None,
+                                          source="imported")
+                    if eid:
+                        entry = store.get_entry(eid)
+                        if entry is not None:
+                            entry.import_key = pl["har_key"]
+                        store.complete_entry(eid, status=pl["response_status"],
+                                             response_headers=pl["response_headers"],
+                                             response_body=pl["response_body"],
+                                             duration_ms=0.0)
+                imported += len(batch)
+                failed += stats["failed"]
+                errors.extend(stats["errors"][:10])
+                total_entries = stats["total_entries"]
+                truncated = truncated or stats["truncated"]
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        stats = {"imported": imported, "failed": failed, "errors": errors[:50],
+                 "total_entries": total_entries, "truncated": truncated,
+                 "next_offset": None,  # streaming consome o doc inteiro numa chamada
+                 "skipped": 0}
+        return {"ok": True, **stats}
+
+    # ── scan-output import: nmap XML / nuclei JSONL (6-A-2) ──────────────────
+    def _store_scan_output_entry(pl: dict, finding: dict | None):
+        """Persist one imported scan-output payload as a synthetic entry and
+        queue it for the active-scan pipeline (the deterministic agents — and
+        through them the 5-C attack sub-agents — verify it live)."""
+        import time as _time
+        import uuid as _uuid
+        from urllib.parse import urlparse as _urlparse
+
+        from dast.proxy.session_store import ProxyEntry
+
+        parsed = _urlparse(pl["url"])
+        entry = ProxyEntry(
+            id=f"import-{int(_time.time() * 1000)}-{_uuid.uuid4().hex[:8]}",
+            method="GET", url=pl["url"], host=parsed.netloc,
+            path=parsed.path or "/", request_headers={}, request_body=None,
+            response_status=None, source="imported",
+        )
+        entry.import_key = pl["key"]
+        if finding:
+            entry.findings.append(dict(finding))
+        store.add_synthetic_entry(entry, notify=False)
+        entry.queued_for_scan = True
+        if scan_queue_state:
+            scan_queue_state.enqueue(entry.id, entry.method, entry.url,
+                                     entry.host, operation="")
+        return entry.id
+
+    async def _import_scan_output(kind: str, request):
+        raw = await request.body()
+        if len(raw) > 64 * 1024 * 1024:
+            return JSONResponse(
+                {"error": f"{kind} file too large (64 MiB cap)"}, status_code=413)
+        try:
+            text = raw.decode("utf-8", errors="replace")
+            if kind == "nmap":
+                from dast.importers.scan_output_import import import_nmap_xml
+                parsed = import_nmap_xml(text)
+            else:
+                from dast.importers.scan_output_import import import_nuclei_jsonl
+                parsed = import_nuclei_jsonl(text)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        existing_keys = {e.import_key for e in store.all_entries() if e.import_key}
+        added = 0
+        for pl in parsed.get("entries", []):
+            if pl["key"] in existing_keys:
+                continue
+            entry_id = _store_scan_output_entry(pl, pl.get("finding"))
+            if entry_id:
+                existing_keys.add(pl["key"])
+                added += 1
+                if scan_queue is not None:
+                    await scan_queue.put(entry_id)
+
+        stats = parsed.get("stats", {})
+        out = {"ok": True, "kind": kind, "parsed": len(parsed.get("entries", [])),
+               "added": added, "errors": stats.get("errors", []),
+               "skipped_over_cap": stats.get("skipped_over_cap", 0)}
+        if kind == "nmap":
+            out["other_services"] = parsed.get("other_services", [])[:50]
+        return out
+
+    @router.post("/api/history/import/nmap")
+    async def import_history_nmap(request: "Request"):
+        """Import an nmap XML output (-oX): every open HTTP(S) service becomes an
+        imported GET entry queued for active scanning; non-HTTP services are
+        returned as context. Idempotent via deterministic import keys (6-A-2)."""
+        return await _import_scan_output("nmap", request)
+
+    @router.post("/api/history/import/nuclei")
+    async def import_history_nuclei(request: "Request"):
+        """Import nuclei JSONL output (-json): each finding becomes an imported
+        stub (import_status='queued') on a synthetic entry queued for the scan
+        pipeline — frieren VERIFIES the external finding live. Idempotent via
+        deterministic import keys (6-A-2)."""
+        return await _import_scan_output("nuclei", request)
+
+    @router.get("/api/history/export/har")
+    async def export_history_har():
+        """Download the in-scope history as a HAR 1.2 file (3-I). Stable (ts, id)
+        order; caps of 1000 entries / 20 MiB raw / 31 MiB marshalled with
+        never-silent truncation reporting (X-DAST-HAR-* headers + log fields)."""
+        import json as _json
+
+        from dast.proxy.har_export import entries_to_har, truncation_headers
+
+        entries = sorted(store.in_scope_entries(),
+                         key=lambda e: (getattr(e, "ts", 0.0), getattr(e, "id", "")))
+        log, truncation = entries_to_har(entries)
+        payload = _json.dumps(log, ensure_ascii=False).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="dast-history.har"',
+                **truncation_headers(truncation, len(log["log"]["entries"]), len(entries)),
+            },
+        )
+
     @router.get("/api/entry/{entry_id}")
     async def get_entry(entry_id: str):
         e = store.get_entry(entry_id)
         if not e:
             return JSONResponse({"error": "not found"}, status_code=404)
         return e.to_dict(include_bodies=True)
+
+    @router.post("/api/replay/{entry_id}")
+    async def replay_entry(entry_id: str, body: Optional[dict] = None):
+        """Re-send a captured request THROUGH the MITM proxy (3-I mini-Repeater).
+
+        Unlike /api/repeater/send (httpx direct, no history), the replay goes out
+        proxy-routed so it is RECORDED in history with source 'replay', the
+        operator's match&replace rules apply (attributed via rewritten_by), and
+        the cookie jar stays in the loop. The rebuilt request comes from the raw
+        stored fields (no lossy to_dict roundtrip); hop-by-hop/computed headers
+        and the scanner's internal headers are stripped."""
+        import time as _time
+
+        import httpx
+
+        entry = store.get_entry(entry_id)
+        if not entry:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        opts = body or {}
+        req_body = entry.request_body or b""
+        if len(req_body) > 8 * 1024 * 1024:
+            return JSONResponse(
+                {"error": "request body too large to replay (8 MiB cap)"}, status_code=413)
+
+        from dast.proxy.api.http_utils import strip_recomputed_headers
+
+        headers = strip_recomputed_headers(dict(entry.request_headers or {}))
+        for _internal in ("x-dast-source", "x-dast-crawler", "x-dast-payload"):
+            headers.pop(_internal, None)
+        if opts.get("fresh_cookie"):
+            try:
+                from dast.proxy.auth_headers import freshest_cookie_header_for_host
+                fresh = freshest_cookie_header_for_host(store, entry.host)
+                if fresh:
+                    old = headers.get("cookie")
+                    headers["cookie"] = f"{old}; {fresh}" if old else fresh
+            except Exception as exc:
+                logger.debug("replay fresh-cookie lookup failed", host=entry.host, error=str(exc))
+        headers["x-dast-source"] = "replay"
+
+        # Route through our own MITM listener when the runner is wired; direct
+        # send otherwise (recorded=false, ARTEX semantics).
+        runner = getattr(ctx, "runner", None)
+        proxy_port = getattr(runner, "_proxy_port", None) if runner is not None else None
+        proxy_url = f"http://127.0.0.1:{proxy_port}" if proxy_port else None
+
+        started = _time.monotonic()
+        try:
+            async with httpx.AsyncClient(
+                proxy=proxy_url, verify=False,
+                follow_redirects=bool(opts.get("follow_redirects", False)),
+                timeout=60.0,
+            ) as client:
+                resp = await client.request(
+                    entry.method, entry.url, headers=headers,
+                    content=req_body if req_body else None,
+                )
+        except httpx.HTTPError as exc:
+            return JSONResponse({"error": f"replay failed: {str(exc)[:200]}"}, status_code=502)
+        duration_ms = (_time.monotonic() - started) * 1000.0
+
+        raw = resp.content or b""
+        truncated = len(raw) > 2 * 1024 * 1024
+        text = raw[:2 * 1024 * 1024].decode("utf-8", errors="replace")
+        # The proxy pipeline recorded the replay — surface the fresh entry id
+        # (last matching 'replay' entry for this URL) so the UI can jump to it.
+        new_entry_id = None
+        try:
+            candidates = [e for e in store.all_entries()
+                          if getattr(e, "source", "") == "replay" and e.url == entry.url]
+            if candidates:
+                new_entry_id = max(candidates, key=lambda e: e.ts).id
+        except Exception:
+            new_entry_id = None
+        return {
+            "ok": True,
+            "status": resp.status_code,
+            "headers": {k: v for k, v in resp.headers.items()},
+            "body": text,
+            "truncated": truncated,
+            "duration_ms": round(duration_ms, 1),
+            "recorded": proxy_url is not None,
+            "replayed_from": entry_id,
+            "entry_id": new_entry_id,
+        }
 
     @router.get("/api/reproduce/{entry_id}")
     async def reproduce_entry(entry_id: str):
@@ -333,8 +683,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                                     m = _re.search(r'\b(query|mutation|subscription)\s+(\w+)', data.get("query", ""))
                                     if m:
                                         operation = f"{m.group(1)} {m.group(2)}"
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("failed to extract GraphQL operation while enqueueing scan", error=str(exc))
                     scan_queue_state.enqueue(e.id, e.method, e.url, e.host, operation=operation)
                 await scan_queue.put(e.id)
                 queued += 1
@@ -394,6 +744,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         note = str(body.get("note", "")).strip()
         entry = store.get_entry(entry_id)
         if not entry:
+            logger.warning("manual send-to-ai: entry not found", entry_id=entry_id)
             return JSONResponse({"error": "entry not found"}, status_code=404)
         entry.ai_queued = True
         entry.manual_note = note or None
@@ -402,6 +753,19 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             if scan_queue_state:
                 scan_queue_state.enqueue(entry.id, entry.method, entry.url, entry.host)
             await scan_queue.put(entry.id)
+            logger.info(
+                "manual send-to-ai: enqueued for scan",
+                entry_id=entry.id,
+                method=entry.method,
+                url=entry.url,
+                has_note=bool(note),
+            )
+        else:
+            logger.info(
+                "manual send-to-ai: entry already queued, note updated",
+                entry_id=entry.id,
+                has_note=bool(note),
+            )
         store._notify(entry)
         return {"ok": True, "entry_id": entry_id}
 
@@ -520,85 +884,5 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def clear():
         store.clear()
         return {"ok": True}
-
-    @router.post("/api/search")
-    async def search_entries(body: dict):
-        """
-        Full-text search across request and/or response bodies.
-
-        Body params:
-          query   — search string (required, case-insensitive)
-          scope   — "all" | "request" | "response" (default "all")
-          regex   — bool, treat query as regex (default false)
-          host    — optional host filter
-
-        Returns list of matching entry summaries with match context.
-        """
-        import re as _re
-
-        query = (body.get("query") or "").strip()
-        if not query:
-            return []
-
-        scope  = body.get("scope", "all")   # "all" | "request" | "response"
-        use_re = bool(body.get("regex", False))
-        host_filter = body.get("host", "")
-
-        # Compile pattern
-        try:
-            flags = _re.IGNORECASE | _re.DOTALL
-            pattern = _re.compile(query if use_re else _re.escape(query), flags)
-        except _re.error as exc:
-            return JSONResponse({"error": f"Invalid regex: {exc}"}, status_code=400)
-
-        results = []
-        for entry in store.all_entries():
-            if host_filter and entry.host != host_filter:
-                continue
-
-            matches = []
-
-            # Search request body
-            if scope in ("all", "request") and entry.request_body:
-                try:
-                    req_text = entry.request_body.decode("utf-8", errors="replace")
-                except Exception:
-                    req_text = ""
-                for m in pattern.finditer(req_text):
-                    start = max(0, m.start() - 60)
-                    snippet = req_text[start:m.end() + 60].replace("\n", " ").strip()
-                    matches.append({"scope": "request", "snippet": snippet[:200]})
-                    if len(matches) >= 3:
-                        break
-
-            # Search response body
-            if scope in ("all", "response") and entry.response_body:
-                try:
-                    resp_text = entry.response_body.decode("utf-8", errors="replace")
-                except Exception:
-                    resp_text = ""
-                for m in pattern.finditer(resp_text):
-                    start = max(0, m.start() - 60)
-                    snippet = resp_text[start:m.end() + 60].replace("\n", " ").strip()
-                    matches.append({"scope": "response", "snippet": snippet[:200]})
-                    if len(matches) >= 3:
-                        break
-
-            if matches:
-                results.append({
-                    "id":       entry.id,
-                    "method":   entry.method,
-                    "url":      entry.url,
-                    "host":     entry.host,
-                    "path":     entry.path,
-                    "status":   entry.response_status,
-                    "source":   entry.source,
-                    "matches":  matches,
-                })
-
-            if len(results) >= 500:
-                break
-
-        return results
 
     return router

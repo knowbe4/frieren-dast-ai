@@ -64,11 +64,68 @@ class TestValidateSessionImport:
     def test_cookies_dict_accepted(self):
         assert _validate_session_import({"name": "s", "cookies": {"session": "abc"}}) is None
 
-    def test_only_first_20_entries_are_validated(self):
-        # Entry 25 has an invalid method but is beyond the first-20 validation window.
+    def test_every_entry_is_validated_not_only_the_first_20(self):
+        # Entry 20 has an invalid method; it used to sit beyond a first-20
+        # validation window and reach the dashboard unchecked.
         entries = [{"method": "GET", "url": "https://example.com/"} for _ in range(20)]
         entries.append({"method": "INVALID", "url": "https://example.com/"})
-        assert _validate_session_import({"name": "s", "entries": entries}) is None
+        error = _validate_session_import({"name": "s", "entries": entries})
+        assert error is not None
+        assert error.startswith("Entry 20 ")
+
+    def test_late_entry_with_html_status_rejected(self):
+        entries = [{"method": "GET", "url": "https://example.com/", "status": 200} for _ in range(50)]
+        entries.append({"method": "GET", "url": "https://example.com/",
+                        "status": "<img src=x onerror=alert(1)>"})
+        assert _validate_session_import({"name": "s", "entries": entries}) is not None
+
+    @pytest.mark.parametrize("field,value", [
+        ("status", "200"),
+        ("status", "<img src=x onerror=alert(1)>"),
+        ("status", 200.5),
+        ("status", True),
+        ("status", [200]),
+        ("duration_ms", "12"),
+        ("duration_ms", {"x": 1}),
+        ("duration_ms", True),
+        ("duration_ms", float("nan")),
+        ("duration_ms", float("inf")),
+        ("ts", "yesterday"),
+        ("ts", float("nan")),
+        ("id", 7),
+        ("id", {"__proto__": 1}),
+        ("host", ["evil.test"]),
+        ("path", 1),
+        ("origin", {"x": 1}),
+        ("content_type", 5),
+        ("probe_payload", ["<svg onload=alert(1)>"]),
+        ("method", ["GET"]),
+        ("source", ["proxy"]),
+    ])
+    def test_entry_wrong_field_type_rejected(self, field, value):
+        entry = {"id": "1-1", "method": "GET", "url": "https://example.com/", field: value}
+        assert _validate_session_import({"name": "s", "entries": [entry]}) is not None
+
+    def test_entry_with_well_typed_fields_accepted(self):
+        entry = {
+            "id": "1700000000000-1", "method": "GET", "url": "https://example.com/a?b=1",
+            "host": "example.com", "path": "/a", "status": 200, "duration_ms": 12.5,
+            "ts": 1700000000.25, "source": "proxy", "origin": None,
+            "content_type": "text/html", "probe_payload": None,
+        }
+        assert _validate_session_import({"name": "s", "entries": [entry]}) is None
+
+    def test_entry_with_null_status_and_integer_duration_accepted(self):
+        entry = {"method": "GET", "url": "https://example.com/", "status": None,
+                 "duration_ms": 0, "ts": 1700000000}
+        assert _validate_session_import({"name": "s", "entries": [entry]}) is None
+
+    @pytest.mark.parametrize("source", ["scan", "replay"])
+    def test_sources_the_proxy_records_are_accepted(self, source):
+        # The proxy itself records these sources (deterministic scan probes and
+        # operator replays), so a session exported after a scan must re-import.
+        entry = {"method": "GET", "url": "https://example.com/", "source": source}
+        assert _validate_session_import({"name": "s", "entries": [entry]}) is None
 
 
 # ── _validate_settings_import ───────────────────────────────────────────────
@@ -176,7 +233,7 @@ def test_build_app_returns_fastapi_app_and_serves_ui(tmp_path, monkeypatch):
     store = SessionStore()
     app = build_app(store=store, scan_queue=asyncio.Queue())
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         resp = client.get("/")
         assert resp.status_code == 200
         assert "<!DOCTYPE html>" in resp.text or "<html" in resp.text.lower()

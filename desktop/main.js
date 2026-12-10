@@ -12,6 +12,8 @@ const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage } = require("
 const { spawn } = require("child_process");
 const net = require("net");
 const path = require("path");
+const fs = require("fs");
+const { classifyNavigation } = require("./navigation-policy");
 
 // Set the app name before anything else reads it. In dev (`npm start`) the
 // process runs inside Electron.app, so without this the macOS application menu
@@ -101,6 +103,11 @@ function startBackend() {
     "--proxy-port", String(PROXY_PORT),
     "--dashboard-port", String(DASHBOARD_PORT),
   ];
+  // Always declare authorization to the backend. The launcher spawns it with
+  // stdin ignored (see stdio below), so the backend's own interactive prompt
+  // could never be answered. Operator consent is instead collected up front by
+  // confirmAuthorization() in the GUI, which must pass before we get here.
+  args.push("--authorized");
   backendProcess = spawn("uv", args, {
     cwd: REPO_ROOT,
     env: {
@@ -225,14 +232,19 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, "loading.html"));
   mainWindow.once("ready-to-show", () => mainWindow.show());
 
-  // Open external links (docs, target apps) in the system browser, not in-app.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(DASHBOARD_URL)) {
-      shell.openExternal(url);
-      return { action: "deny" };
+  // Keyboard reload (F5 and Cmd/Ctrl+R). Works without an application menu and
+  // in packaged builds — before-input-event fires for every key the page sees.
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const isCmdOrCtrlR = (input.meta || input.control) && input.key.toLowerCase() === "r";
+    if (input.key === "F5" || isCmdOrCtrlR) {
+      event.preventDefault();
+      reloadDashboard();
     }
-    return { action: "allow" };
   });
+
+  // Open external links (docs, target apps) in the system browser, not in-app.
+  applyNavigationPolicy(mainWindow.webContents);
 
   mainWindow.on("close", (event) => {
     // A programmatic quit (tray "Quit", app.quit(), or the e2e harness) has
@@ -262,11 +274,62 @@ function createWindow() {
   });
 }
 
+// One rule for every way the page can leave the dashboard (see
+// navigation-policy.js): same-origin stays in-app, http(s) elsewhere goes to the
+// system browser, any other scheme is dropped. Applied to every webContents so
+// windows the dashboard opens follow it too; the WeakSet keeps it to one set of
+// listeners per webContents.
+const navigationPolicyApplied = new WeakSet();
+
+function applyNavigationPolicy(contents) {
+  if (navigationPolicyApplied.has(contents)) return;
+  navigationPolicyApplied.add(contents);
+
+  // window.open / target=_blank links.
+  contents.setWindowOpenHandler(({ url }) => {
+    const verdict = classifyNavigation(url, DASHBOARD_URL);
+    if (verdict === "external") shell.openExternal(url);
+    return { action: verdict === "dashboard" ? "allow" : "deny" };
+  });
+
+  // A link click or location change in the window itself.
+  contents.on("will-navigate", (event) => {
+    const verdict = classifyNavigation(event.url, DASHBOARD_URL);
+    if (verdict === "dashboard") return;
+    event.preventDefault();
+    if (verdict === "external") shell.openExternal(event.url);
+  });
+
+  // A server redirect away from the dashboard is not followed and not handed to
+  // the OS either: the operator did not ask for that URL.
+  contents.on("will-redirect", (event) => {
+    if (classifyNavigation(event.url, DASHBOARD_URL) !== "dashboard") event.preventDefault();
+  });
+}
+
+app.on("web-contents-created", (_event, contents) => applyNavigationPolicy(contents));
+
 function loadDashboard() {
   if (mainWindow) {
     mainWindow.loadURL(DASHBOARD_URL);
     backendReady = true;
     rebuildTrayMenu();
+  }
+}
+
+// Refresh the dashboard in the native window — the desktop equivalent of hitting
+// F5 / Cmd+R in a browser. Needed because the launcher sets no application menu,
+// so otherwise there is no way to re-fetch the page after, e.g., switching the
+// AI provider (the connection badge re-polls on its own, but a manual reload is
+// still the expected escape hatch). A plain reload re-fetches the current page;
+// if we somehow left the loading screen up, load the dashboard URL instead.
+function reloadDashboard() {
+  if (!mainWindow || !backendReady) return;
+  const currentUrl = mainWindow.webContents.getURL();
+  if (classifyNavigation(currentUrl, DASHBOARD_URL) === "dashboard") {
+    mainWindow.webContents.reload();
+  } else {
+    mainWindow.loadURL(DASHBOARD_URL);
   }
 }
 
@@ -302,6 +365,12 @@ function rebuildTrayMenu() {
       enabled: backendReady,
       click: () => shell.openExternal(DASHBOARD_URL),
     },
+    {
+      label: "Reload dashboard",
+      enabled: backendReady,
+      accelerator: "CmdOrCtrl+R",
+      click: () => reloadDashboard(),
+    },
     { type: "separator" },
     {
       label: `Proxy: 127.0.0.1:${PROXY_PORT}`,
@@ -312,6 +381,11 @@ function rebuildTrayMenu() {
       enabled: false,
     },
     { type: "separator" },
+    {
+      label: "Reset authorization prompt",
+      toolTip: "Ask for authorization again on the next launch",
+      click: () => resetAuthorizationConsent(),
+    },
     {
       label: "Quit Frieren DAST-AI",
       click: () => {
@@ -324,12 +398,85 @@ function rebuildTrayMenu() {
 }
 
 // ---------------------------------------------------------------------------
+// Authorization gate
+// ---------------------------------------------------------------------------
+// Frieren performs active security testing, so the operator must attest they
+// are authorized before anything starts — the GUI equivalent of the CLI's
+// startup prompt. The backend can't prompt (its stdin is ignored), so we ask
+// here, in Electron, and only start the backend once consent is given.
+const CONSENT_FILE = path.join(app.getPath("userData"), "authorization-accepted");
+
+function authorizationPreconfirmed() {
+  // Non-interactive pre-authorization for automation/CI/e2e (AUTHORIZED=1), or a
+  // prior "Don't ask again on this machine" choice persisted to userData.
+  if (process.env.AUTHORIZED === "1" || process.env.AUTHORIZED === "true") return true;
+  try {
+    return fs.existsSync(CONSENT_FILE);
+  } catch (err) {
+    console.error("Could not read authorization consent file:", err.message);
+    return false;
+  }
+}
+
+// Returns true if the operator is authorized (pre-confirmed or confirmed in the
+// dialog), false if they declined — in which case the caller must not start the
+// backend.
+async function confirmAuthorization() {
+  if (authorizationPreconfirmed()) return true;
+  const { response, checkboxChecked } = await dialog.showMessageBox({
+    type: "warning",
+    title: "Authorization required",
+    message: "Frieren DAST-AI performs active security testing",
+    detail:
+      "This tool sends attack payloads to every target you route through it.\n\n" +
+      "By continuing you confirm that:\n" +
+      "  • You hold explicit written authorization to test every target you use\n" +
+      "    with this tool.\n" +
+      "  • You accept full responsibility and liability for all testing performed.\n\n" +
+      "Only continue if you are fully authorized.",
+    buttons: ["Cancel", "I am authorized — continue"],
+    defaultId: 1,
+    cancelId: 0,
+    noLink: true,
+    checkboxLabel: "Don't ask again on this machine",
+    checkboxChecked: false,
+    icon: appIcon.isEmpty() ? undefined : appIcon,
+  });
+  const confirmed = response === 1;
+  if (confirmed && checkboxChecked) {
+    try {
+      fs.writeFileSync(CONSENT_FILE, new Date().toISOString() + "\n");
+    } catch (err) {
+      // Best effort — failing to persist just means we ask again next launch.
+      console.error("Could not persist authorization consent:", err.message);
+    }
+  }
+  return confirmed;
+}
+
+function resetAuthorizationConsent() {
+  try {
+    if (fs.existsSync(CONSENT_FILE)) fs.unlinkSync(CONSENT_FILE);
+  } catch (err) {
+    console.error("Could not reset authorization consent:", err.message);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // App lifecycle
 // ---------------------------------------------------------------------------
 app.whenReady().then(async () => {
   // macOS dock icon (packaged builds use the .icns; this covers `npm start` dev runs).
   if (process.platform === "darwin" && app.dock && !appIcon.isEmpty()) {
     app.dock.setIcon(appIcon);
+  }
+
+  // Gate on operator authorization before starting anything. If declined, quit
+  // without ever spawning the backend or opening a window.
+  if (!(await confirmAuthorization())) {
+    isQuitting = true;
+    app.quit();
+    return;
   }
 
   // Resolve free ports BEFORE createTray/createWindow/startBackend, all of

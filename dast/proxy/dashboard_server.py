@@ -10,10 +10,13 @@ API routes are split across dast/proxy/api/ modules.
 """
 
 import asyncio
+import math
+import re
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from dast.proxy.session_store import SessionStore
@@ -22,6 +25,44 @@ from dast.utils.logger import get_logger
 logger = get_logger(__name__)
 
 _UI_PATH = Path(__file__).parent / "ui" / "index.html"
+
+# index.html and js/*.js change together. Without an explicit policy the browser
+# heuristically caches the JS and pairs a fresh index.html with stale scripts,
+# which breaks the UI after an upgrade. "no-cache" still allows ETag reuse —
+# the browser only revalidates, which is free on loopback.
+_UI_CACHE_CONTROL = "no-cache"
+
+
+_UI_ASSET_REF = re.compile(r'(?P<attr>src|href)="/ui/(?P<path>[^"?#]+)"')
+
+
+def _versioned_index_html() -> str:
+    """index.html with each /ui asset URL suffixed by its mtime (?v=...).
+
+    A changed file gets a new URL, so even a browser that cached the old copy
+    before Cache-Control existed cannot pair new markup with stale JS/CSS.
+    """
+    html = _UI_PATH.read_text(encoding="utf-8")
+
+    def _add_version(match: "re.Match[str]") -> str:
+        asset = _UI_PATH.parent / match.group("path")
+        try:
+            version = asset.stat().st_mtime_ns
+        except OSError as exc:
+            logger.warning("UI asset missing; serving unversioned URL", asset=str(asset), error=str(exc))
+            return match.group(0)
+        return f'{match.group("attr")}="/ui/{match.group("path")}?v={version}"'
+
+    return _UI_ASSET_REF.sub(_add_version, html)
+
+
+class _RevalidatingStaticFiles(StaticFiles):
+    """StaticFiles that forces revalidation so UI upgrades are never half-applied."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = _UI_CACHE_CONTROL
+        return response
 
 
 def _detect_aws_sso_profile() -> str | None:
@@ -93,9 +134,43 @@ def _detect_aws_sso_profile() -> str | None:
 
 
 _ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "CONNECT"}
-_ALLOWED_SOURCES = {"proxy", "crawler", "browse", "agent", "imported", "out-of-scope", "passive", "scanner"}
+_ALLOWED_SOURCES = {"proxy", "crawler", "browse", "agent", "imported", "out-of-scope", "passive", "scanner", "copilot", "param-mining",
+                    "scan", "replay"}
 _ALLOWED_PROTOCOLS = {"any", "http", "https", ""}
 _ALLOWED_KINDS = {"include", "exclude"}
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _validate_session_entry(e) -> str | None:
+    """Return why one imported history entry is invalid, or None."""
+    if not isinstance(e, dict):
+        return "is not an object"
+    method = e.get("method", "")
+    if method and (not isinstance(method, str) or method not in _ALLOWED_METHODS):
+        return "has invalid method"
+    source = e.get("source", "proxy")
+    if not isinstance(source, str) or source not in _ALLOWED_SOURCES:
+        return "has invalid source"
+    url = e.get("url", "")
+    if not isinstance(url, str) or len(url) > 8192:
+        return "has invalid URL"
+    for name in ("id", "host", "path", "origin", "content_type", "probe_payload"):
+        value = e.get(name)
+        if value is not None and not isinstance(value, str):
+            return f"has invalid {name}"
+    status = e.get("status")
+    if status is not None and (isinstance(status, bool) or not isinstance(status, int)):
+        return "has invalid status"
+    for name in ("duration_ms", "ts"):
+        value = e.get(name)
+        if value is not None and not _is_number(value):
+            return f"has invalid {name}"
+    return None
 
 
 def _validate_session_import(data: dict) -> str | None:
@@ -111,18 +186,11 @@ def _validate_session_import(data: dict) -> str | None:
     if entries:
         if len(entries) > 100_000:
             return "Too many entries (max 100 000)"
-        for i, e in enumerate(entries[:20]):
-            if not isinstance(e, dict):
-                return f"Entry {i} is not an object"
-            method = e.get("method", "")
-            if method and method not in _ALLOWED_METHODS:
-                return f"Entry {i} has invalid method"
-            source = e.get("source", "proxy")
-            if source not in _ALLOWED_SOURCES:
-                return f"Entry {i} has invalid source"
-            url = e.get("url", "")
-            if not isinstance(url, str) or len(url) > 8192:
-                return f"Entry {i} has invalid URL"
+        # Every entry, not a sample: one bad entry anywhere reaches the dashboard.
+        for i, e in enumerate(entries):
+            error = _validate_session_entry(e)
+            if error:
+                return f"Entry {i} {error}"
     cookies = data.get("cookies")
     if cookies is not None and not isinstance(cookies, dict):
         return "cookies must be an object"
@@ -204,6 +272,8 @@ def build_app(
     runner=None,
     intercept_store=None,
     discovery_queue: asyncio.Queue = None,
+    login_queue: asyncio.Queue = None,
+    proxy_host: str = "127.0.0.1",
 ) -> FastAPI:
     from dast.proxy.api.context import DashboardContext
     from dast.proxy.api.proxy_routes import make_router as proxy_router
@@ -215,13 +285,22 @@ def build_app(
     from dast.proxy.api.repeater_routes import make_router as repeater_router
     from dast.proxy.api.intruder_routes import make_router as intruder_router
     from dast.proxy.api.status_routes import make_router as status_router, prefetch_ai_status
-    from dast.proxy.api.hackerone_routes import make_router as hackerone_router
     from dast.proxy.api.code_routes import make_router as code_router
     from dast.proxy.api.intercept_routes import make_router as intercept_router
     from dast.proxy.api.graphql_routes import make_router as graphql_router
     from dast.proxy.api.interactions_routes import make_router as interactions_router
     from dast.proxy.api.fedramp_routes import make_router as fedramp_router
     from dast.proxy.api.jwt_routes import make_router as jwt_router
+    from dast.proxy.api.websocket_routes import make_router as websocket_router
+    from dast.proxy.api.token_inventory_routes import make_router as token_inventory_router
+    from dast.proxy.api.profiles_routes import make_router as profiles_router
+    from dast.proxy.api.login_flow_routes import make_router as login_flow_router
+    from dast.proxy.api.session_state_routes import make_router as session_state_router
+    from dast.proxy.api.login_adaptive_routes import make_router as login_adaptive_router
+    from dast.proxy.api.mcp_approval_routes import make_router as mcp_approval_router
+    from dast.proxy.api.copilot_routes import make_router as copilot_router
+    from dast.proxy.api.copilot_service import CopilotService
+    from dast.proxy.api.origin_guard import OriginGuardMiddleware
 
     ctx = DashboardContext(
         store=store,
@@ -232,26 +311,53 @@ def build_app(
         plugin_manager=plugin_manager,
         browse_queue=browse_queue,
         discovery_queue=discovery_queue,
+        login_queue=login_queue,
         proxy_port=proxy_port,
+        proxy_host=proxy_host,
         scan_config=scan_config,
         scan_queue_state=scan_queue_state,
         runner=runner,
         intercept_store=intercept_store,
     )
 
+    # Copilot service owns conversational session state + the turn runner, and
+    # exposes escalate_block as the coordinator's in-process escalation sink.
+    # Wired onto session_intelligence so dast.ai reaches it via a plain callable,
+    # never importing the dashboard layer.
+    ctx.copilot = CopilotService(ctx)
+    if store is not None and getattr(store, "session_intelligence", None) is not None:
+        store.session_intelligence.escalation_sink = ctx.copilot.escalate_block
+
     app = FastAPI(title="Frieren DAST-AI Proxy Dashboard")
+    # Loopback-Host + same-Origin guard: the dashboard has no login, so this is what
+    # stops a website in the operator's browser from driving it (CSRF, cross-site
+    # WebSocket reads of captured traffic, DNS rebinding). See origin_guard.py.
+    app.add_middleware(OriginGuardMiddleware)
 
     @app.on_event("startup")
     async def _startup() -> None:
         await prefetch_ai_status(ctx)
+        # Recurring autonomous runs — only in a real proxy process
+        # (runner set), never in tests/embedded apps; DAST_SCHEDULER=0 opts out.
+        import os as _os
+        if runner is not None and _os.environ.get("DAST_SCHEDULER", "1") != "0":
+            from dast.proxy.scheduler import (
+                RunScheduler, ScheduleBook, copilot_is_running, copilot_launcher,
+            )
+            _sched = RunScheduler(ScheduleBook(), copilot_launcher(ctx.copilot),
+                                  copilot_is_running(ctx.copilot))
+            ctx.scheduler_task = asyncio.create_task(_sched.loop())
 
     @app.get("/", response_class=HTMLResponse)
     async def ui():
-        return HTMLResponse(_UI_PATH.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            _versioned_index_html(),
+            headers={"Cache-Control": _UI_CACHE_CONTROL},
+        )
 
     # Serve the UI's static assets (styles.css, js/*.js) referenced by index.html.
     # Mounted at /ui so it never collides with "/" or the /api/* routers.
-    app.mount("/ui", StaticFiles(directory=str(_UI_PATH.parent)), name="ui")
+    app.mount("/ui", _RevalidatingStaticFiles(directory=str(_UI_PATH.parent)), name="ui")
 
     store.add_listener(ctx.broadcast)
 
@@ -272,12 +378,23 @@ def build_app(
     app.include_router(repeater_router(ctx))
     app.include_router(intruder_router(ctx))
     app.include_router(status_router(ctx))
-    app.include_router(hackerone_router(ctx))
+    from dast.proxy.api.oauth_client_routes import make_router as _oauth_clients_router
+    app.include_router(_oauth_clients_router(ctx))
     app.include_router(code_router(ctx))
     app.include_router(intercept_router(ctx))
     app.include_router(graphql_router(ctx))
     app.include_router(interactions_router(ctx))
     app.include_router(fedramp_router(ctx))
     app.include_router(jwt_router(ctx))
+    app.include_router(websocket_router(ctx))
+    app.include_router(token_inventory_router(ctx))
+    app.include_router(profiles_router(ctx))
+    app.include_router(login_flow_router(ctx))
+    app.include_router(session_state_router(ctx))
+    app.include_router(login_adaptive_router(ctx))
+    app.include_router(mcp_approval_router(ctx))
+    app.include_router(copilot_router(ctx))
+    from dast.proxy.api.schedule_routes import make_router as schedule_router
+    app.include_router(schedule_router(ctx))
 
     return app

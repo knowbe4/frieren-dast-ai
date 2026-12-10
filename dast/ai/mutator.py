@@ -14,7 +14,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import List, Optional
 
-from dast.ai import bedrock_client
+from dast.ai import bedrock_client, purpose_gate
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import MUTATOR_SCHEMA
 from dast.utils.logger import get_logger
@@ -95,8 +95,8 @@ def build_mutator_context(target: object, attack_type: str) -> Optional[str]:
             summary = discovery.to_agent_summary()
             if summary:
                 sections.append(summary)
-        except Exception:  # pragma: no cover - defensive; never break the scan
-            pass
+        except Exception as exc:  # pragma: no cover - defensive; never break the scan
+            logger.debug("failed to add discovery summary to mutator context", error=str(exc))
 
     host_intel = getattr(target, "host_intel", None)
     if host_intel is not None:
@@ -104,8 +104,8 @@ def build_mutator_context(target: object, attack_type: str) -> Optional[str]:
             waf_hint = host_intel.to_mutator_hint(attack_type)
             if waf_hint:
                 sections.append(waf_hint)
-        except Exception:  # pragma: no cover - defensive
-            pass
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("failed to add WAF hint to mutator context", attack_type=attack_type, error=str(exc))
 
     probe_hint = getattr(target, "probe_diff_hint", "")
     if probe_hint:
@@ -135,6 +135,8 @@ async def next_payload(
     bypass strategy is worth attempting.
     """
     if iteration >= _SAFETY_CEILING:
+        return None
+    if not purpose_gate.is_enabled("mutator"):
         return None
 
     tried_section = ""
@@ -182,6 +184,7 @@ Decide the next action and respond with JSON:
             lambda: bedrock_client.invoke_json(
                 system=_SYSTEM_MUTATOR, user=user,
                 schema=MUTATOR_SCHEMA, cache_system=True,
+                purpose="mutator",
             ),
         )
         action = result.get("action", "stop")

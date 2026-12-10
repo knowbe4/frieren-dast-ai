@@ -7,12 +7,14 @@ startup. Adding a new check requires only a new YAML file — no code changes.
 
 Special match types handled by the engine:
   header_absent         — fires if a named response header is missing
+  unless_body_regex     — with header_absent: suppress if body matches (e.g. meta CSP)
   header_present        — fires if a named response header exists
   header_value_regex    — fires if header value matches regex
   header_name_any       — multi-header variant of header_value_regex
   cookie_flag_absent    — fires for each Set-Cookie missing the flag
   cookie_name_regex     — additional filter on cookie name (used with cookie checks)
-  body_regex            — fires if response body matches regex
+  body_regex            — fires if response body matches regex (case-insensitive
+                          unless body_regex_case_sensitive: true)
   path_regex            — fires if request path matches regex
   cors_check            — stateful: compares request Origin vs response ACAO
   also_header_name/val  — secondary header assertion (AND condition)
@@ -45,6 +47,30 @@ if TYPE_CHECKING:
 # only evaluated when the operator opts in via POST /api/scan-config. This is a
 # per-loop gate (not applied in the @lru_cache'd loader, which stays config-agnostic).
 _AGGRESSIVE_RULES_ENABLED = False
+
+# ── passive-scanner runtime toggle ──────────────────────────────────────────
+# The dashboard's "Enable passive scanner" switch. When off, the plugin does
+# not evaluate any rule on new responses (zero findings, zero work); existing
+# findings are untouched. Applied from scan config at startup and on save.
+_PASSIVE_ENABLED = True
+
+# Entry sources that are Frieren's own probes, not observed application traffic:
+# agent/plugin replays and this scanner's CORS proof requests. Their responses
+# repeat the real entry's headers (or reflect injected values), so a passive
+# finding there is a duplicate at best and payload-induced at worst.
+_SYNTHETIC_SOURCES = frozenset({"agent", "passive"})
+
+
+def set_passive_enabled(enabled: bool) -> None:
+    """Enable or disable passive rule evaluation at runtime."""
+    global _PASSIVE_ENABLED
+    _PASSIVE_ENABLED = bool(enabled)
+    logger.info("Passive scanner toggled", enabled=_PASSIVE_ENABLED)
+
+
+def passive_enabled() -> bool:
+    """Return whether passive rule evaluation is currently enabled."""
+    return _PASSIVE_ENABLED
 
 
 def set_aggressive_rules(enabled: bool) -> None:
@@ -120,6 +146,15 @@ def _content_type_matches(entry: "ProxyEntry", required: str) -> bool:
 
 # ── condition checks ───────────────────────────────────────────────────────
 
+# Condition keys the engine actually evaluates. Kept next to the matcher so a
+# rule author (or the coverage test) can see the supported vocabulary instead of
+# silently shipping keys the engine ignores.
+CONDITION_KEYS = frozenset({
+    "content_type", "status_codes", "scheme", "method", "one_per_host",
+    "exclude_path_regex", "exclude_content_type_regex",
+})
+
+
 def _conditions_match(
     rule: Dict[str, Any],
     entry: "ProxyEntry",
@@ -134,11 +169,33 @@ def _conditions_match(
     if status_codes and entry.response_status not in status_codes:
         return False
 
+    method_cond = cond.get("method")
+    if method_cond:
+        allowed = method_cond if isinstance(method_cond, (list, tuple, set)) else [method_cond]
+        if str(entry.method or "").upper() not in {str(m).upper() for m in allowed}:
+            return False
+
     scheme_req = cond.get("scheme", "any")
     if scheme_req == "https" and not entry.url.startswith("https"):
         return False
     if scheme_req == "http" and not entry.url.startswith("http://"):
         return False
+
+    # Exclusion filters: endpoints/content types a rule must never flag (login
+    # pages for the missing-auth rule, binary responses for body rules, ...).
+    for key, value in (
+        ("exclude_path_regex", entry.path or ""),
+        ("exclude_content_type_regex", entry.content_type or ""),
+    ):
+        pattern = cond.get(key, "")
+        if not pattern:
+            continue
+        try:
+            if re.search(pattern, value, re.IGNORECASE):
+                return False
+        except re.error:
+            logger.warning("Invalid passive rule exclusion regex", rule_id=rule.get("id"), key=key,
+                           pattern=pattern)
 
     if cond.get("one_per_host"):
         rule_id = rule.get("id", "")
@@ -174,12 +231,63 @@ def _eval_header_absent(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[F
     hdrs = _hdrs(entry)
     if hdr in hdrs:
         return None
+    # Suppress when the body already provides the control another way — e.g. a
+    # CSP delivered as a <meta http-equiv> tag instead of a header. Without this
+    # the rule flags pages that DO have a (meta) CSP, a false positive.
+    unless_body = match.get("unless_body_regex", "")
+    if unless_body:
+        body = _body(entry, match.get("body_max_scan_bytes", 65536))
+        try:
+            if body and re.search(unless_body, body, re.IGNORECASE | re.DOTALL):
+                return None
+        except re.error:
+            pass
     evidence = _format_evidence(
         rule.get("evidence_template", f"Header '{hdr}' not present in response"),
         header=hdr,
         path=entry.path,
     )
     return (rule["title"], rule["severity"], rule["cwe"], evidence, None, None, rule.get("needs_ai_validation", False), None, rule.get("confirmed", True))
+
+
+def _eval_response_status_regex(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Finding]:
+    """Status-regex match gated on request headers that must be ABSENT.
+
+    Rule shape (auth/unauthenticated_endpoint.yaml): a 2xx response to a request
+    that carried no credential header means the endpoint answered without
+    authentication. ``request_header_absent`` accepts one name or a list; ALL
+    listed headers must be absent for the rule to fire. This deliberately
+    includes Authorization/X-Api-Key as well as Cookie so a Bearer-token API is
+    not reported as unauthenticated just because it has no cookie.
+    """
+    match = rule.get("match", {})
+    pattern_str = match.get("response_status_regex", "")
+    if not pattern_str or entry.response_status is None:
+        return None
+    try:
+        if not re.search(pattern_str, str(entry.response_status)):
+            return None
+    except re.error:
+        return None
+
+    absent = match.get("request_header_absent", [])
+    if isinstance(absent, str):
+        absent = [absent]
+    req_headers = _req_hdrs(entry)
+    for name in absent:
+        name_l = str(name or "").strip().lower()
+        if name_l and req_headers.get(name_l):
+            return None
+
+    evidence = _format_evidence(
+        rule.get("evidence_template", "Endpoint returned a success without authentication"),
+        method=entry.method,
+        path=entry.path,
+        status=entry.response_status,
+        content_type=entry.content_type,
+    )
+    return (rule["title"], rule["severity"], rule["cwe"], evidence, None, None,
+            rule.get("needs_ai_validation", False), None, rule.get("confirmed", True))
 
 
 def _eval_header_present(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Finding]:
@@ -222,21 +330,36 @@ def _eval_header_value_regex(rule: Dict[str, Any], entry: "ProxyEntry") -> Optio
             header_names = list(hdrs.keys())
 
     for hdr in header_names:
-        val = hdrs.get(hdr, "")
-        if not val or not pattern.search(val):
+        raw_val = hdrs.get(hdr, "")
+        # A header may be stored as a list when it repeats (e.g. multiple
+        # Set-Cookie). Search each occurrence and report the one that matched.
+        candidates = raw_val if isinstance(raw_val, list) else [raw_val]
+        matched_val = next((c for c in candidates if c and pattern.search(c)), None)
+        if matched_val is None:
             continue
         if also_name and also_val:
-            actual_also = hdrs.get(also_name, "").lower()
-            if also_val.lower() not in actual_also:
+            actual_also = hdrs.get(also_name, "")
+            if isinstance(actual_also, list):
+                actual_also = " ".join(actual_also)
+            if also_val.lower() not in actual_also.lower():
                 continue
         evidence = _format_evidence(
             rule.get("evidence_template", f"Header '{hdr}' value matches pattern"),
             header=hdr,
-            value=val,
+            value=matched_val,
             path=entry.path,
         )
         return (rule["title"], rule["severity"], rule["cwe"], evidence, None, None, rule.get("needs_ai_validation", False), None, rule.get("confirmed", True))
     return None
+
+
+def _body_regex_flags(match: Dict[str, Any]) -> int:
+    """Regex flags for body_regex. Secret-token prefixes (sk-, ghp_, AKIA) are
+    case-sensitive by spec, so rules can opt out of IGNORECASE — otherwise an
+    uppercase 'SK-' inside a base64 JWT signature reads as an OpenAI key."""
+    if match.get("body_regex_case_sensitive", False):
+        return re.DOTALL
+    return re.IGNORECASE | re.DOTALL
 
 
 def _eval_body_regex(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Finding]:
@@ -249,7 +372,7 @@ def _eval_body_regex(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Find
     if not body:
         return None
     try:
-        m = re.search(pattern_str, body, re.IGNORECASE | re.DOTALL)
+        m = re.search(pattern_str, body, _body_regex_flags(match))
     except re.error:
         return None
     if not m:
@@ -445,7 +568,7 @@ def _eval_clickjacking(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Fi
         max_bytes = match.get("body_max_scan_bytes", 8192)
         body = _body(entry, max_bytes)
         try:
-            if not re.search(body_pattern, body, re.IGNORECASE | re.DOTALL):
+            if not re.search(body_pattern, body, _body_regex_flags(match)):
                 return None
         except re.error:
             return None
@@ -458,6 +581,26 @@ def _eval_clickjacking(rule: Dict[str, Any], entry: "ProxyEntry") -> Optional[Fi
 
 
 # ── rule dispatcher ────────────────────────────────────────────────────────
+
+# Dispatcher selector keys — every shipped rule MUST declare at least one of
+# these in ``match:`` or _eval_rule() can never invoke an evaluator for it.
+PRIMARY_MATCH_KEYS = frozenset({
+    "cookie_flag_absent", "cors_check", "csp_frame_ancestors_absent",
+    "request_header_present", "response_status_regex",
+    "header_absent", "header_present", "header_value_regex",
+    "header_name_any", "body_regex", "path_regex",
+})
+
+# Every `match:` key the engine understands. Dispatcher selectors plus the
+# auxiliary options read by a specific evaluator. The coverage test compares
+# this against the shipped YAML so a key can never be silently ignored.
+MATCH_KEYS = PRIMARY_MATCH_KEYS | frozenset({
+    "request_header_absent", "header_name", "header_value_not_regex",
+    "also_header_name", "also_header_value", "unless_body_regex",
+    "body_regex_case_sensitive", "body_max_scan_bytes",
+    "also_body_regex", "cookie_name_regex", "cors_mode",
+})
+
 
 def _eval_rule(rule: Dict[str, Any], entry: "ProxyEntry") -> List[Finding]:
     match = rule.get("match", {})
@@ -480,6 +623,12 @@ def _eval_rule(rule: Dict[str, Any], entry: "ProxyEntry") -> List[Finding]:
 
     if match.get("request_header_present"):
         r = _eval_cache_auth(rule, entry)
+        if r:
+            results.append(r)
+        return results
+
+    if match.get("response_status_regex"):
+        r = _eval_response_status_regex(rule, entry)
         if r:
             results.append(r)
         return results
@@ -662,18 +811,20 @@ async def _active_cors_probe(entry: "ProxyEntry", rule_id: str) -> Tuple[Optiona
         probe_resp_text = "\r\n".join(resp_lines)
 
         return probe_req_text[:6000], probe_resp_text[:6000]
-    except Exception:
+    except Exception as exc:
+        logger.warning("CORS confirmation probe failed; finding kept without probe proof",
+                       rule_id=rule_id, url=entry.url, error=str(exc))
         return None, None
 
 
 def _format_raw_request(entry: "ProxyEntry") -> str:
-    from dast.proxy.session_store import _format_raw_request as _ss_fmt_req
-    return _ss_fmt_req(entry)
+    from dast.proxy.http_format import _format_raw_request as _fmt_req
+    return _fmt_req(entry)
 
 
 def _format_raw_response(entry: "ProxyEntry") -> str:
-    from dast.proxy.session_store import _format_raw_response as _ss_fmt_resp
-    return _ss_fmt_resp(entry)
+    from dast.proxy.http_format import _format_raw_response as _fmt_resp
+    return _fmt_resp(entry)
 
 
 async def _ai_validate_finding(title: str, snippet: str, raw_response_body: str = "") -> Tuple[Optional[bool], str]:
@@ -694,7 +845,14 @@ async def _ai_validate_finding(title: str, snippet: str, raw_response_body: str 
     # credentials). Return None so the caller keeps the finding passive-only and
     # never stamps an "AI validated" badge on an unreviewed finding.
     from dast.ai import bedrock_client
+    from dast.ai import purpose_gate
+    from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
+    from dast.ai.schemas import PASSIVE_VALIDATE_SCHEMA
     if not bedrock_client.is_ai_available():
+        return None, ""
+    # Operator disabled AI for the passive scanner: keep the finding
+    # passive-only without a doomed provider call (the gate would raise anyway).
+    if not purpose_gate.is_enabled("passive_validate"):
         return None, ""
 
     # LLM injection findings use a dedicated prompt that understands echo vs execution
@@ -703,17 +861,22 @@ async def _ai_validate_finding(title: str, snippet: str, raw_response_body: str 
         system_prompt = _AI_VALIDATE_LLM_INJECTION
         # Use the raw response body so the LLM can inspect the full JSON structure
         context = raw_response_body[:2000] if raw_response_body else snippet
-        user = f"Finding: {title}\nFull response body (first 2000 chars):\n{context}"
+        user = f"Finding: {title}\nFull response body (first 2000 chars):\n{wrap_untrusted(context, 'target_response')}"
     else:
         system_prompt = _AI_VALIDATE_SYSTEM
-        user = f"Finding: {title}\nMatched context (secret redacted): {snippet}"
+        user = f"Finding: {title}\nMatched context (secret redacted):\n{wrap_untrusted(snippet, 'matched_context')}"
 
     try:
         import asyncio
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
-            lambda: bedrock_client.invoke_json(system=system_prompt, user=user),
+            lambda: bedrock_client.invoke_json(
+                system=system_prompt + UNTRUSTED_CONTENT_DIRECTIVE, user=user,
+                model_id=bedrock_client.get_fast_model(),
+                schema=PASSIVE_VALIDATE_SCHEMA, temperature=0,
+                purpose="passive_validate",
+            ),
         )
         # Only claim AI validation when the model EXPLICITLY confirmed. A response
         # missing the key (degraded/empty output from a misconfigured provider)
@@ -742,11 +905,17 @@ class PassiveScannerPlugin(ProxyPlugin):
         pass
 
     async def on_entry(self, entry: "ProxyEntry", store: "SessionStore") -> None:
+        if not _PASSIVE_ENABLED:
+            return
         if entry.response_status is None or entry.method == "CONNECT":
+            return
+        if getattr(entry, "source", "proxy") in _SYNTHETIC_SOURCES:
             return
 
         # Use session-level fired_hosts so re-instantiation doesn't reset deduplication
         fired_hosts = store.passive_fired_hosts
+        fired_endpoints = store.passive_fired_endpoints
+        endpoint_key = (entry.method, entry.host, entry.path)
 
         rules = _load_all_rules()
         # (rule_id, finding_tuple)
@@ -763,10 +932,12 @@ class PassiveScannerPlugin(ProxyPlugin):
                     _record_host_fire(rule, entry, fired_hosts)
                     for f in found:
                         all_findings.append((rule.get("id", ""), f))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("passive rule evaluation failed", rule_id=rule.get("id", ""), error=str(exc))
 
         for rule_id, finding_tuple in all_findings:
+            if endpoint_key in fired_endpoints.get(rule_id, set()):
+                continue
             title, severity, cwe, evidence, line_no, snippet, needs_ai = finding_tuple[:7]
             redacted_snippet = finding_tuple[7] if len(finding_tuple) > 7 else snippet
             rule_confirmed = finding_tuple[8] if len(finding_tuple) > 8 else True
@@ -779,17 +950,18 @@ class PassiveScannerPlugin(ProxyPlugin):
 
             validated_by = ["passive"]
 
-            # AI validation is an AI feature — it must stay OFF unless the user has
-            # explicitly enabled AI mode. In manual mode (the default) no AI config
-            # runs at all: the finding is surfaced as plain "Passive", never routed
-            # through an LLM and never stamped "AI validated".
-            if needs_ai and not store.ai_mode:
+            # AI validation is an AI feature — it must stay OFF unless the user
+            # has explicitly enabled AI mode. In manual mode (the default) no AI
+            # config runs at all: the finding is surfaced as plain "Passive",
+            # never routed through an LLM and never stamped "AI validated".
+            ai_mode = bool(getattr(store, "ai_mode", False))
+            if needs_ai and not ai_mode:
                 logger.debug(
                     "Passive AI validation skipped — manual mode (AI disabled)",
                     title=title, rule_id=rule_id,
                 )
 
-            if needs_ai and store.ai_mode:
+            if needs_ai and ai_mode:
                 validate_snippet = redacted_snippet or snippet or evidence or ""
                 if validate_snippet:
                     try:
@@ -798,14 +970,17 @@ class PassiveScannerPlugin(ProxyPlugin):
                             raw_body = entry.response_body.decode("utf-8", errors="replace")[:2000]
                         confirmed, _ = await _ai_validate_finding(title, validate_snippet, raw_response_body=raw_body)
                         if confirmed is False:
+                            # A rejection is a decision for this endpoint too —
+                            # do not pay for the same verdict on every revisit.
+                            fired_endpoints.setdefault(rule_id, set()).add(endpoint_key)
                             continue
                         if confirmed is True:
                             validated_by = ["passive", "ai"]
                         # confirmed is None — AI unavailable; keep validated_by=["passive"]
                         # and still surface the finding (fail-open on visibility,
                         # never fail-open on the "AI validated" claim).
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("AI validation of passive finding failed", title=title, error=str(exc))
 
             finding_dict: Dict[str, Any] = {
                 "title": title,
@@ -814,7 +989,10 @@ class PassiveScannerPlugin(ProxyPlugin):
                 "attack_type": "passive",
                 "rule_id": rule_id,
                 "evidence": evidence,
-                "confirmed": rule_confirmed,
+                # A heuristic rule with confirmed: false (e.g. unauthenticated
+                # endpoint) stays unconfirmed when passive-only, and graduates
+                # to confirmed=True once AI validation explicitly confirms it.
+                "confirmed": True if "ai" in validated_by else rule_confirmed,
                 "validated_by": validated_by,
             }
             # Record WHEN the AI confirmed this finding so the UI can distinguish a
@@ -852,3 +1030,4 @@ class PassiveScannerPlugin(ProxyPlugin):
             logger.debug("Passive finding recorded", rule_id=rule_id, title=finding_dict.get("title"),
                          severity=finding_dict.get("severity"), url=entry.url)
             store.add_finding(entry.id, finding_dict, "vulnerable")
+            fired_endpoints.setdefault(rule_id, set()).add(endpoint_key)

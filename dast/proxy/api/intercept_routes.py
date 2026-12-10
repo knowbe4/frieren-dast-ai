@@ -36,7 +36,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         }
 
     @router.post("/api/intercept/toggle")
-    async def toggle(body: dict = {}):
+    async def toggle(body: dict | None = None):
+        body = body or {}
         if store is None:
             return JSONResponse({"error": "intercept not available"}, status_code=503)
         if "enabled" in body:
@@ -47,7 +48,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         return {"enabled": new_state}
 
     @router.post("/api/intercept/toggle-response")
-    async def toggle_response(body: dict = {}):
+    async def toggle_response(body: dict | None = None):
+        body = body or {}
         if store is None:
             return JSONResponse({"error": "intercept not available"}, status_code=503)
         if "enabled" in body:
@@ -65,7 +67,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         return store.get_queue()
 
     @router.post("/api/intercept/{req_id}/forward")
-    async def forward(req_id: str, body: dict = {}):
+    async def forward(req_id: str, body: dict | None = None):
         if store is None:
             return JSONResponse({"error": "intercept not available"}, status_code=503)
         modified = body if body else None
@@ -84,7 +86,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         return {"ok": True}
 
     @router.post("/api/intercept/{req_id}/forward-response")
-    async def forward_response(req_id: str, body: dict = {}):
+    async def forward_response(req_id: str, body: dict | None = None):
         if store is None:
             return JSONResponse({"error": "intercept not available"}, status_code=503)
         modified = body if body else None
@@ -113,13 +115,7 @@ async def _broadcast_status(ctx: DashboardContext) -> None:
         "intercept_response": ctx.intercept_store.intercept_response,
         "queue_size": ctx.intercept_store.queue_size,
     })
-    dead = set()
-    for ws in list(ctx.ws_clients):
-        try:
-            await ws.send_text(msg)
-        except Exception:
-            dead.add(ws)
-    ctx.ws_clients.difference_update(dead)
+    await ctx.broadcast_message(msg)
 
 
 async def _broadcast_queue(ctx: DashboardContext) -> None:
@@ -130,10 +126,4 @@ async def _broadcast_queue(ctx: DashboardContext) -> None:
         "queue": ctx.intercept_store.get_queue(),
         "queue_size": ctx.intercept_store.queue_size,
     })
-    dead = set()
-    for ws in list(ctx.ws_clients):
-        try:
-            await ws.send_text(msg)
-        except Exception:
-            dead.add(ws)
-    ctx.ws_clients.difference_update(dead)
+    await ctx.broadcast_message(msg)

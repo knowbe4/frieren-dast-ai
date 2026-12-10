@@ -107,19 +107,51 @@ class PluginManager:
             except Exception as e:
                 logger.warning("Plugin teardown error", name=p.name, error=str(e))
 
+    async def dispatch_hidden_script(self, entry: "ProxyEntry", store: "SessionStore") -> None:
+        """Run ONLY the JS route extractor on a script whose extension the
+        operator hides from history (``.js`` is hidden by default). The entry is
+        transient — never stored, so no other plugin may see or annotate it."""
+        for p in self._plugins:
+            if not p.enabled or p.name != "js-route-extractor":
+                continue
+            try:
+                await p.on_entry(entry, store)
+            except Exception as e:
+                logger.warning("Plugin on_entry error", name=p.name, error=str(e))
+
     async def dispatch(self, entry: "ProxyEntry", store: "SessionStore") -> None:
+        """Run on_entry() on every enabled plugin and log the findings each one added.
+
+        Plugins record findings through ``store.add_finding`` (the single locked
+        mutation path). ``entry.findings`` is only ever read here via the store's
+        locked snapshot, so a concurrent add/remove cannot tear the read.
+
+        Out-of-scope traffic never reaches a plugin. Scope is a hard boundary and
+        several plugins send requests from on_entry (JWT tester attacks, the
+        passive scanner's CORS proof probe, scan enqueues); findings on
+        out-of-scope entries are hidden anyway, so there is nothing to gain.
+        """
+        if getattr(entry, "source", "") == "out-of-scope":
+            logger.debug("Plugins skipped for out-of-scope entry", url=getattr(entry, "url", ""))
+            return
         for p in self._plugins:
             if not p.enabled:
                 continue
-            before = len(entry.findings)
+            # Keep the snapshot list alive so object ids cannot be recycled
+            # before the comparison below.
+            findings_before = store.snapshot_findings(entry)
+            ids_before = {id(finding) for finding in findings_before}
             try:
                 await p.on_entry(entry, store)
             except Exception as e:
                 logger.warning("Plugin on_entry error", name=p.name, error=str(e))
                 log_event(p.name, "error", str(e), url=entry.url)
                 continue
-            after = len(entry.findings)
-            for f in entry.findings[before:after]:
+            added_findings = [
+                finding for finding in store.snapshot_findings(entry)
+                if id(finding) not in ids_before
+            ]
+            for f in added_findings:
                 log_event(
                     plugin=p.name,
                     level="finding",
@@ -140,12 +172,13 @@ class PluginManager:
             return
         import httpx
         timeout = httpx.Timeout(15.0)
-        proxies = {"http://": proxy_url, "https://": proxy_url} if proxy_url else None
+        # httpx >= 0.28 takes a single `proxy` (the old `proxies=` mapping was
+        # removed); routing through Frieren's proxy records the probes in history.
         async with httpx.AsyncClient(
             verify=False,
             timeout=timeout,
             follow_redirects=True,
-            **({"proxies": proxies} if proxies else {}),
+            **({"proxy": proxy_url} if proxy_url else {}),
         ) as client:
             for p in active_plugins:
                 try:

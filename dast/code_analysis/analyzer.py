@@ -341,6 +341,7 @@ async def _extract_endpoints_for_chunk(
 ) -> List[DiscoveredEndpoint]:
     """Call Haiku to extract endpoints from a single file chunk."""
     from dast.ai import bedrock_client
+    from dast.ai.schemas import ENDPOINT_EXTRACTION_SCHEMA
 
     chunk_text = _build_file_chunk_text(files)
     user_prompt = f"Extract all HTTP route definitions from the following source code:\n\n{chunk_text}"
@@ -353,6 +354,8 @@ async def _extract_endpoints_for_chunk(
                 user=user_prompt,
                 model_id=bedrock_client.get_fast_model(),
                 max_tokens=2000,
+                schema=ENDPOINT_EXTRACTION_SCHEMA,
+                purpose="code_endpoints",
             ),
         )
         return _parse_endpoint_response(raw)
@@ -435,7 +438,7 @@ async def _generate_hypotheses(
                 system=_HYPOTHESIS_SYSTEM,
                 user=user_prompt,
                 model_id=bedrock_client.get_validation_model(),
-                max_tokens=2000,
+                max_tokens=2000, purpose="code_hypotheses",
             ),
         )
         hypotheses = _parse_hypothesis_response(raw_text)

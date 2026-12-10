@@ -15,6 +15,12 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+# Register the real agents NOW: the coordinator lazily imports dast.agents
+# (e.g. jwt_agent during candidate selection), and if that first import happens
+# inside a test it re-registers the real XssAgent etc. over the _Registry fakes —
+# the file then failed when run on its own, passing in the full suite only
+# because another module had already imported the package.
+import dast.agents  # noqa: F401
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.coordinator import Coordinator, _activity_log
 from dast.scanners.active_checks import CheckTarget
@@ -114,6 +120,78 @@ async def test_run_completes_within_explicit_budget():
     assert len(_activity_log) == 1
 
 
+@pytest.mark.asyncio
+async def test_run_preserves_findings_confirmed_before_timeout():
+    # Findings validated before the deadline must survive a timeout instead of
+    # being discarded (which had marked genuinely-vulnerable endpoints "safe").
+    kept = _finding(title="SQL Injection", attack_type="_preserve_test")
+
+    class _NoopAgent(VulnAgent):
+        name = "Noop"
+        attack_type = "_preserve_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    async def _fake_inner(target, client, collaborator, use_llm_planner,
+                          model_id, confidence_threshold, session_intelligence,
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
+        # Simulate: validation finalised one confirmed finding into the shared
+        # collector, then the run stalls (e.g. slow write-back) and times out.
+        collected.append(kept)
+        await asyncio.sleep(10)
+        return collected
+
+    with _Registry():
+        Coordinator.register(_NoopAgent)
+        with patch.object(Coordinator, "_run_inner", new=_fake_inner):
+            result = await Coordinator.run(_target(), MagicMock(), budget_seconds=0.05)
+
+    assert len(result) == 1
+    assert result[0].title == "SQL Injection"
+
+
+@pytest.mark.asyncio
+async def test_run_streams_fast_agent_finding_while_slow_agent_blocks():
+    # Each agent's confirmed findings are published as soon as that agent
+    # finishes, so a slow agent (e.g. time-based SQLi) blocking past the budget
+    # must not discard a fast agent's already-confirmed finding. Under the old
+    # batch gather() this returned [] because nothing was published until every
+    # agent completed.
+    fast_finding = _finding(title="Reflected XSS", attack_type="_stream_fast_test")
+
+    class _FastHitAgent(VulnAgent):
+        name = "FastHit"
+        attack_type = "_stream_fast_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [fast_finding]
+
+    class _SlowAgent(VulnAgent):
+        name = "SlowBlocker"
+        attack_type = "_stream_slow_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            await asyncio.sleep(10)
+            return []
+
+    _activity_log.clear()
+    validate_mock = AsyncMock(return_value=(True, 0.9, "confirmed by LLM"))
+    with _Registry():
+        Coordinator.register(_FastHitAgent)
+        Coordinator.register(_SlowAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(
+                return_value=(["_stream_fast_test", "_stream_slow_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
+             patch("dast.ai.red_team.validate", new=validate_mock):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=0.5)
+
+    assert len(result) == 1
+    assert result[0].title == "Reflected XSS"
+
+
 # ── early aborts ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -196,7 +274,10 @@ async def test_run_aborts_when_baseline_returns_404():
 
 
 @pytest.mark.asyncio
-async def test_run_skips_baseline_probe_when_no_params_and_no_body():
+async def test_run_runs_baseline_probe_even_without_params_or_body():
+    # The baseline runs for any scannable method, not only injectable ones: it is
+    # the only place an auth wall (401/403) or structural dead-end (404) on a
+    # no-param GET is detected. A clean 200 does not abort and does not call the LLM.
     class _AnyAgent(VulnAgent):
         name = "Any"
         attack_type = "_no_params_test"
@@ -218,7 +299,37 @@ async def test_run_skips_baseline_probe_when_no_params_and_no_body():
             client = MagicMock()
             await Coordinator.run(target, client, budget_seconds=5.0)
 
-    send_mock.assert_not_called()
+    send_mock.assert_called()  # baseline ran despite no params/body
+
+
+@pytest.mark.asyncio
+async def test_run_no_param_get_detects_auth_wall_via_baseline():
+    # Regression guard for the fixed edge: a protected no-param GET (401) must be
+    # recognized as an auth wall -> run auth_bypass only + signal needs=auth-refresh,
+    # instead of silently skipping the baseline and flooding the endpoint.
+    class _AuthBypassAgent(VulnAgent):
+        name = "AuthBypass"
+        attack_type = "auth_bypass"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    send_mock = AsyncMock(return_value=_resp(
+        status=401, text='{"message":"Missing authorization token"}'))
+    target = CheckTarget(
+        method="GET", url="https://example.com/protected",
+        headers={}, body=None, params=[],
+    )
+    with _Registry():
+        Coordinator.register(_AuthBypassAgent)
+        with patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
+             patch("dast.scanners.active_checks._send", new=send_mock):
+            out = await Coordinator.run(target, MagicMock(), use_llm_planner=False,
+                                        budget_seconds=5.0, return_outcome=True)
+
+    send_mock.assert_called()  # baseline ran despite no params
+    assert "auth-refresh" in out.needs
+    assert out.agents_ran == ["auth_bypass"]
 
 
 # ── structural-error short-circuit via session intelligence ──────────────
@@ -357,6 +468,111 @@ async def test_run_validation_exception_does_not_confirm_finding():
     assert result == []
 
 
+@pytest.mark.asyncio
+async def test_run_returns_held_finding_flagged_needs_review():
+    # When the validator holds a finding for review (AI offline/errored but
+    # pattern-plausible), it is NOT confirmed but IS returned, flagged so the
+    # runner can serialize it as unconfirmed and separate from confirmed vulns.
+    finding = _finding(bypass_validation=False, attack_type="_e2e_hold_test")
+
+    class _HitAgent(VulnAgent):
+        name = "Hit"
+        attack_type = "_e2e_hold_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [finding]
+
+    async def _hold(f, *a, **k):
+        f.needs_review = True
+        return (False, 0.8, "AI unavailable — held for review (not AI-confirmed)")
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["_e2e_hold_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
+             patch("dast.ai.red_team.validate", new=_hold):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=5.0)
+
+    assert len(result) == 1
+    assert result[0].needs_review is True
+    assert result[0].confirmed is True  # agent-level default; runner reads needs_review
+
+    # The held finding must NOT be logged as a confirmed outcome.
+    entry = _activity_log[0]
+    outcome = next(o for o in entry["outcomes"] if o["finding_title"] == "Reflected XSS")
+    assert outcome["confirmed"] is False
+
+
+# ── deterministic CSRF selection on state-changing endpoints ───────────────
+
+@pytest.mark.asyncio
+async def test_run_forces_csrf_agent_when_planner_drops_it_on_post():
+    # The fast planner model sometimes omits csrf from a state-changing endpoint
+    # (the DVWA /exec/ false negative). CSRF is a deterministic protocol property
+    # and the CsrfAgent self-gates hard, so the coordinator must run it anyway on
+    # any POST/PUT/PATCH/DELETE candidate — never leaving it to the planner.
+    ran: dict = {"csrf": False}
+
+    class _CsrfAgent(VulnAgent):
+        name = "CSRF"
+        attack_type = "csrf"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            ran["csrf"] = True
+            return []
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_CsrfAgent)
+        # Planner drops everything (returns no selected types).
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=([], "planner dropped all", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
+             patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
+            client = MagicMock()
+            target = _target(method="POST", body="{\"cmd\": \"x\"}",
+                             params=[{"name": "cmd", "location": "body", "value": "x"}])
+            await Coordinator.run(target, client, budget_seconds=5.0)
+
+    assert ran["csrf"] is True
+    assert len(_activity_log) == 1
+    assert "csrf" in _activity_log[0]["agents_selected"]
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_force_csrf_on_get_endpoint():
+    # csrf is only a candidate for state-changing methods; a GET must not run it.
+    ran: dict = {"csrf": False}
+
+    class _CsrfAgent(VulnAgent):
+        name = "CSRF"
+        attack_type = "csrf"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            ran["csrf"] = True
+            return []
+
+    class _XssAgent(VulnAgent):
+        name = "XSS"
+        attack_type = "xss"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_CsrfAgent)
+        Coordinator.register(_XssAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["xss"], "reflected", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
+             patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
+            client = MagicMock()
+            await Coordinator.run(_target(method="GET"), client, budget_seconds=5.0)
+
+    assert ran["csrf"] is False
+
+
 # ── adaptive budget ────────────────────────────────────────────────────────
 
 class TestAdaptiveBudget:
@@ -367,22 +583,430 @@ class TestAdaptiveBudget:
         host_intel.confirmed_vulns = {}
         assert Coordinator._adaptive_budget(_target(), host_intel) == 180.0
 
-    def test_all_types_ineffective_gets_45s(self):
+    def test_all_types_ineffective_deprioritized_but_not_starved(self):
+        # Host-level "ineffective" is a mild deprioritization (below the 150s
+        # normal ceiling), NOT a starve: the one endpoint actually vulnerable to a
+        # blind/time-based type inherits the host penalty, so 45s used to time out
+        # a real command injection before its SLEEP probes could confirm.
         host_intel = MagicMock()
         host_intel.effective_attack_types = set()
         host_intel.ineffective_attack_types = {"sqli"}
         host_intel.confirmed_vulns = {}
-        assert Coordinator._adaptive_budget(_target(), host_intel) == 45.0
+        assert Coordinator._adaptive_budget(_target(), host_intel) == 120.0
 
     def test_many_params_scales_and_caps_at_180s(self):
         params = [{"name": f"p{i}", "location": "query", "value": "1"} for i in range(30)]
         assert Coordinator._adaptive_budget(_target(params=params), None) == 180.0
 
-    def test_simple_get_no_intel_gets_45s(self):
+    def test_simple_get_no_intel_gets_full_budget(self):
+        # The per-endpoint budget is a CEILING, not a floor: a clean endpoint
+        # returns as soon as its agents finish, so a generous ceiling only helps
+        # endpoints that are slow to CONFIRM (the injectable ones). 45s then 75s
+        # were both too tight for time-based blind probes under load, so a real
+        # injection could be forfeited to timeout.
         target = _target(method="GET", params=[{"name": "q", "location": "query", "value": "x"}])
-        assert Coordinator._adaptive_budget(target, None) == 45.0
+        assert Coordinator._adaptive_budget(target, None) == 150.0
 
-    def test_normal_endpoint_gets_90s(self):
+    def test_normal_endpoint_gets_full_budget(self):
         params = [{"name": f"p{i}", "location": "query", "value": "1"} for i in range(5)]
         target = _target(method="POST", params=params)
-        assert Coordinator._adaptive_budget(target, None) == 90.0
+        assert Coordinator._adaptive_budget(target, None) == 150.0
+
+
+class TestEffectiveBudget:
+    def test_cloud_provider_keeps_adaptive_budget(self, monkeypatch):
+        from dast.ai import bedrock_client
+        monkeypatch.setattr(bedrock_client, "is_local_provider", lambda: False)
+        assert Coordinator._effective_budget(_target(), None) == 150.0
+
+    def test_local_provider_stretches_budget_up_to_operator_ceiling(self, monkeypatch):
+        # A local model needs far longer per call; 150s * 4 = 600s, within 900s.
+        from dast.ai import bedrock_client
+        monkeypatch.setattr(bedrock_client, "is_local_provider", lambda: True)
+        assert Coordinator._effective_budget(_target(), None, budget_ceiling=900.0) == 600.0
+
+    def test_local_provider_still_capped_by_default_ceiling(self, monkeypatch):
+        from dast.ai import bedrock_client
+        monkeypatch.setattr(bedrock_client, "is_local_provider", lambda: True)
+        assert Coordinator._effective_budget(_target(), None) == Coordinator.SCAN_BUDGET_SECONDS
+
+    def test_operator_ceiling_caps_the_adaptive_budget(self, monkeypatch):
+        # The "Scan Budget per Endpoint" setting is a hard ceiling for every scan.
+        from dast.ai import bedrock_client
+        monkeypatch.setattr(bedrock_client, "is_local_provider", lambda: False)
+        assert Coordinator._effective_budget(_target(), None, budget_ceiling=60.0) == 60.0
+
+
+# ── budget timeout keeps confirmed findings ───────────────────────────────
+
+@pytest.mark.asyncio
+async def test_budget_timeout_keeps_deterministic_findings_from_finished_agents():
+    fast_finding = _finding(bypass_validation=True, attack_type="_timeout_fast")
+
+    class _FastAgent(VulnAgent):
+        name = "Fast"
+        attack_type = "_timeout_fast"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [fast_finding]
+
+    class _SlowAgent(VulnAgent):
+        name = "Slow"
+        attack_type = "_timeout_slow"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            await asyncio.sleep(10)
+            return []
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_FastAgent)
+        Coordinator.register(_SlowAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(
+                return_value=(["_timeout_fast", "_timeout_slow"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            result = await Coordinator.run(_target(), MagicMock(), budget_seconds=0.5)
+
+    assert result == [fast_finding]
+
+
+# ── within-target replan (Phase B feedback loop) ─────────────────────────────
+
+@pytest.mark.asyncio
+async def test_replan_runs_followup_agent_after_confirmed_injection():
+    """A confirmed sqli triggers a follow-up pass that runs the implied adjacent
+    class (ssti) on the same target, even though the planner only selected sqli."""
+    sqli_finding = _finding(title="SQLi", attack_type="sqli", bypass_validation=True)
+    ssti_finding = _finding(title="SSTI", attack_type="ssti", bypass_validation=True)
+    ran = []
+
+    class _SqliAgent(VulnAgent):
+        name = "SQLi"; attack_type = "sqli"; description = ""
+        async def run(self, target, client, collaborator=None):
+            ran.append("sqli"); return [sqli_finding]
+
+    class _SstiAgent(VulnAgent):
+        name = "SSTI"; attack_type = "ssti"; description = ""
+        async def run(self, target, client, collaborator=None):
+            ran.append("ssti"); return [ssti_finding]
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_SqliAgent)
+        Coordinator.register(_SstiAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["sqli"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=5.0, replan=True)
+
+    assert "ssti" in ran, "follow-up agent should run on confirmed injection"
+    assert {f.title for f in result} == {"SQLi", "SSTI"}
+
+
+@pytest.mark.asyncio
+async def test_replan_off_by_default_skips_followup():
+    sqli_finding = _finding(title="SQLi", attack_type="sqli", bypass_validation=True)
+    ran = []
+
+    class _SqliAgent(VulnAgent):
+        name = "SQLi"; attack_type = "sqli"; description = ""
+        async def run(self, target, client, collaborator=None):
+            ran.append("sqli"); return [sqli_finding]
+
+    class _SstiAgent(VulnAgent):
+        name = "SSTI"; attack_type = "ssti"; description = ""
+        async def run(self, target, client, collaborator=None):
+            ran.append("ssti"); return []
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_SqliAgent)
+        Coordinator.register(_SstiAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["sqli"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            result = await Coordinator.run(_target(), MagicMock(), budget_seconds=5.0)  # replan defaults False
+
+    assert ran == ["sqli"], "no follow-up pass when replan is off"
+    assert {f.title for f in result} == {"SQLi"}
+
+
+# ── Phase 3: structured ScanOutcome (return_outcome=True) ──────────────────
+
+from dast.ai.coordinator import ScanOutcome, _AUTH_WALL_REASON_PREFIX  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_empty_registry_returns_scanoutcome():
+    with _Registry():  # cleared registry
+        out = await Coordinator.run(_target(), MagicMock(), return_outcome=True)
+    assert isinstance(out, ScanOutcome)
+    assert out.blockers == ["no_registry"] and out.findings == []
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_blocker_auth_endpoint():
+    class _AnyAgent(VulnAgent):
+        name = "Any"; attack_type = "_o_auth_ep"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+    with _Registry():
+        Coordinator.register(_AnyAgent)
+        out = await Coordinator.run(
+            _target(url="https://example.com/oauth/callback"), MagicMock(),
+            budget_seconds=5.0, return_outcome=True)
+    assert isinstance(out, ScanOutcome)
+    assert "auth_endpoint" in out.blockers and out.findings == []
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_blocker_all_auth_tokens():
+    class _AnyAgent(VulnAgent):
+        name = "Any"; attack_type = "_o_tok"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+    target = _target(params=[{"name": "nonce", "location": "query", "value": "abc"}])
+    with _Registry():
+        Coordinator.register(_AnyAgent)
+        out = await Coordinator.run(target, MagicMock(), budget_seconds=5.0, return_outcome=True)
+    assert "all_auth_tokens" in out.blockers
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_populated_on_success():
+    class _HitAgent(VulnAgent):
+        name = "Hit"; attack_type = "xss"; description = ""
+        async def run(self, target, client, collaborator=None):
+            self.observe("waf_bypass", payload="<x>", signal="200 reflected")
+            return [_finding(attack_type="xss", bypass_validation=True)]
+
+    plan_mock = AsyncMock(return_value=(["xss"], "selected xss", False))
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=plan_mock), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            out = await Coordinator.run(_target(), MagicMock(), budget_seconds=5.0,
+                                        return_outcome=True)
+    assert isinstance(out, ScanOutcome)
+    assert len(out.findings) == 1 and out.findings[0].attack_type == "xss"
+    assert out.agents_ran == ["xss"]
+    assert any(o.kind == "waf_bypass" for o in out.observations)
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_auth_wall_sets_needs_auth_refresh():
+    class _AuthBypassAgent(VulnAgent):
+        name = "AuthBypass"; attack_type = "auth_bypass"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    with _Registry():
+        Coordinator.register(_AuthBypassAgent)
+        with patch.object(Coordinator, "_baseline_check",
+                          new=AsyncMock(return_value=(f"{_AUTH_WALL_REASON_PREFIX} 401 login", ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            out = await Coordinator.run(_target(method="POST", body="{}"), MagicMock(),
+                                        budget_seconds=5.0, return_outcome=True)
+    assert "auth-refresh" in out.needs
+
+
+@pytest.mark.asyncio
+async def test_run_outcome_timeout_marks_budget_blocker():
+    kept = _finding(title="SQL Injection", attack_type="sqli")
+
+    class _NoopAgent(VulnAgent):
+        name = "Noop"; attack_type = "sqli"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    async def _slow_inner(target, client, collaborator, use_llm_planner,
+                          model_id, confidence_threshold, session_intelligence,
+                          probe_diff, collected, replan=False, outcome_sink=None,
+                          use_llm_validator=True):
+        collected.append(kept)
+        await asyncio.sleep(10)
+        return collected
+
+    with _Registry():
+        Coordinator.register(_NoopAgent)
+        with patch.object(Coordinator, "_run_inner", new=_slow_inner):
+            out = await Coordinator.run(_target(), MagicMock(), budget_seconds=0.05,
+                                        return_outcome=True)
+    assert isinstance(out, ScanOutcome)
+    assert "budget_timeout" in out.blockers and len(out.findings) == 1
+
+
+# ── Phase 3: targeted dispatch (only_attack_types bypasses the planner) ────
+
+@pytest.mark.asyncio
+async def test_targeted_dispatch_bypasses_planner():
+    class _XssAgent(VulnAgent):
+        name = "X"; attack_type = "xss"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    class _SqliAgent(VulnAgent):
+        name = "S"; attack_type = "sqli"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    plan_mock = AsyncMock(return_value=(["sqli"], "planner would pick sqli", False))
+    target = _target()
+    target.only_attack_types = ["xss"]
+    with _Registry():
+        Coordinator.register(_XssAgent)
+        Coordinator.register(_SqliAgent)
+        with patch.object(Coordinator, "_plan", new=plan_mock), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            out = await Coordinator.run(target, MagicMock(), budget_seconds=5.0,
+                                        return_outcome=True)
+    plan_mock.assert_not_called()                 # planner bypassed
+    assert out.agents_ran == ["xss"]              # exactly the restricted set (no sqli, no csrf)
+
+
+@pytest.mark.asyncio
+async def test_targeted_dispatch_invalid_set_falls_through_to_planner():
+    class _SqliAgent(VulnAgent):
+        name = "S"; attack_type = "sqli"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    plan_mock = AsyncMock(return_value=(["sqli"], "planner picked sqli", False))
+    target = _target()
+    target.only_attack_types = ["not_a_registered_type"]   # none registered -> fall through
+    with _Registry():
+        Coordinator.register(_SqliAgent)
+        with patch.object(Coordinator, "_plan", new=plan_mock), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            out = await Coordinator.run(target, MagicMock(), budget_seconds=5.0,
+                                        return_outcome=True)
+    plan_mock.assert_called_once()                # fell through to the planner
+    assert out.agents_ran == ["sqli"]
+
+
+# ── baseline interpreter error is a dispatch signal, not a finding ─────────
+
+@pytest.mark.asyncio
+async def test_baseline_error_signature_becomes_dispatch_signal():
+    """The original response already showing a database error is the strongest
+    injection hint. The old canary gate treated "pattern present in baseline" as
+    "no signal", so the planner skipped the injection agents on the endpoint most
+    likely to be injectable (A8). It must reach the planner as a signal + note."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    # A non-boolean numeric id classifies as numeric_id → sqli is a candidate
+    # (the value "1" would classify as boolean and only pollute prototype).
+    target = _target(params=[{"name": "id", "location": "query", "value": "12345"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="Warning: mysql_fetch_array(): SQL syntax error")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "sqli" in captured["signal"]
+    assert "sqli: no signal" not in captured["summary"]
+    assert "already contains" in captured["summary"]
+    assert "baseline error alone is not a finding" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_baseline_template_error_signature_becomes_ssti_dispatch_signal():
+    """A template-engine error already in the baseline must generate an ssti
+    dispatch signal (not rely on the arithmetic canary product 79032091)."""
+    captured = {}
+
+    async def fake_plan(target, model_id=None, session_intel_hint=None,
+                        canary_summary="", signal_attack_types=None, candidate_types=None,
+                        baseline_response="", coverage_summary=""):
+        captured["signal"] = list(signal_attack_types or [])
+        captured["summary"] = canary_summary
+        return [], "reason", False
+
+    class _DummyAgent(VulnAgent):
+        name = "Dummy"; attack_type = "dummy_test"; description = ""
+        async def run(self, target, client, collaborator=None):
+            return []
+
+    target = _target(params=[{"name": "name", "location": "query", "value": "alice"}])
+    with _Registry():
+        Coordinator.register(_DummyAgent)
+        with patch.object(Coordinator, "_plan", new=fake_plan), \
+             patch.object(Coordinator, "_fetch_canary_baseline",
+                          new=AsyncMock(return_value="jinja2.exceptions.TemplateSyntaxError: unexpected end of template")), \
+             patch.object(Coordinator, "_baseline_check", new=AsyncMock(return_value=(None, ""))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), use_llm_planner=True,
+                                  budget_seconds=5.0)
+
+    assert "ssti" in captured["signal"]
+    assert "ssti: no signal" not in captured["summary"]
+    assert "ssti" in captured["summary"]
+
+
+@pytest.mark.asyncio
+async def test_agent_flagged_review_finding_survives_judge_rejection(monkeypatch):
+    # The host-header agent emits CDN-artifact callbacks as needs_review=True
+    # (confirmed=False). When the real red-team judge rejects it, the finding
+    # must still land in the coordinator's held-for-review bucket instead of
+    # being silently dropped.
+    from dast.ai import bedrock_client
+
+    finding = _finding(
+        title="Host Header OOB Callback (possible CDN artifact)",
+        attack_type="_e2e_review_keep_test", cwe="CWE-918",
+        parameter="X-Forwarded-Host", payload="marker.oob.example",
+        confirmed=False, needs_review=True, confidence=0.3,
+    )
+
+    class _HitAgent(VulnAgent):
+        name = "Hit"
+        attack_type = "_e2e_review_keep_test"
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            return [finding]
+
+    monkeypatch.setattr(bedrock_client, "is_ai_available", lambda: True)
+    monkeypatch.setattr(bedrock_client, "invoke_json", lambda *a, **k: {
+        "judge_answers": {
+            "payload_reached_sink": True,
+            "response_context_allows_impact": False,
+            "differs_from_clean_or_safe_behavior": True,
+            "no_visible_mitigation": True,
+            "concrete_impact_evidenced": False,
+            "ambiguous_evidence": False,
+        },
+        "confirmed": False,
+        "confidence": 0.2,
+        "exploit_scenario": "",
+        "reasoning": "callback likely from the CDN edge",
+    })
+
+    _activity_log.clear()
+    with _Registry():
+        Coordinator.register(_HitAgent)
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["_e2e_review_keep_test"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            client = MagicMock()
+            result = await Coordinator.run(_target(), client, budget_seconds=5.0)
+
+    assert len(result) == 1
+    assert result[0] is finding
+    assert result[0].needs_review is True

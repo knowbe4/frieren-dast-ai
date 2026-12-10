@@ -25,10 +25,28 @@ scan.  No threshold logic lives here — the caller decides when to read.
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+
+# Minimum number of DISTINCT paths on which an attack type must produce no signal
+# before it is treated as *consistently* ineffective host-wide (used to skip it as
+# a candidate on later endpoints). A single failure — e.g. a speculative sqli probe
+# on a search field — must never blacklist the type, or a later endpoint where it
+# IS the real vulnerability gets silently skipped.
+_CONSISTENT_INEFFECTIVE_MIN_PATHS = 2
+
+# Once a type is suppressed it is never dispatched again, so it can never collect
+# the evidence that would clear the suppression — a single early streak of
+# non-injectable endpoints would blind the rest of the session. Every
+# _SUPPRESSED_RETEST_EVERY distinct endpoints on which the type was skipped, one
+# endpoint gets it back as a candidate (the normal canary-first path), capped at
+# _SUPPRESSED_RETEST_MAX re-tests per type so a truly dead type stays cheap.
+_SUPPRESSED_RETEST_EVERY = 4
+_SUPPRESSED_RETEST_MAX = 2
 
 
 # ── WAF fingerprints ──────────────────────────────────────────────────────
@@ -133,8 +151,37 @@ class HostIntel:
     # Attack types that produced at least one confirmed finding on this host
     effective_attack_types: Set[str] = field(default_factory=set)
 
-    # Attack types that consistently produced no signal
+    # Attack types that produced no signal on at least one endpoint. Kept for the
+    # scan-timeout estimator (a fully-ineffective host warrants a shorter budget).
+    # Candidate SUPPRESSION uses consistently_ineffective_types() instead, which
+    # requires failures on multiple distinct paths — see ineffective_paths.
     ineffective_attack_types: Set[str] = field(default_factory=set)
+
+    # Distinct paths on which each attack type produced no signal. Drives
+    # consistently_ineffective_types(): one non-injectable param on a single
+    # endpoint must not veto the type on the endpoint where it is the real vuln.
+    ineffective_paths: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+    # Distinct paths on which a consistently-ineffective type was SKIPPED, and how
+    # many re-tests it has been granted. Drive allow_suppressed_retest().
+    suppressed_skip_paths: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    suppressed_retests: Dict[str, int] = field(default_factory=dict)
+
+    # Param names (lowercased) each attack type was tested against without a
+    # signal. Suppression is PARAM-SCOPED: a consistently-ineffective type is
+    # still tested on an endpoint offering a param it never saw on this host
+    # (DVWA: cmdi failing on `id`/`name` must not veto it on /exec/'s `ip`).
+    ineffective_params: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+    # The owning SessionIntelligence lock (set by SessionIntelligence.get) —
+    # readers that run outside it (planner/mutator hints) acquire it.
+    _shared_lock: Optional[threading.Lock] = field(default=None, repr=False, compare=False)
 
     # Structural errors per (path, operation) — coordinator skips known-broken paths
     structural_errors: Dict[Tuple[str, str], List[str]] = field(
@@ -270,6 +317,10 @@ class HostIntel:
             self.confirmed_vulns[key].append(attack_type)
         self.effective_attack_types.add(attack_type)
         self.ineffective_attack_types.discard(attack_type)
+        self.ineffective_paths.pop(attack_type, None)
+        self.ineffective_params.pop(attack_type, None)
+        self.suppressed_skip_paths.pop(attack_type, None)
+        self.suppressed_retests.pop(attack_type, None)
         self.ts = time.time()
 
     def record_scan_result(
@@ -280,6 +331,7 @@ class HostIntel:
         operation: str = "",
         structural_error: Optional[str] = None,
         waf_signal: Optional[Tuple[str, str]] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         if structural_error:
             self.structural_errors[(path, operation)].append(structural_error)
@@ -290,7 +342,59 @@ class HostIntel:
                 self.waf_observations = self.waf_observations[-100:]
         if not found and attack_type not in self.effective_attack_types:
             self.ineffective_attack_types.add(attack_type)
+            if path:
+                self.ineffective_paths[attack_type].add(path)
+            for name in params or ():
+                if name:
+                    self.ineffective_params[attack_type].add(str(name).lower())
         self.ts = time.time()
+
+    def has_untested_params(self, attack_type: str, param_names: Iterable[str]) -> bool:
+        """True when ``param_names`` includes one ``attack_type`` was never
+        tested against on this host — suppression must not apply then."""
+        with self._shared_lock or nullcontext():
+            tested = set(self.ineffective_params.get(attack_type, ()))
+        if not tested:
+            return False  # misses recorded without param info: host-wide, as before
+        return any(str(n).lower() not in tested for n in param_names if n)
+
+    def consistently_ineffective_types(self) -> Set[str]:
+        """
+        Attack types that failed on enough DISTINCT paths to be treated as
+        host-wide ineffective for candidate selection. A single failure (e.g. a
+        speculative sqli probe on a search field that isn't SQL-backed) is
+        deliberately not enough — it must not suppress the type on a later
+        endpoint where it is the real vulnerability. Types with a confirmed
+        finding are never ineffective.
+        """
+        return {
+            attack_type
+            for attack_type, paths in self.ineffective_paths.items()
+            if attack_type not in self.effective_attack_types
+            and len(paths) >= _CONSISTENT_INEFFECTIVE_MIN_PATHS
+        }
+
+    def allow_suppressed_retest(self, attack_type: str, path: str) -> bool:
+        """
+        Called when a consistently-ineffective type is about to be skipped on
+        ``path``. Records the skip and returns True when this endpoint should
+        re-test the type instead: once per _SUPPRESSED_RETEST_EVERY distinct
+        skipped paths, at most _SUPPRESSED_RETEST_MAX times per type. A re-test
+        that fails just adds another ineffective path; one that confirms clears
+        the suppression via record_confirmed_vuln().
+        """
+        with self._shared_lock or nullcontext():
+            skipped = self.suppressed_skip_paths[attack_type]
+            if path in skipped:
+                return False  # same endpoint again — no new evidence of breadth
+            skipped.add(path)
+            granted = self.suppressed_retests.get(attack_type, 0)
+            if granted >= _SUPPRESSED_RETEST_MAX:
+                return False
+            if len(skipped) < _SUPPRESSED_RETEST_EVERY * (granted + 1):
+                return False
+            self.suppressed_retests[attack_type] = granted + 1
+            return True
 
     def record_bypass(self, attack_type: str, payload: str) -> None:
         """
@@ -368,6 +472,12 @@ class HostIntel:
         Produce a concise natural-language hint for the LLM planner.
         Covers everything accumulated across all three ingestion sources.
         """
+        # Proxy threads mutate these sets/dicts under the SessionIntelligence
+        # lock; read under the same lock or iteration can fail mid-scan.
+        with self._shared_lock or nullcontext():
+            return self._planner_hint_unlocked(path, params)
+
+    def _planner_hint_unlocked(self, path: str, params: List[dict]) -> str:
         lines: List[str] = []
 
         # App-level context from LLM synthesis
@@ -448,6 +558,10 @@ class HostIntel:
         the payoff of Gap 2 — a technique proven on one endpoint is offered to
         the mutator first on the next endpoint of the same host.
         """
+        with self._shared_lock or nullcontext():
+            return self._mutator_hint_unlocked(attack_type)
+
+    def _mutator_hint_unlocked(self, attack_type: str) -> str:
         lines: List[str] = []
         if self.waf_vendor:
             lines.append(f"WAF in use: {self.waf_vendor}")
@@ -477,12 +591,25 @@ class SessionIntelligence:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hosts: Dict[str, HostIntel] = {}
+        # Optional escalation callback, injected by the dashboard. When set, the
+        # coordinator hands a WAF-disabled attack type to it — signature
+        # (host, attack_type, host_intel) -> object — instead of silently
+        # dropping the type. Kept as a plain callable so this module never
+        # imports the dashboard/FastAPI layer (one-directional coupling).
+        self.escalation_sink: Optional[Callable[[str, str, object], object]] = None
 
     def get(self, host: str) -> HostIntel:
         with self._lock:
             if host not in self._hosts:
-                self._hosts[host] = HostIntel(host=host)
+                self._hosts[host] = HostIntel(host=host, _shared_lock=self._lock)
             return self._hosts[host]
+
+    def peek(self, host: str) -> Optional[HostIntel]:
+        """Return the intel for a host, or None — without creating an empty
+        entry. For read-only consumers (e.g. the copilot context brief) that must
+        not pollute the store with hosts they merely inspected."""
+        with self._lock:
+            return self._hosts.get(host)
 
     # ── Passive ingestion (called from session_store._bg_analyse) ─────────
 
@@ -546,11 +673,13 @@ class SessionIntelligence:
         auth_headers: Optional[Dict[str, str]] = None,
         rate_limited: bool = False,
         bypass_payload: Optional[str] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         intel = self.get(host)
         with self._lock:
             intel.record_scan_result(
-                attack_type, found, path, operation, structural_error, waf_signal
+                attack_type, found, path, operation, structural_error, waf_signal,
+                params=params,
             )
             if found and confirmed_param:
                 intel.record_confirmed_vuln(path, confirmed_param, attack_type)
@@ -560,11 +689,6 @@ class SessionIntelligence:
                 intel.record_rate_limit()
             if bypass_payload:
                 intel.record_bypass(attack_type, bypass_payload)
-
-    def record_graphql_endpoint(self, host: str, endpoint_path: str) -> None:
-        intel = self.get(host)
-        with self._lock:
-            intel.graphql_endpoints.add(endpoint_path)
 
     def all_hosts(self) -> List[str]:
         with self._lock:

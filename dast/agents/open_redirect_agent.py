@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING, List, Optional
 
 from dast.ai.agent_base import AgentFinding, VulnAgent
+from dast.ai.canaries import OPEN_REDIRECT_CANARY_HOST, is_redirect_to_canary
 from dast.ai.coordinator import Coordinator
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _inject_query, _send
@@ -37,7 +38,7 @@ _REDIRECT_CANARIES = [
     "https://dast-redirect-canary.invalid%2F@legit.example.com",
 ]
 
-_CANARY_HOST = "dast-redirect-canary.invalid"
+_CANARY_HOST = OPEN_REDIRECT_CANARY_HOST
 
 # Param name patterns that commonly carry redirect destinations
 _REDIRECT_PARAM_RE = re.compile(
@@ -46,33 +47,19 @@ _REDIRECT_PARAM_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Header and body evidence patterns
-_LOCATION_RE = re.compile(r"dast-redirect-canary\.invalid", re.IGNORECASE)
+# Body evidence pattern (the Location header is checked with is_redirect_to_canary)
 _META_REFRESH_RE = re.compile(
     r'<meta[^>]+http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*url=["\']?([^"\'>\s]+)',
     re.IGNORECASE,
 )
 
 
-def _is_redirect_to_canary(resp: "httpx.Response") -> bool:
-    """Return True if the response redirects to our canary host."""
-    location = resp.headers.get("location", "")
-    if _LOCATION_RE.search(location):
-        return True
-    refresh = resp.headers.get("refresh", "")
-    if _LOCATION_RE.search(refresh):
-        return True
-    # Check final URL after redirect following (httpx stores in resp.url)
-    final_url = str(getattr(resp, "url", ""))
-    if _CANARY_HOST in final_url:
-        return True
-    return False
 
-
-def _meta_refresh_to_canary(body: str) -> bool:
-    """Return True if the HTML body has a meta-refresh pointing to our canary."""
+def _meta_refresh_to_canary(body: str, base_url: str = "") -> bool:
+    """Return True if the HTML body has a meta-refresh that navigates to our canary
+    host (not one that merely carries it in a same-site query string)."""
     for match in _META_REFRESH_RE.finditer(body[:4000]):
-        if _CANARY_HOST in match.group(1):
+        if is_redirect_to_canary(match.group(1), base_url):
             return True
     return False
 
@@ -88,6 +75,40 @@ def _redirect_params(target: "CheckTarget") -> list[dict]:
             if p not in params:
                 params.append(p)
     return params
+
+
+def _allowlist_bypass_canaries(value: str) -> List[str]:
+    """Canary URLs that keep the request's existing (allowed) URL verbatim.
+
+    A common SSRF/open-redirect guard is ``allowed = url.includes(prefix)``
+    (Juice Shop's ``/redirect`` does exactly this). The way through is to put
+    the allowed URL INSIDE the attacker URL:
+
+        https://dast-redirect-canary.invalid/?https://github.com/juice-shop/juice-shop
+
+    The string still contains the allowlisted value (guard passes) but the
+    browser navigates to our canary. The canary is derived from the param's
+    own current value, so it only fires where a real allowlist is in play.
+    """
+    v = (value or "").strip()
+    if not v or not (v.startswith(("http://", "https://", "/"))):
+        return []
+    out = [
+        f"https://{_CANARY_HOST}/?{v}",
+        f"//{_CANARY_HOST}/?{v}",
+        f"https://{_CANARY_HOST}/{v.lstrip('/')}",
+    ]
+    if v.startswith("/"):
+        # Common ``?return=/path`` allowlist: protocol-relative and absolute
+        # forms that still contain the allowed path verbatim.
+        out += [
+            f"//{_CANARY_HOST}{v}",
+            f"https://{_CANARY_HOST}{v}",
+        ]
+    else:
+        # Allowed absolute URL embedded as the canary's path/query.
+        out.append(f"https://{_CANARY_HOST}/%3F{v}")
+    return list(dict.fromkeys(out))
 
 
 class OpenRedirectAgent(VulnAgent):
@@ -140,7 +161,10 @@ class OpenRedirectAgent(VulnAgent):
             if not param_name:
                 continue
 
-            for canary in _REDIRECT_CANARIES:
+            for canary in (
+                _REDIRECT_CANARIES
+                + _allowlist_bypass_canaries(str(param.get("value", "")))
+            ):
                 probe_key = f"{param_name}:{canary}"
                 if probe_key in tested:
                     continue
@@ -169,13 +193,13 @@ class OpenRedirectAgent(VulnAgent):
 
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location", "")
-                    if _LOCATION_RE.search(location):
+                    if is_redirect_to_canary(location, probe_url):
                         confirmed = True
                         evidence_detail = f"Location: {location}"
 
                 if not confirmed and resp.status_code == 200:
                     body_text = resp.text[:4000]
-                    if _meta_refresh_to_canary(body_text):
+                    if _meta_refresh_to_canary(body_text, probe_url):
                         confirmed = True
                         evidence_detail = "meta-refresh to canary host in response body"
 

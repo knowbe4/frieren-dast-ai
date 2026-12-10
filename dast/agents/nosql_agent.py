@@ -30,16 +30,60 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_NOSQL_ERROR_RE = re.compile(
-    r"(\$where|operator.*not.*allowed|cast.*failed|bson.*error|"
-    r"MongoError|BSONTypeError|CastError|ValidationError.*path|"
+# Unambiguous Mongo/NoSQL engine errors — safe for deterministic confirmation
+# (bypass_validation=True) when absent from the clean baseline.
+_DETERMINISTIC_NOSQL_ERROR_RE = re.compile(
+    r"(\$where|operator.*not.*allowed|bson.*error|"
+    r"MongoError|BSONTypeError|"
     r"Cannot use.*\$.*operator|unknown operator|"
     r"E11000|OperationFailure|WriteConflict|"
-    r"unexpected token|SyntaxError.*javascript)",
+    r"SyntaxError.*javascript)",
+    re.I,
+)
+
+# Softer errors that can come from safe schema validation (Mongoose CastError /
+# ValidationError rejecting an injected object) or ordinary JSON.parse() errors
+# ("Unexpected token"). Still surfaced as candidates, but MUST go through the
+# Red Team validator rather than auto-confirming.
+_SOFT_NOSQL_ERROR_RE = re.compile(
+    r"(cast.*failed|CastError|ValidationError.*path|unexpected token)",
+    re.I,
+)
+
+_NOSQL_ERROR_RE = re.compile(
+    _DETERMINISTIC_NOSQL_ERROR_RE.pattern + "|" + _SOFT_NOSQL_ERROR_RE.pattern,
     re.I,
 )
 
 _JSON_ARRAY_RE = re.compile(r'^\s*\[')
+
+# Explicit database write-result fields that report how many documents an
+# update/delete matched or modified. A scalar filter touches one document; an
+# injected operator object touches many — a deterministic operator-injection
+# oracle (Juice Shop's ``PATCH /rest/products/reviews`` returns
+# ``{"modified": 29, ...}``). Generic keys like single-letter ``n`` or
+# arbitrary list fields are deliberately excluded to avoid false positives on
+# unrelated counters/pagination.
+_AFFECTED_COUNT_KEYS = (
+    "modified", "nModified", "modifiedCount", "deletedCount",
+    "matchedCount", "insertedCount", "upsertedCount",
+)
+
+
+def _affected_count(body: str) -> Optional[int]:
+    """Extract the number of documents a write operation affected, if present."""
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _AFFECTED_COUNT_KEYS:
+        val = data.get(key)
+        if isinstance(val, bool) or not isinstance(val, int):
+            continue
+        return val
+    return None
 
 
 def _response_item_count(body: str) -> int:
@@ -83,53 +127,83 @@ class NosqlAgent(VulnAgent):
         baseline_resp = await _send(client, target.method, target.url, target.headers, target.body)
         if not baseline_resp:
             return []
-        baseline_body = baseline_resp.text[:8000]
-        baseline_count = _response_item_count(baseline_body)
-        baseline_len = len(baseline_body)
+        baseline_full = baseline_resp.text
+        baseline_count = _response_item_count(baseline_full)
+        baseline_affected = _affected_count(baseline_full)
+        # Measured on the full body: _check_response compares len(resp.text)
+        # untruncated, so a truncated baseline makes any big page look "grown".
+        baseline_len = len(baseline_full)
+        # Error signatures are only evidence about THIS parameter when the
+        # unmodified request does not already produce one (a page can contain
+        # "MongoError" in a changelog/help snippet for every input).
+        baseline_has_error = bool(_NOSQL_ERROR_RE.search(baseline_full))
 
         operator_payloads = get_payloads("nosql", "mongodb_operator") or []
-        where_payloads = get_payloads("nosql", "where_injection") or []
+        # 4-A: the old group name "where_injection" never existed in nosql.yaml —
+        # the agent silently fell back to 3 hardcoded strings. The real JS-injection
+        # group is mongodb_js_injection. (elasticsearch/redis_crlf groups remain
+        # unwired pending tech-stack hints — see payload_filter.)
+        where_payloads = get_payloads("nosql", "mongodb_js_injection") or []
 
         for param in params[:6]:
             param_name = param.get("name", "")
             if not param_name:
                 continue
 
-            # Phase 1: Operator injection (JSON body)
-            is_json_body = target.body and target.body.strip().startswith(("{", "["))
+            # Phase 1: Operator injection (JSON body). $where payloads are JSON
+            # objects too — a scalar field replaced by an operator object is the
+            # same injection primitive whether the operator is $ne or $where.
+            is_json_body = bool(target.body and target.body.strip().startswith(("{", "[")))
             if is_json_body:
-                for payload in operator_payloads[:8]:
-                    payload_str = str(payload)
-                    if payload_str.startswith("{"):
-                        finding = await self._probe_json_body(
-                            target, client, param_name, payload_str,
-                            baseline_count, baseline_len,
-                        )
-                        if finding:
-                            findings.append(finding)
-                            return findings
-
-            # Phase 2: Query string operator injection ([$gt]= notation)
-            for payload in operator_payloads:
-                payload_str = str(payload)
-                if payload_str.startswith("["):
-                    injected_param = f"{param_name}{payload_str}"
-                    url = _inject_query(target.url, injected_param, "")
-                    finding = await self._probe_query(
-                        target, client, url, param_name, payload_str,
+                body_payloads = [str(p) for p in operator_payloads[:8]]
+                body_payloads += [str(p) for p in where_payloads[:4]]
+                for payload_str in body_payloads:
+                    if not payload_str.startswith("{"):
+                        continue
+                    finding = await self._probe_json_body(
+                        target, client, param_name, payload_str,
                         baseline_count, baseline_len,
+                        baseline_affected=baseline_affected,
+                        baseline_has_error=baseline_has_error,
                     )
                     if finding:
                         findings.append(finding)
                         return findings
 
-            # Phase 3: $where JavaScript injection
+            # Phase 2: Query string operator injection (param[$op]=value).
+            # The yaml entries are ``[$ne]=null`` (name suffix + value); the old
+            # code used the whole string as the parameter NAME and sent an empty
+            # value, so the server saw a parameter literally called "q[$ne]=" and
+            # the operator never reached the query parser. Split on the first "="
+            # and skip the multi-parameter ``&`` variants.
+            for payload in operator_payloads:
+                payload_str = str(payload)
+                if not payload_str.startswith("[") or "&" in payload_str:
+                    continue
+                suffix, _, value = payload_str.partition("=")
+                injected_param = f"{param_name}{suffix}"
+                url = _inject_query(target.url, injected_param, value)
+                finding = await self._probe_query(
+                    target, client, url, param_name, payload_str,
+                    baseline_count, baseline_len,
+                    baseline_affected=baseline_affected,
+                    baseline_has_error=baseline_has_error,
+                    is_operator_payload=True,
+                )
+                if finding:
+                    findings.append(finding)
+                    return findings
+
+            # Phase 3: $where JavaScript injection via query string.
             for payload in (where_payloads or ['this.a==this.a', '1==1', 'function(){return true}']):
                 payload_str = str(payload)
                 url = _inject_query(target.url, param_name, payload_str)
                 finding = await self._probe_query(
                     target, client, url, param_name, payload_str,
                     baseline_count, baseline_len,
+                    baseline_affected=baseline_affected,
+                    baseline_has_error=baseline_has_error,
+                    is_operator_payload=False,
                 )
                 if finding:
                     findings.append(finding)
@@ -140,6 +214,8 @@ class NosqlAgent(VulnAgent):
     async def _probe_json_body(
         self, target: "CheckTarget", client: "httpx.AsyncClient",
         param_name: str, payload: str, baseline_count: int, baseline_len: int,
+        baseline_affected: Optional[int] = None,
+        baseline_has_error: bool = False,
     ) -> Optional[AgentFinding]:
         try:
             body_dict = json.loads(target.body)
@@ -158,28 +234,90 @@ class NosqlAgent(VulnAgent):
         if not resp:
             return None
 
-        return self._check_response(resp, target, param_name, payload, baseline_count, baseline_len)
+        return self._check_response(
+            resp, target, param_name, payload, baseline_count, baseline_len,
+            baseline_affected=baseline_affected,
+            baseline_has_error=baseline_has_error,
+            is_operator_payload=True,
+        )
 
     async def _probe_query(
         self, target: "CheckTarget", client: "httpx.AsyncClient",
         url: str, param_name: str, payload: str,
         baseline_count: int, baseline_len: int,
+        baseline_affected: Optional[int] = None,
+        baseline_has_error: bool = False,
+        is_operator_payload: bool = False,
     ) -> Optional[AgentFinding]:
         resp = await _send(client, target.method, url, target.headers, target.body, payload=payload)
         if not resp:
             return None
 
-        return self._check_response(resp, target, param_name, payload, baseline_count, baseline_len)
+        return self._check_response(
+            resp, target, param_name, payload, baseline_count, baseline_len,
+            baseline_affected=baseline_affected,
+            baseline_has_error=baseline_has_error,
+            is_operator_payload=is_operator_payload,
+        )
 
     def _check_response(
         self, resp: "httpx.Response", target: "CheckTarget",
         param_name: str, payload: str, baseline_count: int, baseline_len: int,
+        baseline_affected: Optional[int] = None,
+        baseline_has_error: bool = False,
+        is_operator_payload: bool = False,
     ) -> Optional[AgentFinding]:
-        body = resp.text[:8000]
+        full = resp.text
+        body = full[:8000]
 
-        # Check for NoSQL error disclosure
-        error_match = _NOSQL_ERROR_RE.search(body)
-        if error_match:
+        # Deterministic oracle: replacing a scalar filter with an operator object
+        # makes a single-document write affect many documents. Baseline scalar id
+        # -> {"modified": 1}; operator id -> {"modified": 29}. The ONLY change is
+        # the value type, so this cannot be page churn. Gated strictly to
+        # operator payloads so unrelated query probes cannot trigger it.
+        resp_affected = _affected_count(full) if is_operator_payload else None
+        if (
+            baseline_affected is not None
+            and resp_affected is not None
+            and resp_affected > baseline_affected
+            and resp_affected > 1
+            and not baseline_has_error
+        ):
+            raw_req, raw_resp = _fmt_http_pair(resp)
+            log_event("agent", "finding",
+                      f"NoSQL operator affected {resp_affected} documents on {param_name}",
+                      url=target.url, finding="NoSQL operator injection", source="agent")
+            return AgentFinding(
+                title="NoSQL Injection — Operator Injection",
+                severity="critical",
+                cwe="CWE-943",
+                attack_type="nosql",
+                evidence=(
+                    f"Parameter '{param_name}' is interpolated into a NoSQL query as an "
+                    f"object: operator payload '{payload}' affected {resp_affected} "
+                    f"documents, while the original scalar value affected "
+                    f"{baseline_affected}. The operator changed the query predicate "
+                    f"itself (multi-document write), not just the supplied value.\n\n"
+                    f"Request:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
+                ),
+                confirmed=True,
+                payload=payload,
+                parameter=param_name,
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
+            )
+
+        # Check for NoSQL error disclosure — only when the clean baseline does
+        # not already carry the same signature (baseline attribution). Only
+        # unambiguous engine errors bypass validation; soft errors such as
+        # Mongoose CastError (schema rejecting an operator) or generic
+        # JSON.parse "Unexpected token" must go through the red-team validator.
+        det_error_match = _DETERMINISTIC_NOSQL_ERROR_RE.search(body)
+        error_match = det_error_match or _SOFT_NOSQL_ERROR_RE.search(body)
+        if error_match and not baseline_has_error:
             raw_req, raw_resp = _fmt_http_pair(resp)
             log_event("agent", "finding",
                       f"NoSQL error: {param_name} on {target.url}",
@@ -191,8 +329,9 @@ class NosqlAgent(VulnAgent):
                 attack_type="nosql",
                 evidence=(
                     f"Parameter '{param_name}' with payload '{payload}' triggered a "
-                    f"NoSQL/MongoDB error: '{error_match.group(0)}'. "
-                    f"This confirms the parameter is interpolated into a NoSQL query.\n\n"
+                    f"NoSQL/MongoDB error: '{error_match.group(0)}'. The unmodified "
+                    f"request does not produce this signature, so the payload reached "
+                    f"the query interpreter.\n\n"
                     f"Request:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
                 ),
                 confirmed=True,
@@ -200,13 +339,14 @@ class NosqlAgent(VulnAgent):
                 parameter=param_name,
                 url=target.url,
                 request_method=target.method,
+                bypass_validation=bool(det_error_match),
                 raw_request=raw_req,
                 raw_response=raw_resp[:2000],
             )
 
         # Check for response diff (more results = bypassed filter)
-        resp_count = _response_item_count(body)
-        resp_len = len(body)
+        resp_count = _response_item_count(full)
+        resp_len = len(full)
         if baseline_count >= 0 and resp_count > baseline_count and resp_count > 1:
             raw_req, raw_resp = _fmt_http_pair(resp)
             log_event("agent", "finding",
@@ -233,7 +373,9 @@ class NosqlAgent(VulnAgent):
                 raw_response=raw_resp[:2000],
             )
 
-        # Significant response length change (>50% larger) can indicate bypass
+        # Significant response length change (>50% larger) can indicate bypass.
+        # Kept NON-deterministic on purpose: a generic growth heuristic alone is
+        # not proof, so it still goes through the LLM validator when available.
         if baseline_len > 100 and resp_len > baseline_len * 1.5 and resp.status_code == 200:
             raw_req, raw_resp = _fmt_http_pair(resp)
             return AgentFinding(

@@ -22,20 +22,33 @@ Checks implemented:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
+import socket
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 import httpx
 
+from dast.scanners import noise_governor
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from dast.discovery.models import DiscoveryContext
 
 logger = get_logger(__name__)
+
+# Agent currently executing in this task's context. ``_send`` increments its
+# ``probe_count`` so the coordinator can tell "this agent actually probed and
+# found nothing" from "this agent self-gated on an inapplicable endpoint and
+# never sent a request". Only the former may be recorded as host-wide
+# ineffectiveness; the latter is no evidence at all (a self-gated open-redirect
+# agent on a JSON search API must not veto open_redirect on /redirect).
+_CURRENT_AGENT: "ContextVar[Optional[object]]" = ContextVar("dast_current_agent", default=None)
 
 
 @dataclass
@@ -84,6 +97,31 @@ class CheckTarget:
     host_intel: Optional[object] = None  # HostIntel from SessionIntelligence — read-only for agents
     probe_diff_hint: str = ""    # per-param injection-context hypotheses from the probe-diff pass
     param_mining_hint: str = ""  # hidden parameters discovered by the automatic param-mining pass
+    focus_attack_types: List[str] = None  # caller-requested attack types to guarantee (additive)
+    only_attack_types: List[str] = None   # caller RESTRICTS to exactly these agents (bypasses the
+                                          # LLM planner); None/empty = normal planner selection
+    # Side-channel OUT: the coordinator records here which attack types it actually
+    # evaluated on this endpoint (canary-probed candidates + dispatched agents), so the
+    # scan worker can persist per-dimension coverage onto the ProxyEntry. Not an input.
+    attempted_attack_types: List[str] = None
+    # Proxy listener this scan's traffic flows through. XssAgent needs it to drive
+    # the confirmation browser through the same MITM proxy (and therefore the same
+    # captured session); a hardcoded 8080 breaks every non-default listener.
+    proxy_port: int = 8080
+    # Lowercase cookie name -> observed SameSite attribute ("strict"|"lax"|"none")
+    # captured from earlier Set-Cookie headers in the session jar. Lets CsrfAgent
+    # know when the session cookie set at /login already enforces SameSite even
+    # though the POST response does not re-emit Set-Cookie.
+    cookie_samesite: Optional[Dict[str, str]] = None
+    # A form CSRF token that may rotate per request. Set by the
+    # adapter: {"param", "location", "source_url"}; probe_common keeps the
+    # runtime state ("state": unknown|rotating|static, "token") in it.
+    csrf_form: Optional[Dict[str, str]] = None
+
+    @property
+    def path(self) -> str:
+        """Request path component of ``url`` (agents log/dedup by endpoint)."""
+        return urlparse(self.url).path or "/"
 
 
 # ── request/response capture ───────────────────────────────────────────────
@@ -112,12 +150,227 @@ def _fmt_http_pair(resp: httpx.Response, max_body: int = 4000) -> tuple[str, str
 
 # ── httpx client factory ───────────────────────────────────────────────────
 
+# ── Anti-self-targeting guard ──────────────────────────────────────────────
+# Prevent active probes (or 3xx redirects followed by a client) from ever
+# hitting Frieren's own dashboard API or proxy listener ports on this machine.
+# Legitimate local targets on other ports (e.g. Juice Shop :3000, DVWA :8081,
+# VAmPI :5001) remain completely unaffected: the block is port-scoped.
+#
+# Hosts are normalised (case, trailing dot, brackets, IPv4-mapped IPv6, legacy
+# integer/hex/short IPv4 spellings) and names are resolved, so ``localhost.``,
+# ``[::ffff:127.0.0.1]``, ``2130706433`` or a DNS name pointing at 127.0.0.1 /
+# this host's own LAN IP (dashboard bound to 0.0.0.0) cannot slip through.
+# Resolution only happens when the port is reserved, results are cached, and a
+# resolution failure fails OPEN (an unresolvable name cannot reach a local
+# socket, and failing closed would break scans on flaky DNS).
+_RESERVED_LOCAL_PORTS: set[int] = set()
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_LEGACY_IPV4_CHARS = frozenset("0123456789abcdefx.")
+_RESOLVE_TTL_S = 300.0
+_RESOLVE_CACHE_MAX = 1024
+_resolve_cache: Dict[str, "tuple[float, frozenset[str]]"] = {}
+_local_ips_cache: "Optional[frozenset[str]]" = None
+
+
+class _SelfTargetingBlockedError(RuntimeError):
+    """Raised by the httpx request hook when a request targets Frieren's own local ports."""
+
+
+def register_local_reserved_ports(*ports: Optional[int]) -> None:
+    """Register local listener ports (dashboard, proxy) that probes must never target."""
+    for port in ports:
+        if port is not None and int(port) > 0:
+            _RESERVED_LOCAL_PORTS.add(int(port))
+
+
+def reset_local_reserved_ports() -> None:
+    """Clear registered reserved ports and resolution caches (tests)."""
+    global _local_ips_cache
+    _RESERVED_LOCAL_PORTS.clear()
+    _resolve_cache.clear()
+    _local_ips_cache = None
+
+
+def _normalise_host(hostname: str) -> str:
+    return (hostname or "").strip().lower().strip("[]").rstrip(".")
+
+
+def _parse_ip(host: str) -> "Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]":
+    """Parse ``host`` as an IP literal, unwrapping IPv4-mapped IPv6 and accepting
+    the legacy IPv4 spellings the OS resolver honours (``2130706433``,
+    ``0x7f000001``, ``127.1``, ``0177.0.0.1``)."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        if not host or not set(host) <= _LEGACY_IPV4_CHARS:
+            return None
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _discover_local_interface_ips() -> "set[str]":
+    """Best-effort addresses of this host's outbound interfaces. A connected UDP
+    socket sends no packet and needs no DNS; it just reports the routed source IP."""
+    ips: "set[str]" = set()
+    for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe, 9))
+                ips.add(sock.getsockname()[0])
+        except OSError:
+            continue
+    return ips
+
+
+def _local_interface_ips() -> "frozenset[str]":
+    global _local_ips_cache
+    if _local_ips_cache is None:
+        normalised = set()
+        for raw in _discover_local_interface_ips():
+            ip = _parse_ip(raw)
+            if ip is not None:
+                normalised.add(str(ip))
+        _local_ips_cache = frozenset(normalised)
+    return _local_ips_cache
+
+
+def _is_local_ip(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    return ip.is_loopback or ip.is_unspecified or str(ip) in _local_interface_ips()
+
+
+def _cached_resolution(host: str) -> "Optional[frozenset[str]]":
+    hit = _resolve_cache.get(host)
+    if hit is not None and time.monotonic() - hit[0] < _RESOLVE_TTL_S:
+        return hit[1]
+    return None
+
+
+def _resolve_host_ips(host: str) -> "frozenset[str]":
+    """Resolve ``host`` (cached). Fails open: errors yield an empty set."""
+    cached = _cached_resolution(host)
+    if cached is not None:
+        return cached
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        ips = frozenset(str(info[4][0]) for info in infos)
+    except (OSError, UnicodeError, ValueError):
+        ips = frozenset()
+    if len(_resolve_cache) >= _RESOLVE_CACHE_MAX:
+        _resolve_cache.clear()
+    _resolve_cache[host] = (time.monotonic(), ips)
+    return ips
+
+
+def _reserved_target_host(url: str) -> Optional[str]:
+    """Normalised host of ``url`` when it targets a reserved port, else None."""
+    if not _RESERVED_LOCAL_PORTS or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    if port not in _RESERVED_LOCAL_PORTS:
+        return None
+    return _normalise_host(parsed.hostname or "")
+
+
+def _needs_dns(host: str) -> bool:
+    return bool(host) and host not in _LOOPBACK_NAMES and not host.endswith(".localhost") \
+        and _parse_ip(host) is None
+
+
+def is_self_targeting_url(url: str) -> bool:
+    """True when ``url`` points to this machine on one of Frieren's reserved local ports."""
+    host = _reserved_target_host(url)
+    if not host:
+        return False
+    if host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return True
+    ip = _parse_ip(host)
+    if ip is not None:
+        return _is_local_ip(ip)
+    for raw in _resolve_host_ips(host):
+        resolved = _parse_ip(raw)
+        if resolved is not None and _is_local_ip(resolved):
+            return True
+    return False
+
+
+async def is_self_targeting_url_async(url: str) -> bool:
+    """Event-loop-safe :func:`is_self_targeting_url`: an uncached DNS lookup for a
+    reserved-port URL runs in a worker thread instead of blocking the loop."""
+    host = _reserved_target_host(url)
+    if host and _needs_dns(host) and _cached_resolution(host) is None:
+        await asyncio.to_thread(_resolve_host_ips, host)
+    return is_self_targeting_url(url)
+
+
+# Relay guard for the intercepting proxy. A client that is not on loopback must
+# never be relayed into this machine: stricter than the probe guard above, so
+# loopback and the any-address are refused on EVERY port, this host's interface
+# addresses on Frieren's ports, and resolution is fresh and fails CLOSED.
+_RELAY_RESOLVE_TIMEOUT_S = 5.0
+
+
+def is_relay_blocked_ip(ip_text: str, port: int, extra_ports: "tuple[int, ...]" = ()) -> bool:
+    """True when the proxy must not connect to ``ip_text:port`` for a non-loopback
+    client. An address that does not parse is refused."""
+    ip = _parse_ip(_normalise_host(ip_text))
+    if ip is None or ip.is_loopback or ip.is_unspecified:
+        return True
+    return (port in _RESERVED_LOCAL_PORTS or port in extra_ports) and str(ip) in _local_interface_ips()
+
+
+async def relay_destination_verdict(
+    host: str, port: int, extra_ports: "tuple[int, ...]" = (),
+) -> Optional[str]:
+    """Check a proxy destination for a non-loopback client. Returns ``"local"``
+    when it resolves to an address :func:`is_relay_blocked_ip` refuses,
+    ``"unresolved"`` when resolution fails or times out, None when allowed.
+    Uncached on purpose: a cached answer widens the DNS-rebinding window."""
+    host = _normalise_host(host)
+    if not host or host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return "local"
+    if _parse_ip(host) is not None:
+        return "local" if is_relay_blocked_ip(host, port, extra_ports) else None
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, None, proto=socket.IPPROTO_TCP),
+            timeout=_RELAY_RESOLVE_TIMEOUT_S,
+        )
+    except (asyncio.TimeoutError, OSError, UnicodeError, ValueError):
+        return "unresolved"
+    ips = {str(info[4][0]) for info in infos}
+    if not ips:
+        return "unresolved"
+    if any(is_relay_blocked_ip(ip, port, extra_ports) for ip in ips):
+        return "local"
+    return None
+
+
+async def _guard_self_targeting_request(request: httpx.Request) -> None:
+    """httpx request hook: blocks direct or redirected requests to Frieren's own ports."""
+    if await is_self_targeting_url_async(str(request.url)):
+        raise _SelfTargetingBlockedError(
+            f"Blocked self-targeting request to reserved local port: {request.url}"
+        )
+
+
 def _client(proxy_url: Optional[str] = None, timeout: float = 10.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
         timeout=httpx.Timeout(timeout),
         verify=False,
         proxy=proxy_url or None,
+        event_hooks={"request": [_guard_self_targeting_request]},
     )
 
 
@@ -129,6 +382,26 @@ def _inject_query(url: str, param: str, value: str) -> str:
     qs[param] = [value]
     new_query = urlencode(qs, doseq=True)
     return urlunparse(parsed._replace(query=new_query))
+
+
+def _inject_path(url: str, path_index: int, value: str) -> str:
+    """Replace the path segment at ``path_index`` with ``value`` (percent-encoded).
+
+    REST APIs carry identifiers in the path (``/users/v1/{username}``); the
+    injection agents can only fuzz what lands in ``target.params``, so a path
+    segment is exposed as an injectable surface with ``location == "path"`` and a
+    ``path_index``. ``path_index`` is 0-based over the NON-EMPTY path components
+    (the same enumeration the CheckTarget adapter uses), so leading/trailing
+    slashes are preserved. The payload is percent-encoded so quotes/spaces/slashes
+    travel intact in the path and are decoded server-side before reaching the
+    vulnerable sink. Out-of-range indices leave the URL unchanged."""
+    parsed = urlparse(url)
+    raw_segments = parsed.path.split("/")
+    non_empty_positions = [i for i, seg in enumerate(raw_segments) if seg]
+    if path_index < 0 or path_index >= len(non_empty_positions):
+        return url
+    raw_segments[non_empty_positions[path_index]] = quote(value, safe="")
+    return urlunparse(parsed._replace(path="/".join(raw_segments)))
 
 
 def _inject_multipart(raw_body: bytes, param: str, value: str) -> bytes:
@@ -252,8 +525,8 @@ def _inject_body(body: str, param: str, value: str, content_type: str,
                     else:
                         data[param] = value
                 return json.dumps(data)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("failed to inject payload into JSON body; falling back to form-urlencoded", error=str(exc))
     # form-urlencoded fallback
     pairs = {}
     for part in body.split("&"):
@@ -262,6 +535,57 @@ def _inject_body(body: str, param: str, value: str, content_type: str,
             pairs[k] = v
     pairs[param] = value
     return "&".join(f"{k}={v}" for k, v in pairs.items())
+
+
+def _inject_header(headers: Dict[str, str], name: str, value: str) -> Dict[str, str]:
+    """
+    Return a copy of ``headers`` with header ``name`` set to ``value``.
+
+    Header injection point: many apps trust request headers (User-Agent, Referer,
+    X-Forwarded-For, ...) and pass them unsanitised into SQL, templates, logs or
+    the response. Replacing the header value with a payload turns it into a
+    first-class fuzzable entrypoint. Matching is case-insensitive so the existing
+    header (whatever its original casing) is overwritten rather than duplicated.
+    """
+    new_headers = {key: val for key, val in headers.items() if key.lower() != name.lower()}
+    new_headers[name] = value
+    return new_headers
+
+
+def _inject_cookie(headers: Dict[str, str], name: str, value: str) -> Dict[str, str]:
+    """
+    Return a copy of ``headers`` with cookie ``name`` in the Cookie header set to
+    ``value``, preserving every other cookie.
+
+    Cookie values are a classic injection entrypoint (SQLi/XSS via a tracking or
+    preference cookie). Only the target cookie's value is replaced; the rest of
+    the jar is left intact so the session/auth cookies keep working.
+    """
+    cookie_header = ""
+    other_headers: Dict[str, str] = {}
+    for key, val in headers.items():
+        if key.lower() == "cookie":
+            cookie_header = val
+        else:
+            other_headers[key] = val
+
+    pairs: List[tuple[str, str]] = []
+    replaced = False
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        cookie_name, _, cookie_value = part.partition("=")
+        if cookie_name.strip() == name:
+            pairs.append((name, value))
+            replaced = True
+        else:
+            pairs.append((cookie_name.strip(), cookie_value))
+    if not replaced:
+        pairs.append((name, value))
+
+    other_headers["Cookie"] = "; ".join(f"{cookie_name}={cookie_value}" for cookie_name, cookie_value in pairs)
+    return other_headers
 
 
 def prepend_import_payloads(
@@ -357,17 +681,39 @@ async def _record_success(hostname: str) -> None:
 # wasting the whole scan budget. We track consecutive connection failures per host
 # and, once the threshold is hit, short-circuit all further probes to that host.
 _HOST_FAILURE_STATE: Dict[str, int] = {}   # hostname -> consecutive connection-failure count
-_HOST_DEAD: set = set()                     # hostnames confirmed unreachable this session
+_HOST_DEAD: set = set()                     # hostnames confirmed unreachable (breaker open)
+_HOST_DEAD_AT: Dict[str, float] = {}        # hostname -> monotonic time the breaker tripped
 _HOST_FAILURE_LOCK = asyncio.Lock()
 
 # Consecutive connection failures before a host is declared unreachable. Small
 # enough to stop the flood fast, large enough to tolerate a transient blip.
 _HOST_DEAD_THRESHOLD = 5
 
+# Once tripped, a host is retried after this cooldown rather than staying dead
+# for the whole session. A transient overload (a burst of proxy 502s, a briefly
+# saturated local target) must not silently disable active scanning of a host
+# that has since recovered — the earlier permanent breaker was a sticky
+# false-negative source. If the host is still down, the next few probes re-trip
+# the breaker at negligible cost.
+_HOST_DEAD_COOLDOWN_SECONDS = 120.0
+
 
 def is_host_dead(hostname: str) -> bool:
-    """True if this host was declared unreachable this session (breaker open)."""
-    return hostname in _HOST_DEAD
+    """True if this host's breaker is currently open.
+
+    The breaker self-heals: once the cooldown since it tripped has elapsed, the
+    host is given another chance (state cleared) and probing resumes.
+    """
+    if hostname not in _HOST_DEAD:
+        return False
+    tripped_at = _HOST_DEAD_AT.get(hostname)
+    if tripped_at is not None and (time.monotonic() - tripped_at) >= _HOST_DEAD_COOLDOWN_SECONDS:
+        _HOST_DEAD.discard(hostname)
+        _HOST_DEAD_AT.pop(hostname, None)
+        _HOST_FAILURE_STATE.pop(hostname, None)
+        logger.info("Host breaker cooldown elapsed — re-enabling probes", host=hostname)
+        return False
+    return True
 
 
 async def _record_connection_failure(hostname: str) -> bool:
@@ -382,9 +728,11 @@ async def _record_connection_failure(hostname: str) -> bool:
         _HOST_FAILURE_STATE[hostname] = count
         if count >= _HOST_DEAD_THRESHOLD:
             _HOST_DEAD.add(hostname)
+            _HOST_DEAD_AT[hostname] = time.monotonic()
             logger.warning(
                 "Host unreachable — circuit breaker open, skipping further probes",
                 host=hostname, consecutive_failures=count,
+                cooldown_s=_HOST_DEAD_COOLDOWN_SECONDS,
             )
             return True
     return False
@@ -401,6 +749,9 @@ def reset_host_reachability() -> None:
     """Clear all reachability state — call at the start of a fresh scan session."""
     _HOST_FAILURE_STATE.clear()
     _HOST_DEAD.clear()
+    _HOST_DEAD_AT.clear()
+    _HOST_LIMITERS.clear()
+    _HOST_SCAN_GATE._in_flight.clear()
 
 
 # Statuses the MITM proxy returns when it cannot reach the upstream host —
@@ -408,8 +759,228 @@ def reset_host_reachability() -> None:
 _PROXY_UNREACHABLE_STATUSES = frozenset({502, 504})
 
 
-# Global semaphore — at most 3 concurrent outgoing probe requests across all agents
+# Global semaphore — hard ceiling on concurrent outgoing probe requests across all
+# agents (resized at scan start to probe_concurrency * workers by the runner). This
+# is the absolute cap; the per-host adaptive limiter below drives the *effective*
+# concurrency down further whenever a target shows it cannot sustain the load.
 _PROBE_SEM = asyncio.Semaphore(3)
+_PROBE_SLOTS_TOTAL = 3  # mirror of the configured ceiling, used as the limiter's max
+
+
+def set_probe_concurrency(total_slots: int) -> None:
+    """Resize the global probe semaphore. Called by the runner when a scan starts."""
+    global _PROBE_SEM, _PROBE_SLOTS_TOTAL
+    _PROBE_SEM = asyncio.Semaphore(total_slots)
+    _PROBE_SLOTS_TOTAL = max(1, total_slots)
+
+
+# ── per-host adaptive concurrency limiter (latency-gradient AIMD) ────────────
+# A single-worker target (a dev DVWA, a small app-server pool) cannot serve N
+# probes in parallel: concurrent requests queue behind each other, so every
+# request's latency grows roughly linearly with in-flight count while total
+# throughput stays flat. Observed on DVWA under 16-way probing: a ~0.1s localhost
+# round-trip inflated to 18-22s, past the client read timeout — time-based SLEEP
+# probes were discarded, and the per-endpoint budget bought only a handful of
+# requests, so blind-injection detection (which needs several clean probes) never
+# finished. More concurrency there is strictly worse.
+#
+# This limiter watches each host's server round-trip (resp.elapsed, not wall-clock,
+# so our own queue wait does not feed back) and applies AIMD, exactly like TCP
+# congestion control: when latency inflates far past the host's uncontended
+# baseline (or a probe times out) it multiplicatively halves the in-flight limit;
+# when latency is healthy it grows the limit by one. Against a single-worker target
+# it converges to near-serial (fast requests, clean timing, budget spent on many
+# probes); against a target that genuinely scales it climbs back to the ceiling.
+_LATENCY_INFLATION = 4.0      # rtt beyond baseline_min * this counts as congestion
+_LATENCY_FLOOR_S = 1.0        # never treat a sub-second rtt as congestion
+_CONCURRENCY_BACKOFF = 0.5    # multiplicative decrease on a congestion signal
+_CONCURRENCY_RECOVER = 1.0    # additive increase when latency is healthy
+
+_HOST_LIMITERS: "Dict[str, _HostConcurrencyLimiter]" = {}
+_HOST_LIMITERS_LOCK = asyncio.Lock()
+
+
+class _HostConcurrencyLimiter:
+    """Adaptive in-flight cap for one host. See the module comment above for the
+    congestion-control rationale. Not thread-safe; single event loop only."""
+
+    def __init__(self, max_limit: int) -> None:
+        self.max_limit = max(1, max_limit)
+        self.limit = float(self.max_limit)
+        self.in_flight = 0
+        self.min_rtt: "Optional[float]" = None  # uncontended baseline, seconds
+        # Sticky: set once this host has shown it cannot sustain concurrent load
+        # (a congestion signal or a latency-inflation backoff). The endpoint-scan
+        # gate reads it to clamp a host to serial scanning even if the operator
+        # raised host_scan_concurrency — a target that chokes stays protected.
+        self.saturated_seen = False
+        self._cond = asyncio.Condition()
+
+    async def acquire(self) -> None:
+        async with self._cond:
+            while self.in_flight >= max(1, int(self.limit)):
+                await self._cond.wait()
+            self.in_flight += 1
+
+    async def release(self, rtt_s: "Optional[float]", congested: bool = False) -> None:
+        async with self._cond:
+            self.in_flight = max(0, self.in_flight - 1)
+            self._update_limit(rtt_s, congested)
+            # Wake everyone; each waiter re-checks the (possibly changed) limit.
+            self._cond.notify_all()
+
+    def _update_limit(self, rtt_s: "Optional[float]", congested: bool) -> None:
+        if congested:
+            self.limit = max(1.0, self.limit * _CONCURRENCY_BACKOFF)
+            self.saturated_seen = True
+            return
+        if rtt_s is None or rtt_s <= 0:
+            return
+        if self.min_rtt is None or rtt_s < self.min_rtt:
+            self.min_rtt = rtt_s
+        ceiling = max((self.min_rtt or 0.0) * _LATENCY_INFLATION, _LATENCY_FLOOR_S)
+        if rtt_s > ceiling:
+            self.limit = max(1.0, self.limit * _CONCURRENCY_BACKOFF)
+            self.saturated_seen = True
+        else:
+            self.limit = min(float(self.max_limit), self.limit + _CONCURRENCY_RECOVER)
+
+
+async def _get_host_limiter(hostname: str) -> "_HostConcurrencyLimiter":
+    """Return (creating on first use) the adaptive limiter for a host, sized to the
+    current global ceiling."""
+    async with _HOST_LIMITERS_LOCK:
+        limiter = _HOST_LIMITERS.get(hostname)
+        if limiter is None or limiter.max_limit != _PROBE_SLOTS_TOTAL:
+            limiter = _HostConcurrencyLimiter(_PROBE_SLOTS_TOTAL)
+            _HOST_LIMITERS[hostname] = limiter
+        return limiter
+
+
+# ── per-host endpoint-scan gate (endpoint-level politeness) ──────────────────
+# The request limiter above throttles concurrent *probes*, but the runner still
+# starts several endpoint SCANS in parallel (runner._scan_sem, sized to `workers`).
+# Against a single-worker target that is self-defeating: N endpoint scans time-
+# slice the host's one worker, so a scan whose slower agents run late — time-based
+# blind (SLEEP/WAITFOR), or LFI walking a traversal list — can burn its whole
+# per-endpoint deadline before its working probe is even sent, and the endpoint is
+# scored a false "safe" (the observed run-to-run flaky LFI / blind detection).
+# Serializing endpoint scans per host gives each scan the host's full throughput so
+# it finishes within budget; it costs nothing on a single-worker target (its
+# requests were already serial under the limiter) and only trades cross-endpoint
+# parallelism on a genuinely scalable host, which the operator restores by raising
+# host_scan_concurrency. Different hosts still scan fully in parallel — the gate is
+# per host and the global _scan_sem remains the overall worker cap.
+_DEFAULT_HOST_SCAN_CONCURRENCY = 1
+
+
+class _HostScanGate:
+    """Adaptive per-host cap on concurrently-running endpoint scans. Single event
+    loop only. The allowance is `default_limit`, clamped to 1 for any host the
+    request limiter has already caught saturating under load (sticky), so raising
+    the knob for scalable targets never re-introduces starvation on a slow one."""
+
+    def __init__(self) -> None:
+        self.default_limit = _DEFAULT_HOST_SCAN_CONCURRENCY
+        self._in_flight: "Dict[str, int]" = {}
+        self._cond = asyncio.Condition()
+
+    def configure(self, default_limit: int) -> None:
+        self.default_limit = max(1, int(default_limit))
+
+    def _allowed(self, hostname: str) -> int:
+        limiter = _HOST_LIMITERS.get(hostname)
+        if limiter is not None and limiter.saturated_seen:
+            return 1
+        return max(1, self.default_limit)
+
+    async def acquire(self, hostname: str) -> None:
+        async with self._cond:
+            while self._in_flight.get(hostname, 0) >= self._allowed(hostname):
+                await self._cond.wait()
+            self._in_flight[hostname] = self._in_flight.get(hostname, 0) + 1
+
+    async def release(self, hostname: str) -> None:
+        async with self._cond:
+            self._in_flight[hostname] = max(0, self._in_flight.get(hostname, 0) - 1)
+            # Wake all waiters; each re-checks its own host's (possibly changed) allowance.
+            self._cond.notify_all()
+
+
+_HOST_SCAN_GATE = _HostScanGate()
+
+
+def configure_host_scan_concurrency(default_limit: int) -> None:
+    """Set how many endpoint scans may run concurrently against a single host.
+    Called by the runner at scan start (default 1 — serialize per host)."""
+    _HOST_SCAN_GATE.configure(default_limit)
+
+
+async def acquire_host_scan_slot(hostname: str) -> None:
+    """Block until this host may run another concurrent endpoint scan."""
+    await _HOST_SCAN_GATE.acquire(hostname)
+
+
+async def release_host_scan_slot(hostname: str) -> None:
+    """Release an endpoint-scan slot for this host."""
+    await _HOST_SCAN_GATE.release(hostname)
+
+
+# Global lock serializing time-based blind probes (SLEEP/WAITFOR) across ALL agents
+# and endpoints. A single sleeping request pins one of the target's application
+# workers for the whole sleep duration; app servers (and especially a single-worker
+# dev target) have a small worker pool, so N concurrent SLEEP probes queue behind
+# each other and multiply the ambient latency every OTHER request measures against.
+# Under 16-way probe concurrency that inflated a 0.1s localhost round-trip to
+# 10-16s, which starved the per-endpoint budget so the injectable parameter's
+# time-based probe never finished. Serializing keeps at most one sleep in flight,
+# so the control/probe pair each stay fast and the differential is measured in a
+# few seconds. This deliberately does NOT drain the whole probe pool (an earlier
+# "quiesce everything" attempt did, starving concurrent non-time agents); fast
+# content probes never take this lock.
+_TIME_PROBE_LOCK = asyncio.Lock()
+
+
+@asynccontextmanager
+async def serialize_time_probe():
+    """Hold the global time-probe lock around one control/probe measurement so no
+    other agent's SLEEP is in flight at the same time (see _TIME_PROBE_LOCK)."""
+    async with _TIME_PROBE_LOCK:
+        yield
+
+
+# Regexes that rewrite the sleep duration inside a time-based payload to an
+# arbitrary value, preserving the exact query shape. Each template carries an `{n}`
+# placeholder between the captured prefix/suffix backreferences. Used to build both
+# the false control (sleep = 0) and the delay-scaling confirmation probe (sleep = a
+# distinct value), following sqlmap's approach: only the server-side sleep should
+# distinguish these otherwise-identical requests, and a real injection's measured
+# delay tracks the requested one while ambient jitter does not.
+_DELAY_SUBS: "List[tuple[re.Pattern, str]]" = [
+    (re.compile(r"(SLEEP\s*\(\s*)\d+(?:\.\d+)?(\s*\))", re.IGNORECASE), r"\g<1>{n}\g<2>"),
+    (re.compile(r"(pg_sleep\s*\(\s*)\d+(?:\.\d+)?(\s*\))", re.IGNORECASE), r"\g<1>{n}\g<2>"),
+    (re.compile(r"(WAITFOR\s+DELAY\s+'0:0:)\d+(')", re.IGNORECASE), r"\g<1>{n}\g<2>"),
+    (re.compile(r"(\bsleep\s+)\d+(?:\.\d+)?\b", re.IGNORECASE), r"\g<1>{n}"),
+]
+
+
+def scaled_delay_variant(payload: str, seconds: int) -> "Optional[str]":
+    """Return `payload` with its sleep duration rewritten to `seconds` (same query
+    shape), or None when no known sleep construct is present. `seconds=0` yields the
+    false control; a distinct value yields the delay-scaling confirmation probe."""
+    for pattern, template in _DELAY_SUBS:
+        replacement = template.replace("{n}", str(int(seconds)))
+        new_payload, count = pattern.subn(replacement, payload)
+        if count:
+            return new_payload
+    return None
+
+
+def zero_delay_variant(payload: str) -> "Optional[str]":
+    """Return `payload` with its sleep duration zeroed (the false control for a
+    true/false time differential), or None when no known sleep construct is present
+    — the caller then falls back to a plain clean-value control."""
+    return scaled_delay_variant(payload, 0)
 
 
 async def _send(
@@ -420,71 +991,187 @@ async def _send(
     body: "Optional[str | bytes]",
     payload: Optional[str] = None,
     source: str = "agent",
+    timeout: "Optional[float]" = None,
+    pace: bool = True,
+    use_cookie_jar: bool = True,
 ) -> "Optional[httpx.Response]":
+    """Send one probe through the shared client.
+
+    ``use_cookie_jar=False`` sends ONLY the cookies in ``headers``: httpx
+    otherwise attaches every cookie the target set earlier in the scan (the
+    shared client's jar) to a request that carries no Cookie header, so an
+    "unauthenticated" / "no-cookie" control would silently ride a session.
+    """
     from urllib.parse import urlparse as _up
     hostname = _up(url).hostname or url
+
+    # Deterministic self-targeting boundary: never allow a probe to hit
+    # Frieren's own dashboard API or proxy listener ports on this machine.
+    if await is_self_targeting_url_async(url):
+        logger.warning("Blocked self-targeting probe", url=url)
+        return None
 
     # Circuit breaker: once a host is confirmed unreachable, stop probing it —
     # every further request would just fail and flood the history.
     if is_host_dead(hostname):
         return None
 
-    async with _PROBE_SEM:
-        delay = await _get_probe_delay(hostname)
-        await asyncio.sleep(delay)
+    # Attribute this probe to the agent whose task is running, if any. Used by
+    # the coordinator to decide whether a "no finding" result is real evidence.
+    _agent = _CURRENT_AGENT.get()
+    if _agent is not None:
         try:
-            forward_headers = {
-                k: v for k, v in headers.items()
-                if k.lower() not in (
-                    "host", "content-length", "transfer-encoding",
-                    "connection", "accept-encoding", "x-dast-crawler",
+            _agent.probe_count += 1
+        except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+            pass
+
+    # Noise governor (3-G): when a profile is active, take the paced slot BEFORE
+    # the scan concurrency controls so a probe parked by pacing (bucket deficit,
+    # host-wide 429/503 pause) does not occupy a _PROBE_SEM/limiter slot. The
+    # governor subsumes the flat probe delay below. Off (default) → None, free.
+    pace_token = (await noise_governor.acquire(hostname)) if pace else None
+    try:
+        limiter = await _get_host_limiter(hostname)
+        async with _PROBE_SEM:
+            await limiter.acquire()
+            rtt_s: "Optional[float]" = None
+            congested = False
+            try:
+                if pace_token is None:
+                    delay = await _get_probe_delay(hostname)
+                    await asyncio.sleep(delay)
+                forward_headers = {
+                    k: v for k, v in headers.items()
+                    if k.lower() not in (
+                        "host", "content-length", "transfer-encoding",
+                        "connection", "accept-encoding", "x-dast-crawler",
+                    )
+                }
+                forward_headers["x-dast-source"] = source
+                noise_governor.apply_user_agent(forward_headers)
+                if payload is not None:
+                    # Truncate to keep headers small; proxy strips this before forwarding
+                    forward_headers["x-dast-payload"] = payload[:200]
+                if isinstance(body, bytes):
+                    content = body
+                elif body:
+                    content = body.encode()
+                else:
+                    content = None
+                # A time-based blind probe (SLEEP/WAITFOR) needs a read timeout longer
+                # than the injected delay PLUS whatever ambient latency the target is
+                # under from concurrent probing. Without it the SLEEP response exceeds
+                # the default client timeout, the request is discarded (resp=None), and
+                # the delay we were trying to measure is never observed. Callers pass an
+                # explicit per-probe timeout for these; everything else uses the client
+                # default.
+                request_timeout = (
+                    httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT
                 )
-            }
-            forward_headers["x-dast-source"] = source
-            if payload is not None:
-                # Truncate to keep headers small; proxy strips this before forwarding
-                forward_headers["x-dast-payload"] = payload[:200]
-            if isinstance(body, bytes):
-                content = body
-            elif body:
-                content = body.encode()
-            else:
-                content = None
-            resp = await client.request(
-                method=method,
-                url=url,
-                headers=forward_headers,
-                content=content,
-            )
+                if use_cookie_jar:
+                    resp = await client.request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                else:
+                    request = client.build_request(
+                        method=method,
+                        url=url,
+                        headers=forward_headers,
+                        content=content,
+                        timeout=request_timeout,
+                    )
+                    if not any(k.lower() == "cookie" for k in forward_headers):
+                        request.headers.pop("cookie", None)
+                    resp = await client.send(request)
+                # Feed the server round-trip to the adaptive limiter. A time-based
+                # SLEEP probe legitimately runs long, so it is not a congestion signal;
+                # exclude it (the caller passes an explicit timeout for those).
+                if timeout is None:
+                    rtt_s = response_elapsed_ms(resp) / 1000.0
 
-            # A 502/504 from the MITM proxy means it could not reach the upstream
-            # host (DNS failure, connection refused) — treat it as a connection
-            # failure for the breaker, not a real application response.
-            if resp.status_code in _PROXY_UNREACHABLE_STATUSES:
-                await _record_connection_failure(hostname)
+                # A 502/504 from the MITM proxy means it could not reach the upstream
+                # host (DNS failure, connection refused) — treat it as a connection
+                # failure for the breaker, not a real application response.
+                if resp.status_code in _PROXY_UNREACHABLE_STATUSES:
+                    await _record_connection_failure(hostname)
+                    return resp
+
+                # Adaptive rate limiting: back off on 429/503, recover on success.
+                # The governor additionally pauses the WHOLE host so concurrent
+                # probes queue instead of each re-paying the rejection.
+                if resp.status_code in (429, 503):
+                    await _record_rate_limit(hostname)
+                    retry_after = resp.headers.get("retry-after", "")
+                    if retry_after.isdigit():
+                        wait = min(int(retry_after), 30)
+                        logger.info("Rate limited — honouring Retry-After", host=hostname, wait_s=wait)
+                        await asyncio.sleep(wait)
+                        noise_governor.note_rate_limited(hostname, float(wait))
+                    else:
+                        noise_governor.note_rate_limited(hostname)
+                elif resp.status_code < 500:
+                    await _record_success(hostname)
+
+                # Any real response (even a 4xx/5xx app error) proves the host is
+                # reachable — reset the connection-failure counter.
+                await _record_host_reachable(hostname)
                 return resp
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
+                # True connection-level failure: DNS failure, connection refused,
+                # connect timeout, or the MITM proxy could not reach upstream. The
+                # host is unreachable — count it toward the breaker so a dead host
+                # stops the scan instead of spinning.
+                logger.debug("Active check connection failed", url=url, error=str(e))
+                await _record_connection_failure(hostname)
+                return None
+            except Exception as e:
+                # The connection was established but the exchange did not complete
+                # (read/pool/write timeout, protocol error, socket read error). A
+                # read timeout in particular is EXPECTED for time-based blind probes
+                # (SLEEP/WAITFOR payloads) and proves the host is reachable — it must
+                # NOT trip the breaker, or a slow endpoint would silently disable all
+                # further active scanning of a perfectly live host. Treat it as a
+                # reachable-but-slow response: reset the failure counter, drop this
+                # probe's result.
+                logger.debug("Active check request failed (host still reachable)", url=url, error=str(e))
+                await _record_host_reachable(hostname)
+                # A default-timeout request that did not complete is the strongest
+                # congestion signal there is: the target could not answer in time under
+                # the current load. Time-based probes (explicit timeout) time out for
+                # benign reasons, so they do not count against concurrency.
+                if timeout is None:
+                    congested = True
+                return None
+            finally:
+                await limiter.release(rtt_s, congested)
+    finally:
+        if pace_token is not None:
+            pace_token.release()
 
-            # Adaptive rate limiting: back off on 429/503, recover on success
-            if resp.status_code in (429, 503):
-                await _record_rate_limit(hostname)
-                retry_after = resp.headers.get("retry-after", "")
-                if retry_after.isdigit():
-                    wait = min(int(retry_after), 30)
-                    logger.info("Rate limited — honouring Retry-After", host=hostname, wait_s=wait)
-                    await asyncio.sleep(wait)
-            elif resp.status_code < 500:
-                await _record_success(hostname)
 
-            # Any real response (even a 4xx/5xx app error) proves the host is
-            # reachable — reset the connection-failure counter.
-            await _record_host_reachable(hostname)
-            return resp
-        except Exception as e:
-            # Connection-level failure (DNS, refused, timeout). Count it toward
-            # the breaker so a dead host stops the scan instead of spinning.
-            logger.debug("Active check request failed", url=url, error=str(e))
-            await _record_connection_failure(hostname)
-            return None
+def response_elapsed_ms(resp: "Optional[httpx.Response]") -> float:
+    """Server round-trip time of a response in milliseconds.
+
+    httpx measures `.elapsed` from the moment the request is written to when the
+    response is fully read — entirely inside the `_PROBE_SEM` critical section and
+    after the per-host probe delay. It therefore excludes the time an agent spent
+    waiting to ACQUIRE the (small, 3-slot) probe semaphore, which under concurrent
+    multi-agent load can dominate wall-clock timing and swamp the ~5s signal a
+    time-based blind probe is trying to measure. Time-based detectors must compare
+    this, not wall-clock, so a SLEEP that executed server-side is not masked by
+    queue contention. Returns 0.0 when no response (timeout/connection failure) or
+    when `.elapsed` is not yet populated.
+    """
+    if resp is None:
+        return 0.0
+    try:
+        return resp.elapsed.total_seconds() * 1000
+    except (RuntimeError, AttributeError):
+        return 0.0
 
 
 def get_rate_limit_state() -> Dict[str, float]:
@@ -555,6 +1242,11 @@ _SQLI_ERROR_RE = re.compile(
     r"quoted string not properly terminated|pg_query\(\)|"
     r"ORA-\d{5}|Microsoft OLE DB Provider for SQL|"
     r"Syntax error.*SQL|SQLiteException|SQLITE_ERROR|"
+    # SQLite / SQLAlchemy (Python/Flask/embedded) — surfaced when an injected
+    # quote breaks the query; common and previously unmatched.
+    r"sqlite3\.(?:Operational|Integrity|Programming|Database)Error|"
+    r"unrecognized token|SQL logic error|"
+    r"sqlalchemy\.exc\.(?:Operational|Programming)Error|"
     r"sql syntax.*near|near.*syntax error|warning.*mysql",
     re.IGNORECASE,
 )
@@ -674,11 +1366,11 @@ async def check_path_traversal(target: CheckTarget, client: httpx.AsyncClient) -
 # ── SSTI ──────────────────────────────────────────────────────────────────
 
 _SSTI_PAYLOADS = [
-    ("{{8887*8893}}", "79014691"),
-    ("${8887*8893}", "79014691"),
-    ("<%= 8887*8893 %>", "79014691"),
-    ("#{8887*8893}", "79014691"),
-    ("*{8887*8893}", "79014691"),
+    ("{{8887*8893}}", "79032091"),
+    ("${8887*8893}", "79032091"),
+    ("<%= 8887*8893 %>", "79032091"),
+    ("#{8887*8893}", "79032091"),
+    ("*{8887*8893}", "79032091"),
 ]
 
 async def check_ssti(target: CheckTarget, client: httpx.AsyncClient) -> List[ActiveFinding]:
@@ -713,6 +1405,7 @@ async def check_ssti(target: CheckTarget, client: httpx.AsyncClient) -> List[Act
 
 # ── Open redirect ──────────────────────────────────────────────────────────
 
+_REDIRECT_HOST = "evil.example.com"
 _REDIRECT_PAYLOADS = [
     "https://evil.example.com",
     "//evil.example.com",
@@ -733,7 +1426,11 @@ async def check_open_redirect(target: CheckTarget, client: httpx.AsyncClient) ->
                 continue
             if resp and resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location", "")
-                if "evil.example.com" in loc:
+                # Compare where a browser would go, not the raw string: a target that
+                # only reflects the payload (Location: /login?next=https%3A%2F%2Fevil...)
+                # is not an open redirect.
+                from dast.ai.canaries import redirect_target_host
+                if redirect_target_host(loc, url) == _REDIRECT_HOST:
                     findings.append(ActiveFinding(
                         title="Open Redirect",
                         severity="medium",
@@ -895,8 +1592,8 @@ def _idor_confirmed(baseline_status: int, baseline_text: str,
         if _json.dumps(b, sort_keys=True) == _json.dumps(p, sort_keys=True):
             return False  # identical data → same object
         return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("failed to compare responses as JSON; falling back to text comparison", error=str(exc))
     # Fallback: text length changed significantly and content differs
     if probe_text.strip() == baseline_text.strip():
         return False
@@ -999,6 +1696,86 @@ async def check_idor(target: CheckTarget, client: httpx.AsyncClient) -> List[Act
     return findings
 
 
+# ── taint marker seeding ─────────────────────────────────────────────────────
+
+async def _inject_and_send(
+    target: CheckTarget,
+    client: httpx.AsyncClient,
+    param: dict,
+    value: str,
+) -> "Optional[httpx.Response]":
+    """
+    Inject `value` into a single parameter (dispatching on its location) and send
+    the request. Central dispatch shared by taint seeding; mirrors the per-location
+    handling agents perform when probing.
+    """
+    location = param.get("location", "query")
+    if location == "query":
+        url = _inject_query(target.url, param["name"], value)
+        return await _send(client, target.method, url, target.headers, target.body)
+    if location in ("body", "body_graphql"):
+        body = _inject_body(
+            target.body or "", param["name"], value,
+            target.headers.get("content-type", ""),
+            location=location,
+        )
+        return await _send(client, target.method, target.url, target.headers, body)
+    if location.startswith("multipart_"):
+        raw = _inject_multipart(target.raw_body or b"", param["name"], value)
+        return await _send(client, target.method, target.url, target.headers, raw)
+    if location == "header":
+        headers = _inject_header(target.headers, param["name"], value)
+        return await _send(client, target.method, target.url, headers, target.body)
+    if location == "cookie":
+        from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+        if is_control_cookie(target.url, param["name"]):
+            return None
+        headers = _inject_cookie(target.headers, param["name"], value)
+        resp = await _send(client, target.method, target.url, headers, target.body)
+        observe_cookie_probe(target.url, param["name"], value, resp)
+        return resp
+    return None
+
+
+async def seed_taint_markers(
+    target: CheckTarget,
+    client: httpx.AsyncClient,
+    taint_store: Optional[object],
+) -> int:
+    """
+    Inject one unique benign marker per entry point of this endpoint.
+
+    Each parameter (query, body, header, cookie, multipart) gets its own marker so
+    that when a marker later surfaces in some other response the correlator knows
+    exactly which input point flowed to that output point. The marker is plain
+    alphanumeric — no attack payload — so it maximises persistence (a WAF has no
+    reason to block it) and is safe to store. The passive taint correlator picks up
+    any cross-endpoint surfacing on subsequent traffic.
+
+    Returns the number of markers successfully sent.
+    """
+    if taint_store is None or not target.params:
+        return 0
+
+    seeded = 0
+    for param in target.params:
+        location = param.get("location", "query")
+        token = taint_store.mint(target.url, param["name"], location, target.method)
+        try:
+            response = await _inject_and_send(target, client, param, token)
+        except Exception as exc:
+            logger.debug(
+                "Taint seed send failed",
+                url=target.url, param=param.get("name"), error=str(exc),
+            )
+            continue
+        if response is not None:
+            seeded += 1
+    if seeded:
+        logger.info("Taint markers seeded", url=target.url, count=seeded)
+    return seeded
+
+
 # ── orchestrator ────────────────────────────────────────────────────────────
 
 async def run_active_checks(
@@ -1010,17 +1787,24 @@ async def run_active_checks(
     session_intelligence: Optional[object] = None,
     budget_seconds: Optional[float] = None,
     probe_diff: bool = False,
+    taint_store: Optional[object] = None,
+    budget_ceiling: Optional[float] = None,
+    replan: bool = False,
+    return_outcome: bool = False,
+    use_llm_planner: bool = True,
+    use_llm_validator: bool = True,
 ):
     """
     Run all active checks against a single endpoint via the Coordinator.
 
-    Returns a list of AgentFinding objects (from dast.ai.agent_base).
-    The Coordinator handles planning, parallel execution, and LLM validation.
-    Falls back to running all agents when the LLM planner is unavailable.
+    Returns a list of AgentFinding objects (from dast.ai.agent_base), or a structured
+    ``ScanOutcome`` when ``return_outcome=True``. The Coordinator handles planning, parallel
+    execution, and LLM validation. Falls back to running all agents when the LLM planner is
+    unavailable.
     """
     import dast.agents  # noqa: F401 — triggers all Coordinator.register() calls
-    from dast.scanners.collaborator import CollaboratorService
-    from dast.ai.coordinator import Coordinator
+    from dast.scanners.oob_backend import open_collaborator
+    from dast.ai.coordinator import Coordinator, ScanOutcome
 
     # Skip the entire pipeline (canary probes, LLM planner, agents) if this host
     # was already confirmed unreachable — no point spending a scan slot or LLM
@@ -1028,10 +1812,29 @@ async def run_active_checks(
     hostname = urlparse(target.url).hostname or target.url
     if is_host_dead(hostname):
         logger.info("Skipping scan — host previously unreachable", host=hostname, url=target.url)
-        return []
+        return ScanOutcome(blockers=["host_dead"]) if return_outcome else []
+
+    # Agents that need the proxy listener (XSS browser confirmation) read it from
+    # the target, so a non-default --proxy-port still confirms through the live
+    # proxy instead of silently failing to connect to :8080.
+    if proxy_url:
+        try:
+            target.proxy_port = urlparse(proxy_url).port or target.proxy_port
+        except ValueError:
+            pass
 
     async with _client(proxy_url, timeout) as client:
-        async with CollaboratorService() as collaborator:
+        # Seed unique taint markers into every entry point before attacking, so
+        # cross-endpoint data flows (stored/second-order) can be correlated as the
+        # markers surface on later traffic. Best-effort — never block the scan.
+        if taint_store is not None:
+            try:
+                await seed_taint_markers(target, client, taint_store)
+            except Exception as exc:
+                logger.warning("Taint seeding failed", url=target.url, error=str(exc))
+        # Local listener by default; the opt-in interactsh backend (5c) when the
+        # operator selected it in scan config (see dast/scanners/oob_backend.py).
+        async with open_collaborator() as collaborator:
             return await Coordinator.run(
                 target, client, collaborator,
                 model_id=model_id,
@@ -1039,4 +1842,9 @@ async def run_active_checks(
                 session_intelligence=session_intelligence,
                 budget_seconds=budget_seconds,
                 probe_diff=probe_diff,
+                budget_ceiling=budget_ceiling,
+                replan=replan,
+                return_outcome=return_outcome,
+                use_llm_planner=use_llm_planner,
+                use_llm_validator=use_llm_validator,
             )

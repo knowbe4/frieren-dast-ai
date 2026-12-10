@@ -1,0 +1,66 @@
+# Ground-truth benchmark spec for OWASP Juice Shop.
+#
+# Juice Shop is a modern SPA + JSON REST API, the counterpart to DVWA (classic
+# PHP form app) and VAmPI (minimal REST API). It exercises the scanner against
+# query-string, JSON-body and URL-path parameters on a real-world-shaped API.
+#
+# Bring the target up first (see tests/live/docker-compose.yml):
+#   docker compose -f tests/live/docker-compose.yml up -d juiceshop
+#
+# Data-only; orchestration lives in tests/live/vuln_bench.py.
+
+target:
+  name: juiceshop
+  base_url: http://127.0.0.1:3000
+  # POST /rest/user/login is authenticated with the seeded admin account. The
+  # harness keeps the JWT and sends it only on endpoints marked `auth: true`.
+  auth:
+    type: juiceshop
+    email: admin@juice-sh.op
+    password: admin123
+
+scope:
+  host: 127.0.0.1
+  port: "3000"
+
+# Juice Shop's SPA bootstrap and REST responses carry informational passive
+# signals (headers, tokens) that are not the subject of this active-detection
+# benchmark. `jwt` is one of them: the jwt-analyzer flags the admin token the
+# harness itself sends (email claim / missing exp), which is a true config
+# observation but not an active-detection false positive.
+ignore_attack_types:
+  - passive
+  - jwt
+
+endpoints:
+  # GET /rest/products/search?q=<term>: the q parameter is concatenated into
+  #   SELECT * FROM Products WHERE ((name LIKE '%q%' OR description LIKE
+  #   '%q%') ...), giving boolean-blind SQLi (the response drops to an empty
+  #   JSON list for a false predicate). The response is JSON — the query string
+  #   is NOT reflected into HTML, so this is not an XSS sink (the SPA renders a
+  #   DOM-XSS challenge elsewhere; that is out of scope for this API bench).
+  - path: /rest/products/search
+    method: GET
+    query: { q: "apple" }
+    expect: [sqli]
+
+  # PATCH /rest/products/reviews (authenticated): `req.body.id` is handed
+  #   straight to Mongo's update filter. A scalar id modifies one review; an
+  #   operator object ({"$ne": null}) modifies every review — a deterministic
+  #   multi-document write proving operator injection. Body-only, so this is
+  #   also a regression test for JSON-body parameter extraction.
+  - path: /rest/products/reviews
+    method: PATCH
+    auth: true
+    json: { id: "$first_review_id", message: "bench baseline review" }
+    expect: [nosql]
+
+  # GET /redirect?to=<url>: Juice Shop only 302s when `to` *contains* a
+  #   whitelisted URL (otherwise 406), and the open redirect is the allow-list
+  #   bypass (embed the whitelisted URL inside an attacker host). Seed with a
+  #   whitelisted URL so the endpoint is actually exercised; the agent then
+  #   derives the bypass payload from the current value.
+  - path: /redirect
+    method: GET
+    query: { to: "https://github.com/juice-shop/juice-shop" }
+    expect: [open_redirect]

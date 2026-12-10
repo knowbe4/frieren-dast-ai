@@ -70,6 +70,10 @@
       if (m && !m.contains(e.target)) hideMenu();
     });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') hideMenu(); });
+
+    // Connect the copilot WS and seed the pause banner at startup so a paused
+    // run is surfaced on every tab, even before the Copilot tab is opened.
+    if (typeof cpInitBanner === 'function') cpInitBanner();
   });
 
   window._ctxSendRepeater = function() {
@@ -156,5 +160,36 @@
       showToast('Failed to copy reproduce link', true);
     }
   };
+
+  // Replay (3-I mini-Repeater): re-send the captured request THROUGH the MITM
+  // proxy so it is recorded in history (source 'replay') and match&replace
+  // applies, then jump to the fresh entry in the history list.
+  window._replayEntry = async function(id) {
+    if (!id) return;
+    showToast('Replaying through proxy…');
+    try {
+      const r = await fetch('/api/replay/' + id, {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: '{}',
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        showToast(`Replay failed: ${d.error || r.status}`, true);
+        return;
+      }
+      showToast(`Replayed → ${d.status} (${Math.round(d.duration_ms)} ms)`);
+      if (typeof loadAllEntries === 'function') await loadAllEntries();
+      if (d.entry_id && typeof selectRow === 'function') selectRow(d.entry_id);
+    } catch(_) {
+      showToast('Replay failed', true);
+    }
+  };
+  window._ctxReplay = function() {
+    if (_ctxId) _replayEntry(_ctxId);
+    hideMenu();
+  };
 })();
 
+// Open the WebSocket only after every script above has loaded: ws.onopen calls
+// functions defined in later modules (loadMode, interceptLoadStatus, ...), and
+// connecting from an earlier file raced with their parsing.
+connect();

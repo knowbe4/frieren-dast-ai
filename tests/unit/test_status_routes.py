@@ -24,6 +24,8 @@ from dast.proxy.api.status_routes import make_router
 class _Ctx:
     status_cache: dict = field(default_factory=dict)
     status_cache_ts: list = field(default_factory=lambda: [0.0])
+    proxy_host: str = "127.0.0.1"
+    proxy_port: int = 8080
 
 
 def _client() -> TestClient:
@@ -59,6 +61,35 @@ def test_anthropic_provider_without_key_is_offline(monkeypatch):
         body = _client().get("/api/status").json()
         assert body["ai_enabled"] is False
         assert "anthropic" in (body.get("ai_error") or "")
+    finally:
+        _reset_provider()
+
+
+def test_gateway_provider_online_when_credentials_available(monkeypatch):
+    # The gateway has no API key: reachability tracks a usable CLI OAuth session,
+    # and it must never probe AWS STS.
+    def _boom(*a, **k):
+        raise AssertionError("STS must not be probed for the gateway provider")
+
+    import boto3
+    monkeypatch.setattr(boto3, "Session", _boom)
+    from dast.ai import gateway_auth
+    monkeypatch.setattr(gateway_auth, "credentials_available", lambda: True)
+    bedrock_client.set_provider("gateway", gateway_base_url="https://gw.example")
+    try:
+        body = _client().get("/api/status").json()
+        assert body["ai_enabled"] is True
+    finally:
+        _reset_provider()
+
+
+def test_gateway_provider_offline_without_session(monkeypatch):
+    from dast.ai import gateway_auth
+    monkeypatch.setattr(gateway_auth, "credentials_available", lambda: False)
+    bedrock_client.set_provider("gateway", gateway_base_url="https://gw.example")
+    try:
+        body = _client().get("/api/status").json()
+        assert body["ai_enabled"] is False
     finally:
         _reset_provider()
 

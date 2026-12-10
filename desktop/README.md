@@ -1,99 +1,60 @@
-# Frieren DAST-AI Desktop
+# Desktop launcher (developer notes)
 
-A native desktop launcher for Frieren DAST-AI, so it runs as a standalone application
-instead of requiring a terminal + separate browser.
+User instructions: [docs/USAGE.md](../docs/USAGE.md#desktop-app).
 
-## What this is (and is not)
+`main.js` is a launcher and a window, with no scan logic. On start it:
 
-The Electron process here is **only a launcher and a window**. It does not
-contain any scan logic. On start it:
+1. asks for the authorization confirmation (skipped with `AUTHORIZED=1`, or after
+   "Don't ask again on this machine", stored in Electron's `userData`);
+2. picks free ports, starting from `PROXY_PORT` / `DASHBOARD_PORT` (8080 / 8088);
+3. runs `uv run dast-ai proxy --proxy-port ... --dashboard-port ... --authorized` in the
+   repo root with `DAST_DESKTOP=1`, so the backend opens no browser tab;
+4. waits for the dashboard and loads it in the window, with a tray icon;
+5. on quit, stops the backend's whole process group.
 
-1. spawns the Python backend (`uv run dast-ai proxy`) as a child process,
-2. waits until the dashboard port (`8088`) is accepting connections,
-3. renders the existing dashboard in a native window (Chromium),
-4. provides a tray icon and kills the backend cleanly on quit.
+The backend inherits the launcher's environment and reads `.env` from the repo root.
 
-Every proxy / MITM / VulnAgent / AI-coordinator behaviour is identical to
-running `uv run dast-ai proxy` in a terminal — same Chromium engine the
-dashboard is already tested against, so WebSocket streaming and rendering
-behave exactly as they do today.
-
-## Phase 1 — dev launcher (this folder)
-
-Assumes `uv` is installed on the machine and the repo is checked out. Zero
-Python bundling. Use it to validate the desktop UX.
+## Run from source
 
 ```bash
 cd desktop
 npm install
+npm run setup-electron
 npm start
 ```
 
-The backend inherits your shell environment, so AWS credentials
-(`AWS_PROFILE` / `AWS_ACCESS_KEY_ID` etc.) must be set the same way you set
-them for `uv run dast-ai proxy`.
+`make desktop-install` and `make desktop` do the same from the repo root.
 
-### Port overrides
+`npm run setup-electron` (`scripts/setup-electron.js`) installs the Electron binary when
+npm blocks lifecycle scripts, and falls back to the system `unzip` when the macOS
+extraction is incomplete. It is idempotent; `make desktop` runs it every time.
 
-```bash
-PROXY_PORT=9090 DASHBOARD_PORT=9099 npm start
-```
-
-### Electron binary install (blocked lifecycle scripts)
-
-If npm is configured to block package lifecycle scripts (npm's `allow-scripts`
-feature), Electron's `postinstall` never runs and no binary is downloaded — you
-get `Error: Electron failed to install correctly` on `npm start`. On macOS the
-bundled `extract-zip` can also fail silently on the `.app` bundle's symlinks,
-leaving a half-extracted `dist/` with an empty `path.txt`.
-
-`npm run setup-electron` (in `scripts/setup-electron.js`) fixes both: it runs
-Electron's official installer, verifies the extraction completed, and falls back
-to the system `unzip` if not. It is idempotent and runs automatically as part of
-`make desktop-install` and `make desktop`, so normally you never call it by hand.
-
-To fix a broken install manually:
-
-```bash
-cd desktop && npm run setup-electron
-```
-
-## Testing
-
-`npm test` (or `make desktop-test` from the repo root) runs an end-to-end test
-against the real Electron binary and the real Python backend: it launches the
-app on non-default ports, waits for it to spawn the backend and load the
-dashboard into the window, and asserts the window title and that no console
-error occurred. Uses Playwright's `_electron` API — installed as a devDependency
-alongside `electron`/`electron-builder`.
+## Test
 
 ```bash
 npm test
 ```
 
-## Building a distributable
+An end-to-end test (`tests/launcher.test.js`) runs the real Electron binary through
+Playwright's `_electron` against the real backend on non-default ports. Same as
+`make desktop-test`.
 
-`electron-builder` produces platform bundles. **Note:** the Phase 1 build
-still assumes `uv` + the checked-out repo are present at runtime — it packages
-the *launcher*, not the Python backend. A fully self-contained binary (no `uv`,
-no repo) is Phase 2 and requires bundling Python + mitmproxy + Playwright's
-Chromium, which is a separate effort.
+## Build
 
-```bash
-npm run dist:mac      # macOS .dmg + .zip
-npm run dist:win      # Windows portable .exe (no install — matches the "run without installing" ask)
-npm run dist:linux    # Linux AppImage (single-file, no install)
-```
+| Command | Output |
+|---|---|
+| `npm run dist` | unpacked app for this OS |
+| `npm run dist:mac` | `.dmg` and `.zip` (macOS host only) |
+| `npm run dist:win` | portable `.exe` |
+| `npm run dist:linux` | AppImage |
 
-Portable `.exe` and `.AppImage` are the "executable without installing"
-targets: a single file the user double-clicks.
+The make targets (`desktop-dist`, `desktop-dist-mac`, `desktop-dist-win`,
+`desktop-dist-linux`) add `ARCH=arm64|x64|universal`. Builds package the launcher only: the
+machine still needs uv and this checkout.
 
-## Phase 2 — self-contained binary (not yet done)
+## Not done: self-contained binary
 
-To ship a binary that needs neither `uv` nor the repo:
-
-- bundle the Python runtime + deps with PyInstaller (watch out for
-  mitmproxy's dynamic imports, boto3 data files, and Playwright's Chromium
-  download — each needs explicit handling),
-- point `main.js` at the bundled executable instead of `spawn("uv", ...)`,
-- code-sign / notarize on macOS to avoid Gatekeeper warnings.
+- Bundle Python and the dependencies (for example with PyInstaller), including boto3 data
+  files and Playwright's Chromium.
+- Point `main.js` at the bundled executable instead of `uv`.
+- Sign and notarize the macOS build.

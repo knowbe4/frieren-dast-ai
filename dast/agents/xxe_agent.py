@@ -51,6 +51,10 @@ _XXE_ERROR_RE = re.compile(
 _XML_CONTENT_TYPES = ("application/xml", "text/xml", "application/soap+xml",
                       "application/xhtml+xml", "application/atom+xml")
 
+# Settle time before the token-scoped collaborator check (the parser must fetch the
+# external DTD over the network before the callback lands).
+_OOB_SETTLE_SECONDS = 3.0
+
 
 def _is_xml_endpoint(target: "CheckTarget") -> bool:
     """Check if the endpoint accepts XML (from request Content-Type or body shape)."""
@@ -93,12 +97,82 @@ class XxeAgent(VulnAgent):
 
         logger.info("xxe: testing %s%s", target.url, " (CT forced to XML)" if _switched_ct else "")
 
+        # Payload group names must match dast/payloads/xxe.yaml exactly.
+        # 4-A: the ssrf_internal group is now wired — payloads force the XML
+        # parser to fetch internal endpoints (cloud metadata, localhost) and the
+        # phase below detects the reflected metadata with a dedicated signature
+        # list (not the file-read regex).
         file_read_payloads = get_payloads("xxe", "basic_file_read") or []
-        oob_payloads = get_payloads("xxe", "oob_exfiltration") or []
-        parameter_payloads = get_payloads("xxe", "parameter_entities") or []
+        ssrf_internal_payloads = get_payloads("xxe", "ssrf_internal") or []
+        oob_dtd_payloads = get_payloads("xxe", "oob_dtd") or []
+        parameter_payloads = get_payloads("xxe", "parameter_entity") or []
+        cdata_payloads = get_payloads("xxe", "cdata_bypass") or []
 
-        # Phase 1: Inline file read
-        for payload in file_read_payloads[:6]:
+        # Split by delivery model: payloads carrying the CALLBACK_URL placeholder
+        # exfiltrate out-of-band (need a collaborator); the rest reflect the file
+        # content inline in the response body.
+        inline_payloads = [
+            payload for payload in (file_read_payloads + parameter_payloads)
+            if "CALLBACK_URL" not in str(payload)
+        ]
+        oob_payloads = [
+            payload for payload in (oob_dtd_payloads + parameter_payloads + cdata_payloads)
+            if "CALLBACK_URL" in str(payload)
+        ]
+        ssrf_payloads = [str(p).strip() for p in ssrf_internal_payloads if str(p).strip()]
+
+        # Phase 0: XXE-driven SSRF (4-A) — internal metadata signatures. Only a
+        # signature from a genuine metadata RESPONSE counts. A parser error that
+        # merely ECHOES our request (the entity URL itself contains tokens like
+        # "latest/meta-data" / "computeMetadata") must NOT confirm, or a
+        # reflected request masquerades as a server-side fetch (false CWE-918).
+        # Defense: (a) scrub echoes of the submitted entity URL(s) from the body
+        # before matching, and (b) match only on signatures that appear in a
+        # metadata RESPONSE body, never in the URLs we submit.
+        _SSRF_SIGS = (
+            "ami-id", "ami-launch-index", "instance-identity",
+            "block-device-mapping", "AccessKeyId", "SecretAccessKey",
+        )
+        for payload in ssrf_payloads[:6]:
+            resp = await _send(client, target.method, target.url, _headers, payload, payload=payload[:100])
+            if not resp:
+                continue
+            body = resp.text[:8000]
+            # Strip any echo of the entity URL(s) we submitted so a reflected
+            # request body cannot trip a signature.
+            scrubbed = body
+            for entity_url in re.findall(r'SYSTEM\s+["\']([^"\']+)["\']', payload):
+                scrubbed = scrubbed.replace(entity_url, "")
+            hit = next((sig for sig in _SSRF_SIGS if sig in scrubbed), None)
+            if not hit:
+                continue
+            raw_req, raw_resp = _fmt_http_pair(resp)
+            log_event("agent", "finding",
+                      f"XXE-driven SSRF confirmed on {target.url} (signature: {hit})",
+                      url=target.url, finding="XXE-SSRF internal metadata", source="agent")
+            findings.append(AgentFinding(
+                title="XXE-driven SSRF — Cloud Metadata / Internal Service Access",
+                severity="critical",
+                cwe="CWE-918",
+                attack_type="xxe",
+                evidence=(
+                    f"An XXE entity pointing at an internal endpoint ('{hit}' signature "
+                    f"in the response) proves the XML parser fetches attacker-controlled "
+                    f"URLs server-side.\n\nRequest:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
+                ),
+                confirmed=True,
+                payload=payload[:200],
+                parameter="",
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
+            ))
+            return findings
+
+        # Phase 1: Inline file read (basic entities + inline parameter-entity variants)
+        for payload in inline_payloads[:10]:
             payload = str(payload).strip()
             if not payload:
                 continue
@@ -159,22 +233,33 @@ class XxeAgent(VulnAgent):
                     raw_response=raw_resp[:2000],
                 ))
 
-        # Phase 2: OOB exfiltration via collaborator
-        if collaborator and collaborator.url:
-            collab_url = collaborator.url
-            for payload_template in oob_payloads[:4]:
-                payload = str(payload_template).replace("{{CALLBACK_URL}}", collab_url)
+        # Phase 2: OOB exfiltration via collaborator — token-scoped per payload (the
+        # ssrf_agent pattern: issue → embed → send → settle → was_hit(token)). The old
+        # phase called `collaborator.url` / `await collaborator.poll()` — attributes and
+        # methods that do not exist on CollaboratorService — so run_safe swallowed the
+        # AttributeError and EVERY blind-XXE finding died with it.
+        if collaborator is not None and oob_payloads:
+            import asyncio
+
+            for payload_template in oob_payloads[:6]:
+                token = collaborator.issue_token()
+                collab_url = f"http://{collaborator.host}:{collaborator.port}/{token}"
+                payload = str(payload_template).replace("CALLBACK_URL", collab_url)
                 if collab_url not in payload:
                     continue
 
-                resp = await _send(client, target.method, target.url, _headers, payload, payload=payload[:100])
+                resp = await _send(client, target.method, target.url, _headers, payload,
+                                   payload=payload[:100])
                 if not resp:
                     continue
 
-            # Check for OOB hit
-            import asyncio
-            await asyncio.sleep(3)
-            if await collaborator.poll():
+                # Give the target's parser a moment to resolve the external DTD, then
+                # check THIS payload's token (sub-paths like /<token>/xxe.dtd count —
+                # see CollaboratorService.was_hit).
+                await asyncio.sleep(_OOB_SETTLE_SECONDS)
+                if not collaborator.was_hit(token):
+                    continue
+
                 log_event("agent", "finding",
                           f"XXE OOB exfiltration confirmed on {target.url}",
                           url=target.url, finding="XXE OOB", source="agent")
@@ -185,11 +270,12 @@ class XxeAgent(VulnAgent):
                     attack_type="xxe",
                     evidence=(
                         f"XXE payload with external DTD pointing to {collab_url} triggered "
-                        f"an OOB callback. The XML parser fetches external resources, "
-                        f"confirming blind XXE. Data exfiltration is possible via parameter entities."
+                        f"an OOB callback (collaborator token {token!r} was hit). The XML "
+                        f"parser fetches external resources, confirming blind XXE. Data "
+                        f"exfiltration is possible via parameter entities."
                     ),
                     confirmed=True,
-                    payload="[OOB DTD payload]",
+                    payload=payload[:200],
                     parameter="XML body",
                     url=target.url,
                     request_method=target.method,

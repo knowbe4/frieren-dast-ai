@@ -12,7 +12,6 @@ DELETE /api/code/{id}           — remove job
 
 from __future__ import annotations
 
-import asyncio
 from typing import List, Optional
 
 from fastapi import APIRouter, Query
@@ -20,12 +19,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from dast.proxy.api.context import DashboardContext
+from dast.utils.destructive_paths import destructive_segment
 from dast.utils.logger import get_logger
+from dast.utils.tasks import spawn_tracked
 
 logger = get_logger(__name__)
 
 _MAX_JOBS = 20
 _MAX_SOURCES = 10
+_MAX_HYPOTHESIS_PATH_LEN = 2048
 
 
 class AnalyzeRequest(BaseModel):
@@ -70,9 +72,10 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 _analyses.pop(k, None)
 
         target_url = (body.target_url or "").strip().rstrip("/")
-        asyncio.create_task(
+        spawn_tracked(
             run_analysis(analysis_id, sources, gitlab_token=body.gitlab_token or "",
-                         target_url=target_url)
+                         target_url=target_url),
+            name=f"code-analysis-{analysis_id}",
         )
 
         from dast.proxy.plugin_manager import log_event
@@ -97,7 +100,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 status_code=400,
             )
 
-        asyncio.create_task(enrich_with_ai(analysis_id))
+        spawn_tracked(enrich_with_ai(analysis_id), name=f"code-enrich-{analysis_id}")
 
         from dast.proxy.plugin_manager import log_event
         log_event(
@@ -249,6 +252,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         suggested_payload = str(body.get("suggested_payload", "")).strip()
         analysis_id      = str(body.get("analysis_id", "")).strip()
 
+        # Route paths are short; the cap also bounds the template regexes below
+        # (r'\{([^}]+)\}' is quadratic on a long run of unclosed braces).
+        if len(path) > _MAX_HYPOTHESIS_PATH_LEN:
+            return JSONResponse({"error": "path too long (max 2048 characters)"}, status_code=400)
+
         # Strip method prefix that the LLM sometimes includes in the path
         # e.g. "GET /Account/SignIn/AzureAD" → "/Account/SignIn/AzureAD"
         import re as _re
@@ -271,16 +279,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         probe_method = "GET" if method in _DESTRUCTIVE else method
 
         # ── Safety: block known-destructive path segments ────────────────
-        _DANGEROUS_SEGMENTS = frozenset({
-            "logout", "logoff", "log-out", "log_out", "signout", "sign-out",
-            "sign_out", "end-session", "endsession", "revoke-session",
-            "delete-account", "deleteaccount", "deactivate", "deactivate-account",
-            "close-account", "closeaccount", "cancel-account", "cancelaccount",
-            "unsubscribe", "reset-password", "resetpassword",
-            "change-password", "changepassword", "drop", "truncate",
-        })
-        last_seg = path.rstrip("/").rsplit("/", 1)[-1].lower().split("?")[0]
-        if last_seg in _DANGEROUS_SEGMENTS:
+        if destructive_segment(path):
             return JSONResponse(
                 {"error": f"Path '{path}' is destructive — blocked for safety"},
                 status_code=400,
@@ -492,10 +491,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 request_body=synthetic_body,
                 source="imported",
             )
-            with ctx.store._lock:
-                ctx.store._entries[synthetic_id] = target_entry
-                ctx.store._order.append(synthetic_id)
-            ctx.store._notify(target_entry)
+            ctx.store.add_synthetic_entry(target_entry)
 
         # ── Inject hypothesis context as scan hint ───────────────────────
         attack_type = _vuln_type_to_attack(vuln_type)
@@ -559,10 +555,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     extra_entry.queued_for_scan = True
                     extra_entry.scan_result = None
                     extra_entry.skip_dedup = True  # explicit user action — bypass dedup
-                    with ctx.store._lock:
-                        ctx.store._entries[extra_id] = extra_entry
-                        ctx.store._order.append(extra_id)
-                    ctx.store._notify(extra_entry)
+                    ctx.store.add_synthetic_entry(extra_entry)
                     if ctx.scan_queue_state:
                         ctx.scan_queue_state.enqueue(
                             extra_entry.id, extra_entry.method, extra_entry.url, extra_entry.host
@@ -711,9 +704,19 @@ def _vuln_type_to_attack(vuln_type: str) -> str:
         return "ssrf"
     if any(x in vl for x in ("lfi", "path traversal", "file read", "directory traversal")):
         return "file_read"
+    # Function-level authz (BFLA, vertical privilege escalation) — check BEFORE the
+    # generic auth_bypass/idor branches so "privilege escalation" / "function level" /
+    # "missing authorization" are not swallowed as auth_bypass or mislabelled idor.
+    if any(x in vl for x in ("bfla", "function level", "function-level", "broken function",
+                             "missing authorization", "missing authorisation",
+                             "vertical privilege", "privilege escalation", "privesc",
+                             "role check", "cwe-862", "cwe-863")):
+        return "bfla"
     if any(x in vl for x in ("auth", "bypass", "unauthori", "privilege")):
         return "auth_bypass"
-    if any(x in vl for x in ("idor", "object reference", "access control")):
+    # Object-level authz (IDOR/BOLA) — horizontal, cross-tenant object reference.
+    if any(x in vl for x in ("idor", "bola", "object reference", "object-level",
+                             "horizontal", "access control", "cwe-639")):
         return "idor"
     if any(x in vl for x in ("csrf",)):
         return "csrf"

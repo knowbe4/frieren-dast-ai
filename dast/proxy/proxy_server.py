@@ -15,17 +15,23 @@ The CA cert must be installed once in the browser/OS trust store:
 """
 
 import asyncio
+import ipaddress
 import ssl
 import tempfile
 import os
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.session_store import SessionStore
+from dast.proxy.ws_capture import register_active
+from dast.proxy.ws_relay import is_websocket_upgrade, relay_websocket
+from dast.scanners.active_checks import is_relay_blocked_ip, relay_destination_verdict
 from dast.utils.logger import get_logger
+from dast.utils.tasks import spawn_tracked
 
 logger = get_logger(__name__)
 
@@ -74,6 +80,16 @@ class ProxyServer:
         self._port = port
         self._intercept_store = intercept_store
         self._server: Optional[asyncio.Server] = None
+        # In-flight connection handler tasks. Tracked so stop() can cancel them:
+        # long-lived CONNECT tunnels never close on their own, and on Python 3.12+
+        # Server.wait_closed() blocks until every connection is gone — so without
+        # this, Ctrl+C would hang forever and leave the port bound.
+        self._conn_tasks: set[asyncio.Task] = set()
+        # WebSocket frames relayed through this proxy land in the store's bounded
+        # capture; registering it lets the WS injection agent (which only gets a
+        # CheckTarget) read captured messages and re-check live scope.
+        self._ws_capture = getattr(store, "ws_capture", None)
+        register_active(self._ws_capture, settings)
 
     async def start(self, max_port_attempts: int = 10) -> None:
         """
@@ -92,7 +108,7 @@ class ProxyServer:
             port = requested_port + attempt
             try:
                 self._server = await asyncio.start_server(
-                    self._handle_connection, self._host, port
+                    self._on_client, self._host, port
                 )
                 self._port = port
                 if attempt > 0:
@@ -114,13 +130,110 @@ class ProxyServer:
         ) from last_error
 
     async def stop(self) -> None:
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
+        if not self._server:
+            return
+        self._server.close()
+        # Cancel any in-flight connections (open CONNECT tunnels would otherwise
+        # keep wait_closed() blocked forever) before waiting, with a hard ceiling
+        # so shutdown can never hang and strand the listening port.
+        conn_tasks = list(self._conn_tasks)
+        for task in conn_tasks:
+            task.cancel()
+        try:
+            await asyncio.wait_for(self._server.wait_closed(), timeout=3.0)
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning("Proxy listener close timed out", error=str(exc))
+        # Drive the cancelled connection tasks to completion so they are not
+        # garbage-collected while still pending ("Task was destroyed but it is
+        # pending!" noise on shutdown). Bounded so shutdown can never hang.
+        if conn_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*conn_tasks, return_exceptions=True), timeout=3.0)
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.warning("Proxy connection drain timed out", error=str(exc))
+        self._server = None
+
+    # ------------------------------------------------------------------
+    # Relay guard for non-loopback clients
+    # ------------------------------------------------------------------
+    # The dashboard binds to loopback and trusts loopback traffic. Once this
+    # listener is bound off-loopback, a LAN client could otherwise ask the proxy
+    # to fetch http://127.0.0.1:<dashboard_port>/api/... and get the whole local
+    # API. For such clients the proxy refuses any destination that resolves to
+    # loopback or the any-address (every port) or to this host's own addresses
+    # on Frieren's ports. Loopback clients are not affected.
+
+    def _listen_port(self) -> int:
+        """The port actually bound (``self._port`` is 0 when the OS picked one)."""
+        if self._server and self._server.sockets:
+            return self._server.sockets[0].getsockname()[1]
+        return self._port
+
+    async def _refuse_local_target(
+        self, writer: asyncio.StreamWriter, host: str, port: int,
+    ) -> bool:
+        """Answer 403 and return True when a remote client's destination is local."""
+        verdict = await relay_destination_verdict(host, port, (self._listen_port(),))
+        if verdict is None:
+            return False
+        await self._write_refusal(writer, host, port, verdict)
+        return True
+
+    async def _refuse_connected_addr(
+        self, writer: asyncio.StreamWriter, host: str, port: int, server_addr,
+    ) -> bool:
+        """After an upstream connect that did its own DNS lookup: answer 403 and
+        return True when the address really reached is local (or unknown)."""
+        if server_addr and not is_relay_blocked_ip(str(server_addr[0]), port, (self._listen_port(),)):
+            return False
+        await self._write_refusal(writer, host, port, "local-after-connect")
+        return True
+
+    @staticmethod
+    async def _write_refusal(writer: asyncio.StreamWriter, host: str, port: int, reason: str) -> None:
+        logger.warning("Proxy refused a remote client's request to a local address",
+                       peer=writer.get_extra_info("peername"), host=host, port=port, reason=reason)
+        body = b"Forbidden: this proxy does not relay remote clients to local addresses.\n"
+        try:
+            writer.write(
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"content-type: text/plain\r\n"
+                b"content-length: " + str(len(body)).encode() + b"\r\n"
+                b"connection: close\r\n\r\n" + body
+            )
+            await writer.drain()
+        except Exception:
+            pass
+
+    def _guarded_transport(self) -> httpx.AsyncHTTPTransport:
+        """httpx transport whose connections are refused when the connected
+        address is local (checked before any request byte is sent)."""
+        transport = httpx.AsyncHTTPTransport(verify=False)
+        pool = getattr(transport, "_pool", None)
+        inner = getattr(pool, "_network_backend", None)
+        if inner is None:
+            # httpx/httpcore internals moved: the destination pre-check still applies.
+            logger.warning("Proxy relay guard: cannot check connected addresses on this httpx version")
+            return transport
+        pool._network_backend = _RelayGuardBackend(inner, (self._listen_port(),))
+        return transport
 
     # ------------------------------------------------------------------
     # Connection dispatcher
     # ------------------------------------------------------------------
+
+    async def _on_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """start_server callback. Run the connection handler in a task that is
+        STRONGLY referenced in ``_conn_tasks`` for its whole life, so the task is not
+        garbage-collected while pending (the "Task was destroyed but it is pending!"
+        noise) — asyncio only holds the connection task weakly, and the start_tls
+        transport swap can drop that hold mid-session. spawn_tracked registers the task
+        at creation and discards it (and logs any error) on completion."""
+        spawn_tracked(self._handle_connection(reader, writer),
+                      name="proxy-conn", registry=self._conn_tasks)
 
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -142,19 +255,27 @@ class ProxyServer:
             headers = await _read_headers(reader)
             logger.info("Request received", method=method, target=target, peer=peer)
 
+            # A client that is not on loopback (proxy bound to 0.0.0.0 / a LAN IP)
+            # must not be relayed into this machine: see _refuse_local_target.
+            remote = not _is_loopback_peer(peer)
             if method == "CONNECT":
-                await self._handle_connect(reader, writer, target, headers)
+                await self._handle_connect(reader, writer, target, headers, remote=remote)
             else:
-                await self._handle_http(reader, writer, method, target, headers)
+                await self._handle_http(reader, writer, method, target, headers, remote=remote)
 
         except (ConnectionResetError, asyncio.IncompleteReadError, BrokenPipeError) as e:
             logger.debug("Connection closed by client", peer=peer, error=str(e))
         except Exception as e:
             logger.warning("Proxy connection error", peer=peer, error=str(e), exc_info=True)
         finally:
+            # (registration/discard in _conn_tasks is handled by spawn_tracked in _on_client)
+            # Bounded: after a CONNECT start_tls() upgrade the raw transport's
+            # protocol is swapped for SSLProtocol, so this writer's closed-future
+            # never resolves and an unbounded wait leaked one pending task per
+            # MITM'd HTTPS (and relayed wss://) connection.
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
 
@@ -170,7 +291,33 @@ class ProxyServer:
         url: str,
         headers: dict,
         scheme: str = "http",
+        remote: bool = True,
     ) -> None:
+        # Checked before anything else (WebSocket relay, intercept, history) and
+        # per request, so every request on a kept-alive tunnel is covered.
+        if remote:
+            try:
+                _parsed = urlparse(url)
+                _host = _parsed.hostname or ""
+                _port = _parsed.port or (443 if _parsed.scheme in ("https", "wss") else 80)
+            except ValueError:
+                _host, _port = "", 0
+            if await self._refuse_local_target(writer, _host, _port):
+                return
+
+        # WebSocket handshakes are relayed as a raw upgraded socket — httpx
+        # cannot speak WS and would strip the Upgrade header (hop-by-hop).
+        if is_websocket_upgrade(method, headers):
+            await relay_websocket(
+                reader, writer, url, headers,
+                store=self._store, settings=self._settings, capture=self._ws_capture,
+                # The relay resolves the host again: check the address it reached.
+                refuse_upstream=(
+                    (lambda w, addr: self._refuse_connected_addr(w, _host, _port, addr))
+                    if remote else None),
+            )
+            return
+
         content_length = int(headers.get("content-length", 0))
         body = await reader.read(content_length) if content_length > 0 else None
 
@@ -195,6 +342,10 @@ class ProxyServer:
             try:
                 await asyncio.wait_for(pending._event.wait(), timeout=300.0)
             except asyncio.TimeoutError:
+                # Remove it from the queue too — otherwise a stale item stays in
+                # the Intercept UI forever after its connection is gone.
+                logger.warning("Intercepted request timed out — dropping", url=url)
+                _ic.drop(pending.id)
                 pending.action = "drop"
 
             if pending.action == "drop":
@@ -224,9 +375,16 @@ class ProxyServer:
         # ── End request intercept ──────────────────────────────────────────
 
         # ── Match & Replace (request phase) ───────────────────────────────────
+        _mr_fired = []
         if self._settings and headers.get(_SOURCE_HEADER) is None and headers.get(_CRAWLER_HEADER) is None:
-            url, headers, body = self._settings.apply_to_request(url, headers, body)
+            _req_enc = headers.get("content-encoding", "identity")
+            url, headers, body, _mr_fired = self._settings.apply_to_request(
+                url, headers, body, method=method, content_encoding=_req_enc)
             _path = _urlparse(url).path
+            # Body may have changed size — keep content-length in sync so the
+            # upstream server doesn't hang waiting for bytes that will never arrive.
+            if body is not None and "content-length" in headers:
+                headers["content-length"] = str(len(body))
         # ── End Match & Replace ────────────────────────────────────────────────
 
         hidden = self._settings and self._settings.is_hidden(_path)
@@ -238,8 +396,14 @@ class ProxyServer:
         if hidden:
             entry_id = None
         elif out_of_scope:
+            # Keep source="out-of-scope" (the authoritative scope tag every deny/scope
+            # consumer keys on) but record the x-dast-source as the entry ORIGIN, so a
+            # tool-originated out-of-scope request (e.g. a copilot PUT to an out-of-scope
+            # S3 host) is attributed to its tool instead of looking like stray traffic —
+            # dual-label, without changing what the request is excluded from.
             entry_id = self._store.new_entry(
-                method, url, dict(headers), body, source="out-of-scope"
+                method, url, dict(headers), body,
+                source="out-of-scope", origin=dast_source,
             )
         else:
             source = "crawler" if is_crawler else (dast_source or "proxy")
@@ -258,6 +422,10 @@ class ProxyServer:
                 follow_redirects=False,
                 timeout=httpx.Timeout(connect=10, read=60, write=10, pool=10),
                 verify=False,
+                # Remote clients: re-check the address actually connected to, so a
+                # second DNS answer (rebinding) or an edited URL cannot reach a local
+                # socket. None keeps httpx's default transport for loopback clients.
+                transport=self._guarded_transport() if remote else None,
             ) as client:
                 async with client.stream(
                     method=method, url=url,
@@ -292,9 +460,24 @@ class ProxyServer:
             resp_reason = resp.reason_phrase
 
             # ── Match & Replace (response phase) ──────────────────────────────
-            if self._settings and headers.get(_SOURCE_HEADER) is None:
+            # Track which response rules FIRED (3-I trace) so we use the modified
+            # headers when writing back to the client (below) and can attribute
+            # the rewrite on the history entry. Crawler traffic is now excluded
+            # too — aligned with the request-phase gate above.
+            _resp_mr_applied = False
+            if self._settings and headers.get(_SOURCE_HEADER) is None and headers.get(_CRAWLER_HEADER) is None:
                 resp_headers_dict = dict(resp.headers.multi_items())
-                resp_headers_dict, body_bytes = self._settings.apply_to_response(resp_headers_dict, body_bytes)
+                modified_headers, body_bytes, _resp_fired = self._settings.apply_to_response(
+                    url, dict(resp_headers_dict), body_bytes,
+                    method=method, status=resp_status,
+                    content_encoding=resp.headers.get("content-encoding", "identity"),
+                )
+                if modified_headers != resp_headers_dict:
+                    _resp_mr_applied = True
+                    resp_headers_dict = modified_headers
+                if _resp_fired:
+                    _mr_fired = list(dict.fromkeys(list(_mr_fired) + list(_resp_fired)))
+                    _resp_mr_applied = True
             # ── End Match & Replace ────────────────────────────────────────────
 
             # ── Response intercept phase ───────────────────────────────────────
@@ -330,9 +513,14 @@ class ProxyServer:
             if entry_id:
                 # Build headers dict preserving multiple set-cookie values as a list
                 # so the session store cookie jar sees all of them.
+                # Use modified headers if response match-replace fired.
                 resp_headers_for_store: dict = {}
                 set_cookies = []
-                for k, v in resp.headers.multi_items():
+                header_source = (
+                    resp_headers_dict.items() if _resp_mr_applied
+                    else resp.headers.multi_items()
+                )
+                for k, v in header_source:
                     if k.lower() == "set-cookie":
                         set_cookies.append(v)
                     else:
@@ -346,16 +534,43 @@ class ProxyServer:
                     response_body=body_bytes,
                     duration_ms=duration_ms,
                 )
+                # Rewrite trace (3-I): which match&replace rules fired on this
+                # exchange — replaces the old header-diff heuristic entirely.
+                if _mr_fired:
+                    try:
+                        entry = self._store.get_entry(entry_id)
+                        if entry is not None:
+                            entry.rewritten_by = list(dict.fromkeys(
+                                list(entry.rewritten_by or []) + list(_mr_fired)))
+                    except Exception as _rw_exc:
+                        logger.debug("recording rewritten_by failed",
+                                     url=url, error=str(_rw_exc))
+            elif (hidden and not out_of_scope and dast_source is None
+                  and method == "GET" and resp_status == 200 and body_bytes
+                  and _path.lower().endswith((".js", ".mjs"))):
+                # .js is hidden from history by default, which used to starve
+                # the passive JS route extractor of every bundle.
+                self._store.observe_hidden_script(
+                    url, dict(headers), resp_status,
+                    resp.headers.get("content-type", ""), body_bytes)
 
             # Use multi_items() to preserve duplicate headers (e.g. Set-Cookie).
             # A plain dict comprehension would collapse them, dropping all but
             # the last — which breaks CSRF tokens and CloudFront cookies.
             # Always strip content-length: httpx decompresses the body so the
             # original length is wrong, and we append our own correct value below.
-            resp_header_pairs = [
-                (k, v) for k, v in resp.headers.multi_items()
-                if k.lower() not in _HOP_BY_HOP and k.lower() != "content-length"
-            ]
+            # When response match-replace fired, use the modified headers dict
+            # instead of the original httpx headers.
+            if _resp_mr_applied:
+                resp_header_pairs = [
+                    (k, v) for k, v in resp_headers_dict.items()
+                    if k.lower() not in _HOP_BY_HOP and k.lower() != "content-length"
+                ]
+            else:
+                resp_header_pairs = [
+                    (k, v) for k, v in resp.headers.multi_items()
+                    if k.lower() not in _HOP_BY_HOP and k.lower() != "content-length"
+                ]
             # 304/204/1xx must not carry a body or content-length
             no_body = resp_status in (204, 304) or 100 <= resp_status < 200
             if not no_body:
@@ -388,6 +603,7 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         target: str,
         headers: dict,
+        remote: bool = True,
     ) -> None:
         host = target.split(":")[0]
         try:
@@ -397,10 +613,14 @@ class ProxyServer:
 
         logger.info("CONNECT tunnel", host=host, port=port)
 
+        # Check the host/port this code will actually use, not a re-parse of it.
+        if remote and await self._refuse_local_target(writer, host, port):
+            return
+
         # Bypassed hosts: raw TCP pipe, no MITM
         if self._settings and self._settings.is_bypassed(host):
             logger.debug("Bypassing host", host=host)
-            await self._tcp_tunnel(reader, writer, host, port)
+            await self._tcp_tunnel(reader, writer, host, port, remote=remote)
             return
 
         # Acknowledge the CONNECT tunnel
@@ -412,6 +632,18 @@ class ProxyServer:
         # 200) stays in the kernel buffer during the executor call.  start_tls()
         # internally resumes reading, which delivers those bytes to SSLProtocol.
         writer.transport.pause_reading()
+
+        # Browsers tunnel plain ws:// (and some clients plain http://) through
+        # CONNECT too. Peek — without consuming — at the first tunnelled byte: a
+        # TLS ClientHello starts with 0x16; anything else is cleartext HTTP that
+        # must be served directly instead of failing a TLS handshake.
+        first_byte = await _peek_first_byte(writer)
+        if first_byte is not None and first_byte != 0x16:
+            logger.info("CONNECT tunnel carries cleartext HTTP", host=host, port=port)
+            writer.transport.resume_reading()
+            await self._handle_https_session(reader, writer, host, port, scheme="http",
+                                             remote=remote)
+            return
 
         # Build per-domain SSL context (CPU-bound, run in thread pool).
         cert_pem, key_pem = self._ca.get_leaf_cert(host)
@@ -443,7 +675,7 @@ class ProxyServer:
         tls_writer = asyncio.StreamWriter(ssl_transport, tls_proto, tls_reader, loop)
 
         try:
-            await self._handle_https_session(tls_reader, tls_writer, host, port)
+            await self._handle_https_session(tls_reader, tls_writer, host, port, remote=remote)
         finally:
             try:
                 tls_writer.close()
@@ -457,8 +689,12 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         host: str,
         port: int,
+        scheme: str = "https",
+        remote: bool = True,
     ) -> None:
-        """Handle one or more HTTP requests inside a decrypted TLS tunnel."""
+        """Handle one or more HTTP requests inside a CONNECT tunnel (decrypted
+        TLS, or cleartext when ``scheme`` is "http")."""
+        default_port = 443 if scheme == "https" else 80
         request_count = 0
         while True:
             try:
@@ -484,11 +720,16 @@ class ProxyServer:
             headers = await _read_headers(reader)
             request_count += 1
 
-            scheme = "https"
-            url = f"{scheme}://{host}{':' + str(port) if port != 443 else ''}{path}"
-            logger.info("HTTPS request", method=method, url=url)
+            url = f"{scheme}://{host}{':' + str(port) if port != default_port else ''}{path}"
+            logger.info("Tunnelled request", method=method, url=url)
 
-            await self._handle_http(reader, writer, method, url, headers, scheme="https")
+            await self._handle_http(reader, writer, method, url, headers, scheme=scheme,
+                                    remote=remote)
+
+            # A relayed WebSocket owns the socket until it closes — no further
+            # HTTP requests can follow on this tunnel.
+            if is_websocket_upgrade(method, headers):
+                break
 
             conn = headers.get("connection", "").lower()
             if conn == "close" or parts[2:] == ["HTTP/1.0"]:
@@ -500,6 +741,7 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         host: str,
         port: int,
+        remote: bool = True,
     ) -> None:
         """Raw TCP pipe for bypassed hosts — no MITM, no recording."""
         try:
@@ -508,6 +750,12 @@ class ProxyServer:
             logger.debug("Bypass tunnel connect failed", host=host, error=str(e))
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n")
             await writer.drain()
+            return
+
+        # The connect did its own DNS lookup: check the address it really reached.
+        if remote and await self._refuse_connected_addr(
+                writer, host, port, rem_writer.get_extra_info("peername")):
+            rem_writer.close()
             return
 
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -545,6 +793,50 @@ class ProxyServer:
 # Helpers
 # ------------------------------------------------------------------
 
+def _is_loopback_peer(peer) -> bool:
+    """True when the client socket's address is loopback. Unknown means remote."""
+    try:
+        ip = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
+    except (TypeError, IndexError, ValueError):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+class _RelayRefusedError(OSError):
+    """Raised when an upstream connection for a remote client reached a local address."""
+
+
+class _RelayGuardBackend:
+    """httpcore network backend wrapper: after each TCP connect, refuse (and close)
+    the stream when the address actually connected to is local. Closes the gap
+    between the destination pre-check and httpx's own DNS lookup."""
+
+    def __init__(self, inner, extra_ports: "tuple[int, ...]") -> None:
+        self._inner = inner
+        self._extra_ports = extra_ports
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        stream = await self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address,
+            socket_options=socket_options,
+        )
+        server_addr = stream.get_extra_info("server_addr")
+        if not server_addr or is_relay_blocked_ip(str(server_addr[0]), port, self._extra_ports):
+            await stream.aclose()
+            logger.warning("Proxy refused a remote client's request to a local address",
+                           host=host, port=port, reason="local-after-connect")
+            raise _RelayRefusedError(f"connection to {host}:{port} reached a local address")
+        return stream
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise _RelayRefusedError("unix sockets are not relayed for remote clients")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
 async def _read_headers(reader: asyncio.StreamReader) -> dict:
     headers: dict = {}
     while True:
@@ -555,6 +847,39 @@ async def _read_headers(reader: asyncio.StreamReader) -> dict:
             k, _, v = hline.decode("utf-8", errors="replace").partition(":")
             headers[k.strip().lower()] = v.strip()
     return headers
+
+
+async def _peek_first_byte(
+    writer: asyncio.StreamWriter, timeout: float = 15.0, interval: float = 0.01,
+) -> Optional[int]:
+    """Return the first pending byte on the (read-paused) client socket without
+    consuming it, or None on timeout/close/error. Uses MSG_PEEK on a dup of the
+    transport's socket so the byte stays in the kernel buffer for start_tls()."""
+    import socket as _socket
+    transport_sock = writer.get_extra_info("socket")
+    if transport_sock is None:
+        return None
+    try:
+        peek_sock = transport_sock.dup()
+    except OSError as exc:
+        logger.debug("CONNECT peek: dup failed", error=str(exc))
+        return None
+    try:
+        peek_sock.setblocking(False)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data = peek_sock.recv(1, _socket.MSG_PEEK)
+            except (BlockingIOError, InterruptedError):
+                await asyncio.sleep(interval)
+                continue
+            except OSError as exc:
+                logger.debug("CONNECT peek failed", error=str(exc))
+                return None
+            return data[0] if data else None
+        return None
+    finally:
+        peek_sock.close()
 
 
 def _build_server_ssl_ctx(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:

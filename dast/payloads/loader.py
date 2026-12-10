@@ -6,6 +6,7 @@ Provides typed access to payload lists and detection signatures.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 from typing import Any, Dict, List
 
@@ -13,10 +14,36 @@ import yaml
 
 _PAYLOADS_DIR = os.path.dirname(__file__)
 
+# Category names are file stems in this directory (sqli, graphql_abuse, ...).
+_CATEGORY_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def _payload_path(filename: str) -> str:
+    """Absolute path of ``<category>.yaml`` directly inside the payloads directory.
+
+    Some categories arrive from outside (Intruder ``attack_types`` in a request
+    body, configured attack types), so the name must match _CATEGORY_RE and name
+    an existing file here. Raises ValueError for a malformed name and
+    FileNotFoundError for an unknown one (what callers already handle)."""
+    stem, ext = os.path.splitext(filename if isinstance(filename, str) else "")
+    if ext != ".yaml" or not _CATEGORY_RE.fullmatch(stem):
+        raise ValueError("invalid payload category")
+    base = os.path.realpath(_PAYLOADS_DIR)
+    path = os.path.realpath(os.path.join(base, filename))
+    # Normalise, then prefix-check (the recognised containment idiom) BEFORE any
+    # filesystem call on the path, isfile() included.
+    if not path.startswith(base + os.sep):
+        raise FileNotFoundError("unknown payload category")
+    if os.path.dirname(path) != base:
+        raise FileNotFoundError("unknown payload category")
+    if not os.path.isfile(path):
+        raise FileNotFoundError("unknown payload category")
+    return path
+
 
 @lru_cache(maxsize=None)
 def _load(filename: str) -> Dict[str, Any]:
-    path = os.path.join(_PAYLOADS_DIR, filename)
+    path = _payload_path(filename)
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 

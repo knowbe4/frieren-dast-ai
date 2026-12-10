@@ -45,12 +45,43 @@ _INTERNAL_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# SQL-error signatures (incl. DuckDB) reused from the one source of truth in sqli.yaml, so a SQL
+# error surfaced in a GraphQL errors[] message is flagged as a possible SQL injection. Compiled
+# lazily (the loader caches the YAML). The fragments are regexes — join unescaped, like the agent.
+_SQL_ERROR_SIG_RE: Optional[re.Pattern] = None
+
+
+def _sql_error_re() -> re.Pattern:
+    global _SQL_ERROR_SIG_RE
+    if _SQL_ERROR_SIG_RE is None:
+        try:
+            from dast.payloads.loader import get_signatures
+            sigs = get_signatures("sqli", "error_signatures") or []
+        except Exception:
+            sigs = []
+        _SQL_ERROR_SIG_RE = re.compile("|".join(sigs) if sigs else r"(?!x)x", re.IGNORECASE)
+    return _SQL_ERROR_SIG_RE
+
+# A `/graphql` path *segment*: /graphql, /graphql/, /graphql/<suffix>, /api/graphql.
+# Deliberately a segment match, not a bare substring, so /graphql-docs and the like
+# do not false-positive.
+GRAPHQL_PATH_RE = re.compile(r"/graphql(?:/|$)", re.IGNORECASE)
+
+
+def graphql_path_matches(path: str) -> bool:
+    """True when a URL path targets a GraphQL endpoint by path convention.
+
+    Shared by the analyzer and the introspection plugin so both agree on what counts
+    as a GraphQL endpoint by path — otherwise one matched `/graphql/<suffix>` (e.g.
+    `/graphql/dashboards`) while the other, keyed on an exact trailing `/graphql`,
+    missed it and never registered the endpoint for introspection."""
+    return bool(GRAPHQL_PATH_RE.search(path or ""))
+
 
 def _is_graphql(entry: "ProxyEntry") -> bool:
     if entry.method != "POST":
         return False
-    path = (entry.path or "").lower()
-    if "/graphql" in path:
+    if graphql_path_matches(entry.path or ""):
         return True
     if entry.request_body:
         try:
@@ -63,8 +94,8 @@ def _is_graphql(entry: "ProxyEntry") -> bool:
                         isinstance(item, dict) and isinstance(item.get("query"), str)
                         for item in items
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("failed to parse request body for GraphQL detection", error=str(exc))
     return False
 
 
@@ -99,7 +130,7 @@ def _analyze(entry: "ProxyEntry") -> List[dict]:
         q = req_body.get("query", "")
         if isinstance(q, str) and "__schema" in q:
             is_introspection = True
-    if is_introspection and entry.status_code == 200:
+    if is_introspection and entry.response_status == 200:
         schema = (resp_data.get("data") or {}).get("__schema") if isinstance(resp_data, dict) else None
         if schema:
             type_count = len(schema.get("types") or [])
@@ -120,7 +151,7 @@ def _analyze(entry: "ProxyEntry") -> List[dict]:
     # ── 2. Batching allowed ──────────────────────────────────────────────
     if isinstance(req_body, list) and len(req_body) > 1:
         all_gql = all(isinstance(op, dict) and "query" in op for op in req_body)
-        if all_gql and entry.status_code == 200:
+        if all_gql and entry.response_status == 200:
             findings.append({
                 "title": "GraphQL Batching Enabled",
                 "severity": "low",
@@ -174,6 +205,29 @@ def _analyze(entry: "ProxyEntry") -> List[dict]:
             "validated_by": ["passive"],
         })
 
+    # ── 4b. SQL error in a GraphQL errors[] message (possible SQL injection) ──
+    # A raw DBMS error (incl. DuckDB) surfaced in an errors[].message is high-signal: the SPA's
+    # own input reached the SQL parser. Scoped to errors[].message (not the whole body) to keep
+    # the broad passive stream's false-positive rate down.
+    if isinstance(resp_data, dict):
+        err_list = resp_data.get("errors") or []
+        for err in (err_list if isinstance(err_list, list) else []):
+            msg = err.get("message", "") if isinstance(err, dict) else ""
+            if isinstance(msg, str) and _sql_error_re().search(msg):
+                findings.append({
+                    "title": "SQL error disclosed in GraphQL response (possible SQL injection)",
+                    "severity": "high",
+                    "cwe": "CWE-89",
+                    "attack_type": "sqli",
+                    "evidence": (
+                        "A GraphQL errors[] message contains a database error signature, which "
+                        "means user input reached the SQL layer. Message: " + msg[:300]
+                    ),
+                    "confirmed": True,
+                    "validated_by": ["passive"],
+                })
+                break
+
     # ── 5. Verbose error extensions ──────────────────────────────────────
     if isinstance(resp_data, dict):
         errors = resp_data.get("errors") or []
@@ -202,22 +256,30 @@ def _analyze(entry: "ProxyEntry") -> List[dict]:
         has_csrf = bool(
             csrf_headers & {"x-csrf-token", "x-xsrf-token", "x-requested-with"}
         )
-        origin = entry.request_headers.get("origin", "")
-        has_content_type_json = "application/json" in entry.request_headers.get(
-            "content-type", ""
-        ).lower()
-        if is_mutation and not has_csrf and entry.status_code == 200:
-            # Simple requests with content-type: application/json are not CSRF-safe by default
+        lowered_headers = {k.lower(): v for k, v in entry.request_headers.items()}
+        # CSRF needs ambient credentials: a browser attaches cookies cross-site, never
+        # an Authorization header. Bearer-authenticated endpoints are not CSRF-able.
+        uses_cookie_auth = "cookie" in lowered_headers and "authorization" not in lowered_headers
+        has_content_type_json = "application/json" in lowered_headers.get("content-type", "").lower()
+        if is_mutation and not has_csrf and uses_cookie_auth and entry.response_status == 200:
+            # A cross-site page cannot send Content-Type: application/json without a
+            # CORS preflight, so a JSON-only endpoint is exploitable only if it ALSO
+            # accepts text/plain or form bodies — unverified passively, so lower severity.
+            preflight_note = (
+                " The request used Content-Type: application/json, which forces a CORS "
+                "preflight cross-site; exploitable only if the endpoint also accepts "
+                "text/plain or form-encoded bodies (not verified)."
+                if has_content_type_json else ""
+            )
             findings.append({
                 "title": "GraphQL Mutation Without CSRF Token",
-                "severity": "medium",
+                "severity": "low" if has_content_type_json else "medium",
                 "cwe": "CWE-352",
                 "attack_type": "graphql",
                 "evidence": (
-                    f"GraphQL mutation submitted without a CSRF token header "
-                    f"(no X-CSRF-Token / X-XSRF-Token / X-Requested-With). "
-                    f"If the endpoint accepts cookies for auth, cross-origin mutation "
-                    f"may be possible from an attacker-controlled page."
+                    f"GraphQL mutation submitted with cookie authentication and without a "
+                    f"CSRF token header (no X-CSRF-Token / X-XSRF-Token / X-Requested-With)."
+                    f"{preflight_note}"
                 ),
                 "confirmed": False,
                 "validated_by": ["passive"],
@@ -260,14 +322,12 @@ async def _llm_validate_finding(
     resp_text: str,
 ) -> dict:
     """Run the finding through an LLM to confirm or reject. Returns updated finding dict."""
-    try:
-        from dast.ai.bedrock_client import invoke_json, get_fast_model
-        from dast.ai.payload_generator import _sanitize_for_prompt
-    except ImportError:
-        return finding
+    from dast.ai.bedrock_client import get_fast_model, invoke_json
+    from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
+    from dast.ai.schemas import GQL_VALIDATE_SCHEMA
 
-    safe_req = _sanitize_for_prompt(req_body_text[:1500], 1500) if req_body_text else "(none)"
-    safe_resp = _sanitize_for_prompt(resp_text[:1500], 1500) if resp_text else "(none)"
+    safe_req = wrap_untrusted(req_body_text[:1500], "request_body", max_len=1500) if req_body_text else "(none)"
+    safe_resp = wrap_untrusted(resp_text[:1500], "response_body", max_len=1500) if resp_text else "(none)"
 
     user_msg = (
         f"Finding title: {finding['title']}\n"
@@ -278,16 +338,23 @@ async def _llm_validate_finding(
         f"Response body (first 1500 chars):\n{safe_resp}\n\n"
         f"Request method: {entry.method}\n"
         f"URL: {entry.url}\n"
-        f"Status: {entry.status_code}\n"
+        f"Status: {entry.response_status}\n"
         f"Auth headers present: {bool({'authorization', 'cookie'} & {k.lower() for k in entry.request_headers})}\n"
     )
 
     try:
-        result = await invoke_json(
-            system=_SYSTEM_GQL_VALIDATE,
-            user=user_msg,
-            model_id=get_fast_model(),
-            required_keys=["confirmed", "confidence", "reasoning"],
+        import asyncio
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None,
+            lambda: invoke_json(
+                system=_SYSTEM_GQL_VALIDATE + UNTRUSTED_CONTENT_DIRECTIVE,
+                user=user_msg,
+                model_id=get_fast_model(),
+                temperature=0,
+                schema=GQL_VALIDATE_SCHEMA,
+                purpose="graphql_validate",
+            ),
         )
         updated = dict(finding)
         updated["confirmed"] = bool(result.get("confirmed"))

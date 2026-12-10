@@ -133,9 +133,21 @@ async function loadAiStatus() {
           tierSuffix = ` [${parts.join(' · ')}]`;
         }
       } catch(_) {}
-      lbl.textContent = `AI: ${model}${tierSuffix}${s.aws_identity ? ' · ' + s.aws_identity : ''}`;
+      const text = `${model}${tierSuffix}${s.aws_identity ? ' · ' + s.aws_identity : ''}`;
+      lbl.textContent = 'AI: ';
+      if (s.ai_local) {
+        // Make a local model server unmistakable in the top bar (built from DOM
+        // nodes, never innerHTML, so a model name cannot inject markup).
+        const pill = document.createElement('span');
+        pill.textContent = 'LOCAL';
+        pill.style.cssText = 'background:var(--orange);color:#000;font-weight:700;font-size:9px;'
+          + 'letter-spacing:.5px;padding:1px 5px;border-radius:3px;margin-right:5px;vertical-align:1px';
+        lbl.appendChild(pill);
+      }
+      lbl.appendChild(document.createTextNode(text));
       lbl.style.color  = 'var(--txt)';
-      lbl.title = `Model: ${s.ai_model}\nAttack types: ${(s.attack_types||[]).join(', ')}`;
+      lbl.title = `${s.ai_local ? 'Local model server (slower, less accurate than Claude)\n' : ''}`
+        + `Model: ${s.ai_model}\nAttack types: ${(s.attack_types||[]).join(', ')}`;
     } else {
       dot.style.background = 'var(--red)';
       lbl.textContent = 'AI: not connected';
@@ -153,6 +165,43 @@ async function loadAiStatus() {
     document.getElementById('ai-lbl').textContent = 'AI: unknown';
     setTimeout(loadAiStatus, 3000);
   }
+}
+
+// ── MCP server status badge ────────────────────────────────────────────
+// The MCP server (`dast-ai mcp`) is a separate process that posts heartbeats
+// to the dashboard; this polls /api/mcp/status so the top-bar badge reflects
+// whether an MCP server is currently connected to this instance.
+let _mcpStatusTimer = null;
+
+async function loadMcpStatus() {
+  const dot = document.getElementById('mcp-dot');
+  const lbl = document.getElementById('mcp-lbl');
+  if (!dot || !lbl) return;
+  try {
+    const s = await fetch('/api/mcp/status').then(r => r.json());
+    if (s.connected) {
+      dot.style.background = 'var(--green)';
+      lbl.textContent = 'MCP: connected';
+      lbl.style.color = 'var(--txt)';
+      lbl.title = 'MCP server (dast-ai mcp) connected · last seen '
+                + Math.round(s.last_seen_seconds_ago || 0) + 's ago';
+    } else {
+      dot.style.background = '#555';
+      lbl.textContent = 'MCP: off';
+      lbl.style.color = 'var(--txt2)';
+      lbl.title = 'No MCP server connected. Start one with: uv run dast-ai mcp';
+    }
+  } catch (_) {
+    dot.style.background = '#555';
+    lbl.textContent = 'MCP: off';
+    lbl.style.color = 'var(--txt2)';
+  }
+}
+
+function startMcpStatusPolling() {
+  loadMcpStatus();
+  if (_mcpStatusTimer) clearInterval(_mcpStatusTimer);
+  _mcpStatusTimer = setInterval(loadMcpStatus, 10000);
 }
 
 // ── file picker handlers ───────────────────────────────────────────────
@@ -222,14 +271,6 @@ async function onSettingsFileSelected(event) {
 
 // ── sessions ────────────────────────────────────────────────────────────
 
-function showSessionsPanel() {
-  document.getElementById('sessions-overlay').style.display = 'flex';
-  // pre-fill name input from current session name
-  document.getElementById('new-session-name').value =
-    document.getElementById('session-name').value || 'Untitled session';
-  loadSessionsList();
-}
-
 function hideSessionsPanel() {
   document.getElementById('sessions-overlay').style.display = 'none';
 }
@@ -255,10 +296,10 @@ async function loadSessionsList() {
             ${s.description ? ' · ' + esc(s.description) : ''}
           </div>
         </div>
-        <button class="tbtn pri" onclick="loadSession('${esc(s.id)}','${esc(s.name)}')">Open</button>
+        <button class="tbtn pri" onclick="loadSession(${jsArg(s.id)},${jsArg(s.name)})">Open</button>
         <a class="tbtn" href="/api/sessions/${esc(s.id)}/download" download="${esc(s.name)}.json"
            style="text-decoration:none">Export</a>
-        <button class="tbtn del" onclick="deleteSession('${esc(s.id)}')">Delete</button>
+        <button class="tbtn del" onclick="deleteSession(${jsArg(s.id)})">Delete</button>
       </div>`).join('');
   } catch(e) {
     el.innerHTML = '<div class="empty">Failed to load sessions</div>';
@@ -295,10 +336,6 @@ function _setCurrentSession(id, name) {
     localStorage.removeItem('dast-session-name');
     localStorage.removeItem('dast-session-boot');
   }
-}
-
-function _autoSaveAvailable() {
-  return _autoSaveFileHandle !== null || !window.showSaveFilePicker;
 }
 
 function _showAutoSaveLabel(show) {
@@ -460,10 +497,14 @@ function fmtBytes(n) {
 }
 
 // Returns a Promise<boolean> — resolves true on Confirm, false on Cancel.
+// Keyboard: Escape cancels, Enter confirms, Tab is trapped inside the dialog.
 function confirmDlg(message) {
   return new Promise(resolve => {
     const overlay = document.createElement('div');
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:9999;display:flex;align-items:center;justify-content:center';
+    overlay.className = 'modal-overlay';
+    overlay.style.zIndex = '9999';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
     const box = document.createElement('div');
     box.style.cssText = 'background:var(--bg);border:1px solid var(--bdr);border-radius:4px;padding:20px 24px;min-width:300px;max-width:420px;display:flex;flex-direction:column;gap:16px;box-shadow:0 8px 32px rgba(0,0,0,.5)';
     box.innerHTML = `
@@ -474,11 +515,22 @@ function confirmDlg(message) {
       </div>`;
     overlay.appendChild(box);
     document.body.appendChild(overlay);
-    const cleanup = val => { overlay.remove(); resolve(val); };
-    box.querySelector('#_cdlg_cancel').onclick  = () => cleanup(false);
-    box.querySelector('#_cdlg_confirm').onclick = () => cleanup(true);
+    const cleanup = val => { document.removeEventListener('keydown', onKey, true); overlay.remove(); resolve(val); };
+    const cancelBtn = box.querySelector('#_cdlg_cancel');
+    const confirmBtn = box.querySelector('#_cdlg_confirm');
+    cancelBtn.onclick  = () => cleanup(false);
+    confirmBtn.onclick = () => cleanup(true);
     overlay.onclick = e => { if (e.target === overlay) cleanup(false); };
-    box.querySelector('#_cdlg_cancel').focus();
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); cleanup(false); }
+      else if (e.key === 'Enter') { e.preventDefault(); cleanup(true); }
+      else if (e.key === 'Tab') {  // trap focus between the two buttons
+        e.preventDefault();
+        (document.activeElement === confirmBtn ? cancelBtn : confirmBtn).focus();
+      }
+    }
+    document.addEventListener('keydown', onKey, true);
+    cancelBtn.focus();
   });
 }
 

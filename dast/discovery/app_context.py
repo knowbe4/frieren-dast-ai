@@ -27,7 +27,9 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Optional
 
+from dast.ai.prompt_safety import describe_auth_header
 from dast.utils.logger import get_logger
+from dast.utils.tasks import spawn_tracked
 
 if TYPE_CHECKING:
     from dast.proxy.session_store import ProxyEntry, SessionStore
@@ -307,7 +309,7 @@ class AppContextWorker:
                 f"{e.method} {_sanitize(e.path, 100)} → {e.response_status}"
                 + (f" | body={req_preview}" if req_preview else "")
                 + (f" | resp={resp_preview}" if resp_preview else "")
-                + (f" | auth={_sanitize(auth_hdr[:60])}" if auth_hdr else "")
+                + (f" | auth={describe_auth_header(auth_hdr)}" if auth_hdr else "")
                 + (f" | cookie_names={_cookie_names(cookie_hdr)}" if cookie_hdr else "")
             )
 
@@ -334,10 +336,12 @@ class AppContextWorker:
 
         try:
             from dast.ai import bedrock_client
+            from dast.ai.schemas import APP_CONTEXT_SCHEMA
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
                 None,
-                lambda: bedrock_client.invoke_json(system=_SYSTEM, user=user, max_tokens=3000),
+                lambda: bedrock_client.invoke_json(system=_SYSTEM, user=user, max_tokens=3000,
+                                                   schema=APP_CONTEXT_SCHEMA, purpose="app_context"),
             )
             self._apply_result(host, result, len(entries))
             logger.info(
@@ -354,25 +358,36 @@ class AppContextWorker:
         existing.app_type = result.get("app_type") or existing.app_type
         existing.auth_model = result.get("auth_model") or existing.auth_model
 
-        for rt in result.get("resource_types", []):
-            rt = str(rt)[:60]
+        for rt in result.get("resource_types") or []:
+            if not isinstance(rt, str):
+                continue
+            rt = rt[:60]
             if rt not in existing.resource_types:
                 existing.resource_types.append(rt)
         existing.resource_types = existing.resource_types[:20]
 
-        for pl in result.get("privilege_levels", []):
-            pl = str(pl)[:60]
+        for pl in result.get("privilege_levels") or []:
+            if not isinstance(pl, str):
+                continue
+            pl = pl[:60]
             if pl not in existing.privilege_levels:
                 existing.privilege_levels.append(pl)
         existing.privilege_levels = existing.privilege_levels[:10]
 
-        for flow in result.get("interesting_flows", []):
-            flow = str(flow)[:120]
+        for flow in result.get("interesting_flows") or []:
+            if not isinstance(flow, str):
+                continue
+            flow = flow[:120]
             if flow not in existing.interesting_flows:
                 existing.interesting_flows.append(flow)
         existing.interesting_flows = existing.interesting_flows[:10]
 
-        for h in result.get("vuln_hypotheses", [])[:10]:
+        raw_hypotheses = result.get("vuln_hypotheses") or []
+        if not isinstance(raw_hypotheses, list):
+            raw_hypotheses = []
+        for h in raw_hypotheses[:10]:
+            if not isinstance(h, dict):
+                continue
             hyp = VulnHypothesis(
                 attack_type=str(h.get("attack_type", ""))[:40],
                 endpoint=str(h.get("endpoint", ""))[:100],
@@ -422,7 +437,7 @@ class AppContextWorker:
                 logger.warning("AppContextWorker: session intelligence write-back failed", host=host, error=str(exc))
 
         # Act on new high/medium priority hypotheses immediately
-        asyncio.ensure_future(self._act_on_hypotheses(host, existing))
+        spawn_tracked(self._act_on_hypotheses(host, existing), name=f"app-context-hypotheses-{host}")
 
 
     async def _act_on_hypotheses(self, host: str, profile: AppProfile) -> None:
@@ -596,18 +611,16 @@ class AppContextWorker:
 
         best = None
         best_ts = 0.0
-        with self._store._lock:
-            for eid in reversed(self._store._order):
-                e = self._store._entries.get(eid)
-                if not e or e.host != host or e.method != method:
-                    continue
-                if e.source in ("agent", "imported"):
-                    continue
-                ep = e.path.split("?")[0]
-                if ep == path or (path_prefix and ep.startswith(path_prefix + "/")):
-                    if e.ts > best_ts:
-                        best = e
-                        best_ts = e.ts
+        for e in self._store.entries_newest_first():
+            if e.host != host or e.method != method:
+                continue
+            if e.source in ("agent", "imported"):
+                continue
+            ep = e.path.split("?")[0]
+            if ep == path or (path_prefix and ep.startswith(path_prefix + "/")):
+                if e.ts > best_ts:
+                    best = e
+                    best_ts = e.ts
         return best
 
 

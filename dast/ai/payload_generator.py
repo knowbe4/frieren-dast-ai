@@ -12,7 +12,48 @@ This replaces static wordlists with adaptive, context-aware fuzzing.
 from typing import List, Optional
 
 from dast.ai import bedrock_client
+from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
+from dast.ai.schemas import PAYLOAD_GEN_SCHEMA, PAYLOAD_MUTATION_SCHEMA
 from dast.models import AttackAttempt, AttackPayload, Endpoint
+from dast.payloads.loader import get_all_payloads
+from dast.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Per-type ceiling for the deterministic fallback so a seed×param cross-product stays bounded.
+_SEED_PAYLOAD_CAP = 8
+
+
+def _deterministic_seeds(endpoint: Endpoint, attack_types: List[str]) -> List[AttackPayload]:
+    """Static payloads from the YAML wordlists, cross-producted with the endpoint's parameters.
+
+    Used as the refusal-proof fallback when the LLM payload generator is blocked by the gateway's
+    content-safety layer (AiContentBlockedError): detection must not depend on a model that can be
+    refused. Only attack types that have a payload YAML (sqli/xss/ssti/lfi/...) contribute."""
+    params = endpoint.parameters or []
+    out: List[AttackPayload] = []
+    for attack_type in attack_types:
+        try:
+            seeds = get_all_payloads(attack_type)[:_SEED_PAYLOAD_CAP]
+        except Exception:
+            seeds = []
+        if not seeds:
+            continue
+        if params:
+            for p in params:
+                for value in seeds:
+                    out.append(AttackPayload(
+                        value=value, attack_type=attack_type,
+                        injection_point=p.name, injection_location=p.location,
+                        rationale="deterministic YAML seed (LLM payload generation unavailable)"))
+        else:
+            # No declared params (e.g. a GET with a single query value): place in the query.
+            for value in seeds:
+                out.append(AttackPayload(
+                    value=value, attack_type=attack_type,
+                    injection_point="q", injection_location="query",
+                    rationale="deterministic YAML seed (LLM payload generation unavailable)"))
+    return out
 
 _SYSTEM_PAYLOAD_GEN = """\
 You are an expert web application penetration tester.
@@ -26,13 +67,13 @@ Rules:
 - For GraphQL endpoints, generate introspection and mutation attacks
 - For APIs with IDs (numeric, UUID), include IDOR payloads with adjacent IDs
 - Keep payloads concise and precise
-"""
+""" + UNTRUSTED_CONTENT_DIRECTIVE
 
 _SYSTEM_MUTATION = """\
 You are an expert web application penetration tester running an iterative attack loop.
 You have sent an attack payload and received a response. Decide the next action.
 Respond ONLY with JSON matching the schema requested.
-"""
+""" + UNTRUSTED_CONTENT_DIRECTIVE
 
 
 def generate_payloads(endpoint: Endpoint, attack_types: List[str]) -> List[AttackPayload]:
@@ -59,10 +100,18 @@ Respond with JSON array. Each item must have:
 Generate up to 10 payloads, prioritized by likelihood of success."""
 
     try:
-        result = bedrock_client.invoke_json(system=_SYSTEM_PAYLOAD_GEN, user=user)
+        result = bedrock_client.invoke_json(system=_SYSTEM_PAYLOAD_GEN, user=user,
+                                            schema=PAYLOAD_GEN_SCHEMA,
+                                            purpose="payload_gen")
         payloads = []
         items = result if isinstance(result, list) else result.get("payloads", [])
+        if not isinstance(items, list):
+            logger.warning("AI payload generation returned a non-list", type=type(items).__name__)
+            return []
         for item in items:
+            if not isinstance(item, dict):
+                logger.warning("Skipping malformed generated payload", type=type(item).__name__)
+                continue
             payloads.append(AttackPayload(
                 value=str(item.get("value", "")),
                 attack_type=str(item.get("attack_type", "unknown")),
@@ -71,7 +120,15 @@ Generate up to 10 payloads, prioritized by likelihood of success."""
                 rationale=str(item.get("rationale", "")),
             ))
         return payloads
-    except Exception as e:
+    except bedrock_client.AiContentBlockedError:
+        # The gateway refused the payload-generation content. Detection must not depend on a model
+        # that can be refused — fall back to the static YAML seeds so the scan still runs.
+        seeds = _deterministic_seeds(endpoint, attack_types)
+        logger.warning("AI payload generation blocked by safety classifier — using "
+                       "deterministic YAML seeds", seed_count=len(seeds))
+        return seeds
+    except Exception as exc:
+        logger.warning("AI payload generation failed", error=str(exc))
         return []
 
 
@@ -83,7 +140,6 @@ def mutate_payload(
     Given a previous attack attempt and its response, generate a mutated payload.
     Returns None if the AI determines no further mutation is worthwhile.
     """
-    req = previous_attempt.request
     resp = previous_attempt.response
 
     user = f"""Previous attempt (iteration {iteration}):
@@ -93,7 +149,7 @@ Injection point: {previous_attempt.payload.injection_point} ({previous_attempt.p
 
 Response:
   Status: {resp.status_code if resp else "N/A"}
-  Body (first 1000 chars): {_sanitize_for_prompt(resp.body, 1000) if resp else ""}
+  Body (first 1000 chars): {wrap_untrusted(resp.body, "target_response", 1000) if resp else ""}
 
 Based on this response, should we:
 A) Try a mutated payload (describe it)
@@ -114,7 +170,9 @@ Respond with JSON:
 (new_payload is required only when action is mutate or different_param)"""
 
     try:
-        result = bedrock_client.invoke_json(system=_SYSTEM_MUTATION, user=user)
+        result = bedrock_client.invoke_json(system=_SYSTEM_MUTATION, user=user,
+                                            schema=PAYLOAD_MUTATION_SCHEMA,
+                                            purpose="payload_mutation")
         if result.get("action") == "stop":
             return None
 
@@ -133,30 +191,6 @@ Respond with JSON:
         return None
 
 
-def _sanitize_for_prompt(text: str, max_len: int) -> str:
-    """
-    Truncate and strip prompt-injection patterns from untrusted content
-    before embedding it in an LLM prompt.
-    Removes common jailbreak / override markers while preserving normal text.
-    """
-    import re
-    truncated = text[:max_len]
-    # Remove lines that look like system-prompt override attempts
-    injection_pattern = re.compile(
-        r"(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|context)"
-        r"|system\s*:\s*you\s+are"
-        r"|<\s*/?system\s*>"
-        r"|\[INST\]|\[/INST\]"
-        r"|###\s*instruction"
-        r"|---\s*new\s+prompt"
-        r"|forget\s+(everything|all)\s+(above|previous)"
-        r"|you\s+are\s+now\s+(a\s+)?(different|new)\s+(ai|assistant|model))",
-        re.IGNORECASE,
-    )
-    sanitized = injection_pattern.sub("[redacted]", truncated)
-    return sanitized
-
-
 def _describe_endpoint(endpoint: Endpoint) -> str:
     params = "\n".join(
         f"  - {p.name} ({p.location}, type={p.inferred_type}): {p.value!r}"
@@ -164,7 +198,7 @@ def _describe_endpoint(endpoint: Endpoint) -> str:
     )
     sample_resp_preview = ""
     if endpoint.sample_response:
-        sample_resp_preview = f"\nSample response ({endpoint.sample_response.status_code}):\n{_sanitize_for_prompt(endpoint.sample_response.body, 500)}"
+        sample_resp_preview = f"\nSample response ({endpoint.sample_response.status_code}):\n{wrap_untrusted(endpoint.sample_response.body, 'target_response', 500)}"
 
     return (
         f"URL: {endpoint.url}\n"

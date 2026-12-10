@@ -1,6 +1,20 @@
 // ── Mode switcher ──────────────────────────────────────────────────────────
 let _aiMode = false;
-let _autoScanBeforeAiMode = false; // remember checkbox state before AI mode
+let _autoScanEnabled = false;      // current server-side auto-scan state
+let _autoScanBeforeAiMode = false; // remember state before AI mode
+
+// Enable/disable auto-scanning of in-scope traffic. AI mode turns this on for
+// the duration and restores the prior state on exit.
+async function setAutoScan(enabled) {
+  _autoScanEnabled = enabled;
+  try {
+    await fetch('/api/ai/auto-scan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+  } catch (_) {}
+}
 
 async function setMode(mode) {
   _aiMode = mode === 'ai';
@@ -12,26 +26,19 @@ async function setMode(mode) {
 
   const manual = document.getElementById('pill-manual');
   const ai     = document.getElementById('pill-ai');
-  const autoScanCb = document.getElementById('ai-auto-scan');
 
   if (_aiMode) {
     manual.classList.remove('on'); ai.classList.add('on');
     ai.style.background = 'var(--green)';
-    // Save current auto-scan state and enable it in AI mode
-    if (autoScanCb) {
-      _autoScanBeforeAiMode = autoScanCb.checked;
-      autoScanCb.checked = true;
-      toggleAutoScan(autoScanCb);
-    }
+    // Save current auto-scan state and enable it in AI mode.
+    _autoScanBeforeAiMode = _autoScanEnabled;
+    await setAutoScan(true);
     showToast('AI mode — auto-scanning all in-scope traffic');
   } else {
     ai.classList.remove('on'); ai.style.background = '';
     manual.classList.add('on');
-    // Restore auto-scan to what it was before AI mode
-    if (autoScanCb) {
-      autoScanCb.checked = _autoScanBeforeAiMode;
-      toggleAutoScan(autoScanCb);
-    }
+    // Restore auto-scan to what it was before AI mode.
+    await setAutoScan(_autoScanBeforeAiMode);
     showToast('Manual mode');
   }
 }
@@ -52,6 +59,7 @@ let _interceptRespEnabled = false;
 let _interceptQueue       = [];
 let _interceptSelId       = null;
 let _interceptActiveTab   = 'request';   // 'request' | 'response'
+let _interceptDiffMode    = false;       // show original-vs-modified diff instead of the editor
 
 async function interceptLoadStatus() {
   try {
@@ -134,7 +142,7 @@ function _interceptRenderQueue() {
   list.innerHTML = _interceptQueue.map(req => {
     const on    = req.id === _interceptSelId ? ' on' : '';
     const phase = req.phase === 'response' ? '<span style="font-size:9px;color:var(--orange);margin-left:3px">[resp]</span>' : '';
-    return `<div class="iq-item${on}" onclick="_interceptSelectReq('${req.id}')">
+    return `<div class="iq-item${on}" onclick="_interceptSelectReq(${jsArg(req.id)})">
       <span class="cm ${esc(req.method)} iq-method">${esc(req.method)}</span>
       <span class="iq-url" title="${esc(req.url)}">${esc(req.host)}${esc(req.path)}</span>${phase}
     </div>`;
@@ -154,50 +162,122 @@ function _interceptSelectReq(id) {
   _interceptPopulateEditor(req);
 }
 
+// Build the raw HTTP text for a request/response, from either the current
+// (possibly operator-edited / match-replaced) fields or the original snapshot.
+// `which` is 'cur' or 'orig'. Shared by the editor and the diff view.
+function _interceptBuildRaw(req, which) {
+  const pick = (cur, orig) => which === 'orig' ? orig : cur;
+  const dropHdr = (k) => ['host','content-length','transfer-encoding','connection'].includes(k.toLowerCase());
+  if (_interceptActiveTab === 'response' && req.resp_status != null) {
+    const status  = pick(req.resp_status, req.orig_resp_status);
+    const headers = pick(req.resp_headers, req.orig_resp_headers) || {};
+    const body    = pick(req.resp_body, req.orig_resp_body);
+    const hdrs = Object.entries(headers)
+      .filter(([k]) => !['content-length','transfer-encoding','connection'].includes(k.toLowerCase()))
+      .map(([k,v]) => `${k}: ${v}`).join('\r\n');
+    return `HTTP/1.1 ${status} OK\r\n${hdrs}${body ? `\r\n\r\n${body}` : ''}`;
+  }
+  const method  = pick(req.method, req.orig_method);
+  const url     = pick(req.url, req.orig_url);
+  const headers = pick(req.headers, req.orig_headers) || {};
+  const body    = pick(req.body, req.orig_body);
+  const hdrs = Object.entries(headers)
+    .filter(([k]) => !dropHdr(k))
+    .map(([k,v]) => `${k}: ${v}`).join('\r\n');
+  return `${method} ${url}\r\nhost: ${req.host}\r\n${hdrs}${body ? `\r\n\r\n${body}` : ''}`;
+}
+
+// Is the current (match-replaced) request different from what was first
+// intercepted? Drives whether the Diff toggle is meaningful.
+function _interceptHasChanges(req) {
+  return _interceptBuildRaw(req, 'cur') !== _interceptBuildRaw(req, 'orig');
+}
+
 function _interceptPopulateEditor(req) {
   const titleEl   = document.getElementById('ie-title');
   const dropBtn   = document.getElementById('ie-drop-btn');
   const fwdBtn    = document.getElementById('ie-fwd-btn');
+  const diffBtn   = document.getElementById('ie-diff-btn');
   const textarea  = document.getElementById('intercept-raw');
   if (!textarea) return;
 
   if (titleEl) titleEl.textContent = `${req.method} ${req.host}${req.path}`;
   if (dropBtn) dropBtn.disabled = false;
   if (fwdBtn)  fwdBtn.disabled  = false;
-
-  if (_interceptActiveTab === 'response' && req.resp_status != null) {
-    // Render response
-    const hdrs = Object.entries(req.resp_headers || {})
-      .filter(([k]) => !['content-length','transfer-encoding','connection'].includes(k.toLowerCase()))
-      .map(([k,v]) => `${k}: ${v}`).join('\r\n');
-    const bodyPart = req.resp_body ? `\r\n\r\n${req.resp_body}` : '';
-    textarea.value = `HTTP/1.1 ${req.resp_status} OK\r\n${hdrs}${bodyPart}`;
-  } else {
-    // Render request
-    const hdrs = Object.entries(req.headers || {})
-      .filter(([k]) => !['host','content-length','transfer-encoding','connection'].includes(k.toLowerCase()))
-      .map(([k,v]) => `${k}: ${v}`).join('\r\n');
-    const hostHdr  = `host: ${req.host}`;
-    const bodyPart = req.body ? `\r\n\r\n${req.body}` : '';
-    textarea.value = `${req.method} ${req.url}\r\n${hostHdr}\r\n${hdrs}${bodyPart}`;
+  if (diffBtn) {
+    diffBtn.disabled = false;
+    // Hint when the proxy already changed the request (e.g. match & replace).
+    diffBtn.classList.toggle('on', _interceptDiffMode);
+    diffBtn.title = _interceptHasChanges(req)
+      ? 'Toggle diff — this request was modified before you saw it'
+      : 'Toggle original-vs-modified diff';
   }
+
+  textarea.value = _interceptBuildRaw(req, 'cur');
+  if (_interceptDiffMode) _interceptRenderDiff(req);
+}
+
+// Toggle between the raw editor and the original-vs-modified diff view. The
+// "original" is the backend snapshot (as first intercepted); the "modified" is
+// the operator's live edits in the textarea.
+function _interceptToggleDiff() {
+  const req = _interceptQueue.find(r => r.id === _interceptSelId);
+  if (!req) return;
+  _interceptDiffMode = !_interceptDiffMode;
+  const diffBtn = document.getElementById('ie-diff-btn');
+  if (diffBtn) diffBtn.classList.toggle('on', _interceptDiffMode);
+  if (_interceptDiffMode) {
+    _interceptRenderDiff(req);
+  } else {
+    const textarea = document.getElementById('intercept-raw');
+    const diffEl   = document.getElementById('intercept-diff');
+    if (textarea) textarea.style.display = '';
+    if (diffEl)   diffEl.style.display = 'none';
+  }
+}
+
+// Line-by-line diff of the original snapshot vs the current editor content.
+function _interceptRenderDiff(req) {
+  const textarea = document.getElementById('intercept-raw');
+  const diffEl   = document.getElementById('intercept-diff');
+  if (!diffEl || !textarea) return;
+  const origLines = _interceptBuildRaw(req, 'orig').split(/\r?\n/);
+  const curLines  = (textarea.value || '').split(/\r?\n/);
+  const origSet = new Set(origLines);
+  const curSet  = new Set(curLines);
+  const row = (sign, text, color, bg) =>
+    `<div style="padding:0 14px;white-space:pre-wrap;word-break:break-all;color:${color};background:${bg}">`
+    + `${sign} ${esc(text)}</div>`;
+  const parts = [];
+  // Removed lines (in original, not in current), then added (in current, not original).
+  origLines.forEach(l => { if (!curSet.has(l)) parts.push(row('-', l, '#ff8f8f', '#2a1414')); });
+  curLines.forEach(l  => { if (!origSet.has(l)) parts.push(row('+', l, '#9fe09f', '#14240f')); });
+  if (!parts.length) parts.push(`<div style="padding:8px 14px;color:var(--txt2)">No changes from the originally intercepted request.</div>`);
+  diffEl.innerHTML = parts.join('');
+  textarea.style.display = 'none';
+  diffEl.style.display = 'block';
 }
 
 function _interceptClearEditor() {
   const el = document.getElementById('intercept-raw');
-  if (el) el.value = '';
+  if (el) { el.value = ''; el.style.display = ''; }
   const t = document.getElementById('ie-title');
   if (t) t.textContent = '';
   const d = document.getElementById('ie-drop-btn');
   if (d) d.disabled = true;
   const f = document.getElementById('ie-fwd-btn');
   if (f) f.disabled = true;
+  const diffBtn = document.getElementById('ie-diff-btn');
+  if (diffBtn) { diffBtn.disabled = true; diffBtn.classList.remove('on'); }
+  const diffEl = document.getElementById('intercept-diff');
+  if (diffEl) diffEl.style.display = 'none';
+  _interceptDiffMode = false;
 }
 
 function _interceptParseRaw(raw) {
   const lines = raw.split(/\r?\n/);
   const [method, url] = (lines[0] || '').split(' ');
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   let bodyStart = -1;
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) { bodyStart = i + 1; break; }
@@ -212,7 +292,7 @@ function _interceptParseRawResponse(raw) {
   const lines = raw.split(/\r?\n/);
   const statusMatch = (lines[0] || '').match(/HTTP\/\S+\s+(\d+)/);
   const status = statusMatch ? parseInt(statusMatch[1]) : 200;
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   let bodyStart = -1;
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) { bodyStart = i + 1; break; }
@@ -278,7 +358,20 @@ function showAddMrForm() {
     document.getElementById('mr-match').value   = '';
     document.getElementById('mr-replace').value = '';
     document.getElementById('mr-comment').value = '';
+    const h = document.getElementById('mr-host');   if (h) h.value = '';
+    const u = document.getElementById('mr-url-regex'); if (u) u.value = '';
   }
+}
+
+function onMrTypeChange() {
+  const hmac = document.getElementById('mr-type').value === 'hmac';
+  const box = document.getElementById('mr-hmac-fields');
+  if (box) box.style.display = hmac ? 'grid' : 'none';
+  const m = document.getElementById('mr-match');
+  const r = document.getElementById('mr-replace');
+  if (m) m.placeholder = hmac ? 'Signature header, e.g. X-Signature' : 'e.g. Authorization: .*';
+  if (r) r.placeholder = hmac ? 'Message: {method} {path} {query} {body} {header:X-Ts}' : 'e.g. Authorization: Bearer token123';
+  if (hmac) document.getElementById('mr-scope').value = 'request';
 }
 
 async function saveMrRule() {
@@ -290,36 +383,75 @@ async function saveMrRule() {
     replace: document.getElementById('mr-replace').value,
     comment: document.getElementById('mr-comment').value.trim(),
   };
+  const h = document.getElementById('mr-host');
+  const u = document.getElementById('mr-url-regex');
+  if (h && h.value.trim()) rule.host = h.value.trim();
+  if (u && u.value.trim()) rule.url_regex = u.value.trim();
+  if (rule.type === 'hmac') {
+    rule.hmac_key = document.getElementById('mr-hmac-key').value;
+    rule.hmac_alg = document.getElementById('mr-hmac-alg').value;
+    rule.hmac_encoding = document.getElementById('mr-hmac-enc').value;
+    rule.hmac_prefix = document.getElementById('mr-hmac-prefix').value;
+    document.getElementById('mr-hmac-key').value = '';
+  }
   if (!rule.match && rule.type !== 'header') {
     showToast('Match regex is required for body/url rules'); return;
   }
-  await fetch('/api/settings/match-replace', {
+  const r = await fetch('/api/settings/match-replace', {
     method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(rule)
   });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    showToast(`Rule rejected: ${err.error || r.status}`);
+    return;
+  }
   document.getElementById('add-mr-form').style.display = 'none';
   await loadMatchReplace();
   showToast('Match & Replace rule added');
 }
 
-async function deleteMrRule(idx) {
+async function deleteMrRule(id) {
   await fetch('/api/settings/match-replace', {
     method: 'DELETE', headers: {'content-type':'application/json'},
-    body: JSON.stringify({index: idx})
+    body: JSON.stringify({id})
   });
   await loadMatchReplace();
 }
 
-async function toggleMrRule(idx, enabled) {
+async function toggleMrRule(id, enabled) {
   await fetch('/api/settings/match-replace/toggle', {
     method: 'POST', headers: {'content-type':'application/json'},
-    body: JSON.stringify({index: idx, enabled})
+    body: JSON.stringify({id, enabled})
   });
   await loadMatchReplace();
+}
+
+// Scroll a Proxy Settings section into view from the sticky jump-nav.
+function settingsJump(id) {
+  const el = document.getElementById(id);
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function _mrMatchers(r) {
+  const parts = [];
+  if (r.host) parts.push(esc(r.host));
+  if (r.methods && r.methods.length) parts.push(esc(r.methods.join(',')));
+  if (r.url_regex) parts.push('~' + esc(r.url_regex));
+  if (r.status) parts.push(esc(r.status));
+  return parts.length ? parts.join(' · ') : '<em style="color:var(--txt3)">all traffic</em>';
 }
 
 function _renderMrTable() {
   const tbody = document.getElementById('tbody-mr');
   const empty = document.getElementById('empty-mr');
+  // Reflect active-rule count on the jump-nav badge so an operator sees at a
+  // glance that match & replace is live even when the section is scrolled away.
+  const badge = document.getElementById('mr-active-badge');
+  if (badge) {
+    const active = _mrRules.filter(r => r.enabled).length;
+    badge.textContent = String(active);
+    badge.style.display = active > 0 ? '' : 'none';
+  }
   if (!tbody) return;
   if (!_mrRules.length) {
     tbody.innerHTML = '';
@@ -327,19 +459,21 @@ function _renderMrTable() {
     return;
   }
   if (empty) empty.style.display = 'none';
-  tbody.innerHTML = _mrRules.map((r, i) => `
+  tbody.innerHTML = _mrRules.map((r) => `
     <tr style="border-bottom:1px solid var(--bdr);opacity:${r.enabled ? 1 : 0.45}">
       <td style="padding:3px 6px;text-align:center">
         <input type="checkbox" ${r.enabled ? 'checked' : ''} style="accent-color:var(--acc)"
-               onchange="toggleMrRule(${i}, this.checked)">
+               onchange="toggleMrRule(${jsArg(r.id)}, this.checked)">
       </td>
       <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.scope)}</td>
       <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.type)}</td>
       <td style="padding:3px 8px;font-size:11px;font-family:monospace;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.match)}">${esc(r.match) || '<em style="color:var(--txt2)">any</em>'}</td>
       <td style="padding:3px 8px;font-size:11px;font-family:monospace;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.replace)}">${esc(r.replace)}</td>
+      <td style="padding:3px 8px;font-size:10px;color:var(--txt2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${_mrMatchers(r)}</td>
+      <td style="padding:3px 8px;text-align:right;font-size:10px;color:var(--txt2)" title="${esc(r.last_applied_at || 'never fired')}">${r.hits || 0}</td>
       <td style="padding:3px 8px;font-size:11px;color:var(--txt2);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.comment)}</td>
       <td style="padding:3px 4px;text-align:center">
-        <button class="tbtn" style="font-size:9px;padding:1px 5px;color:#ff6b6b;border-color:#7a2020" onclick="deleteMrRule(${i})">x</button>
+        <button class="tbtn" style="font-size:9px;padding:1px 5px;color:#ff6b6b;border-color:#7a2020" onclick="deleteMrRule(${jsArg(r.id)})">x</button>
       </td>
     </tr>`).join('');
 }

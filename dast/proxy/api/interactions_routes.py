@@ -11,7 +11,6 @@ GET    /api/interactions/{id}      — single session detail
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import time
 import uuid
@@ -19,6 +18,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from dast.proxy.api.context import DashboardContext
 from dast.utils.logger import get_logger
@@ -33,16 +33,79 @@ _MAX_CALLBACKS_PER_SESSION = 50
 _sessions: Dict[str, dict] = {}
 _tasks: Dict[str, asyncio.Task] = {}
 _broadcast_fn = None   # set to _broadcast_raw when the router is created
+_store = None           # set to ctx.store when the router is created
+
+
+class _NewSessionIn(BaseModel):
+    origin_url: str = ""
+    origin_method: str = "GET"
+    origin_param: str = ""
+    label: str = ""
+
+
+def _auto_create_finding(session: dict) -> None:
+    """Create a finding in the session store when an OOB callback is confirmed.
+
+    Only fires once per session (guarded by ``finding_created`` flag) and only
+    when the session carries an ``origin_url`` so the finding is linked to a
+    real request the operator proxied through Frieren.
+    """
+    if _store is None:
+        return
+    origin_url = session.get("origin_url", "").strip()
+    if not origin_url:
+        return
+    if session.get("finding_created"):
+        return
+    session["finding_created"] = True
+    try:
+        cb = session["callbacks"][-1] if session.get("callbacks") else {}
+        cb_type = cb.get("type", "dns/http")
+        evidence = (
+            f"OOB {cb_type.upper()} callback received on {session['oob_url']}. "
+            f"Server fetched attacker-controlled URL — confirms out-of-band interaction. "
+            f"Callback raw (truncated): {cb.get('raw', '')[:300]}"
+        )
+        finding = {
+            "title": "Out-of-Band (OOB) Interaction — Potential Blind SSRF/XXE/CMDI",
+            "severity": "high",
+            "attack_type": "ssrf",
+            "cwe": "CWE-918",
+            "parameter": session.get("origin_param", ""),
+            "evidence": evidence,
+            "confirmed": True,
+            "confidence": 0.9,
+            "validated_by": ["oob_callback"],
+            "source": "interactions",
+        }
+        if session.get("label"):
+            finding["reasoning"] = f"OOB session label: {session['label']}"
+        origin_method = (session.get("origin_method") or "GET").upper()
+        entry_id = _store.record_manual_finding(finding, origin_url, origin_method)
+        logger.info(
+            "interactions: auto-created OOB finding",
+            origin_url=origin_url,
+            entry_id=entry_id,
+            oob_url=session["oob_url"],
+        )
+    except Exception as exc:
+        logger.warning("interactions: failed to auto-create finding", error=str(exc))
 
 
 async def register_external_session(
     interactsh_session,
     label: str = "",
+    origin_url: str = "",
+    origin_method: str = "GET",
+    origin_param: str = "",
 ) -> Optional[str]:
     """
     Register an already-initialised InteractshSession into the Interactions tab.
     Returns the session_id, or None if interactsh is not registered yet.
     Call this after interactsh_session.register() succeeds.
+
+    Pass origin_url/origin_method/origin_param so that when a callback arrives the
+    system can auto-create a finding linked to the originating request.
     """
     if not interactsh_session.url:
         return None
@@ -53,6 +116,9 @@ async def register_external_session(
         "session_id": session_id,
         "oob_url": interactsh_session.url,
         "label": label,
+        "origin_url": origin_url,
+        "origin_method": origin_method,
+        "origin_param": origin_param,
         "created_at": now,
         "active": True,
         "callbacks": [],
@@ -113,6 +179,7 @@ async def _poll_loop_external(session_id: str) -> None:
                 )
                 logger.info("interactions hit", session_id=session_id,
                             type=cb["type"], raw=cb["raw"][:80])
+                _auto_create_finding(session)
                 try:
                     interactsh_session.hit_event.set()
                 except Exception:
@@ -135,7 +202,8 @@ async def _poll_loop_external(session_id: str) -> None:
 def make_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter()
     # Use module-level stores so external callers share the same sessions
-    global _broadcast_fn
+    global _broadcast_fn, _store
+    _store = getattr(ctx, "store", None)
 
     def _gc_sessions() -> None:
         if len(_sessions) > _MAX_SESSIONS:
@@ -211,6 +279,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     )
                     logger.info("interactions hit", session_id=session_id,
                                 type=cb["type"], raw=cb["raw"][:80])
+                    _auto_create_finding(session)
 
                     try:
                         interactsh_session.hit_event.set()
@@ -232,7 +301,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 logger.warning("interactions poll error", session_id=session_id, error=str(exc))
 
     @router.post("/api/interactions/new")
-    async def create_session() -> dict:
+    async def create_session(body: Optional[_NewSessionIn] = None) -> dict:
         from dast.utils.interactsh import InteractshSession
 
         session_id = str(uuid.uuid4())[:8]
@@ -249,6 +318,10 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         _sessions[session_id] = {
             "session_id": session_id,
             "oob_url": interactsh.url,
+            "origin_url": body.origin_url if body else "",
+            "origin_method": body.origin_method if body else "GET",
+            "origin_param": body.origin_param if body else "",
+            "label": body.label if body else "",
             "created_at": now,
             "active": True,
             "callbacks": [],
@@ -337,104 +410,86 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     return router
 
 
+# Raw callbacks are kept for display; long enough that a typical DNS or HTTP
+# interaction stays valid JSON so the tab can format it.
+_MAX_CALLBACK_RAW_CHARS = 8000
+_MAX_FIELD_CHARS = 4000
+
+
+def _callback_from_interaction(interaction: dict, received_at: float) -> dict:
+    """Shape one interactsh interaction as an Interactions-tab callback."""
+    protocol = str(interaction.get("protocol") or "").lower()
+    if protocol in ("http", "https"):
+        interaction_type = "http"
+    elif protocol == "dns":
+        interaction_type = "dns"
+    else:
+        interaction_type = "unknown"
+    trimmed = dict(interaction)
+    for field in ("raw-request", "raw-response", "raw"):
+        val = trimmed.get(field)
+        if isinstance(val, str) and len(val) > _MAX_FIELD_CHARS:
+            trimmed[field] = val[:_MAX_FIELD_CHARS] + "\n... (truncated)"
+    raw_json = json.dumps(trimmed)
+    if len(raw_json) > _MAX_CALLBACK_RAW_CHARS:
+        raw_json = raw_json[:_MAX_CALLBACK_RAW_CHARS - 1] + "}"
+    return {
+        "received_at": received_at,
+        "type": interaction_type,
+        "raw": raw_json,
+    }
+
+
 async def _poll_once(interactsh_session) -> List[dict]:
     """
     Poll interactsh once and return a list of callback dicts with
     type, raw text, and received_at timestamp.
     """
-    try:
-        import httpx
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding as _pad
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    now = time.time()
+    interactions = await interactsh_session.fetch_interactions()
+    return [_callback_from_interaction(interaction, now) for interaction in interactions]
 
-        async with httpx.AsyncClient(
-            timeout=10, verify=False, headers=interactsh_session._headers
-        ) as client:
-            r = await client.get(
-                f"{interactsh_session._server}/poll",
-                params={
-                    "id": interactsh_session._correlation_id,
-                    "secret": interactsh_session._secret_key,
-                },
-            )
-            if r.status_code != 200:
-                return []
-            data = r.json()
 
-        results: List[dict] = []
-        now = time.time()
+def register_display_session(oob_url: str, label: str = "") -> str:
+    """Create an Interactions-tab session that its owner feeds; it is never polled here.
 
-        if data.get("extra"):
-            results.append(
-                {
-                    "received_at": now,
-                    "type": "unknown",
-                    "raw": str(data["extra"])[:500],
-                }
-            )
-            return results
+    For components that poll their own interactsh session and attribute each
+    callback themselves (the header OOB plugin). Polling here as well would race
+    them for the same interactions — the server deletes interactions once polled.
+    No finding is auto-created: the owner records precise findings itself.
+    """
+    session_id = str(uuid.uuid4())[:8]
+    _sessions[session_id] = {
+        "session_id": session_id,
+        "oob_url": oob_url,
+        "label": label,
+        "origin_url": "",
+        "created_at": time.time(),
+        "active": True,
+        "callbacks": [],
+    }
+    _gc_external()
+    return session_id
 
-        encrypted_entries = data.get("data") or []
-        aes_key_b64 = data.get("aes_key", "")
-        if (
-            not encrypted_entries
-            or not aes_key_b64
-            or not interactsh_session._private_key
-        ):
-            return []
 
-        aes_key = interactsh_session._private_key.decrypt(
-            base64.b64decode(aes_key_b64),
-            _pad.OAEP(
-                mgf=_pad.MGF1(algorithm=hashes.SHA256()),
-                algorithm=hashes.SHA256(),
-                label=None,
-            ),
-        )
-
-        for entry_b64 in encrypted_entries:
-            raw_bytes = base64.b64decode(entry_b64)
-            iv, ciphertext = raw_bytes[:16], raw_bytes[16:]
-            cipher = Cipher(algorithms.AES(aes_key), modes.CTR(iv))
-            dec = cipher.decryptor()
-            plaintext_bytes = dec.update(ciphertext) + dec.finalize()
-            if not plaintext_bytes:
-                continue
-
+async def publish_callbacks(session_id: str, interactions: List[dict]) -> None:
+    """Append interactions to a display session and push them to open dashboards."""
+    session = _sessions.get(session_id)
+    if not session:
+        return
+    now = time.time()
+    for interaction in interactions:
+        callback = _callback_from_interaction(interaction, now)
+        if len(session["callbacks"]) >= _MAX_CALLBACKS_PER_SESSION:
+            session["callbacks"].pop(0)
+        session["callbacks"].append(callback)
+        if _broadcast_fn:
             try:
-                plaintext = plaintext_bytes.decode("utf-8", errors="replace")
-            except Exception:
-                plaintext = repr(plaintext_bytes)
-
-            interaction_type = "unknown"
-            plaintext_lower = plaintext.lower()
-            if '"protocol":"http"' in plaintext_lower or "http request" in plaintext_lower:
-                interaction_type = "http"
-            elif '"protocol":"dns"' in plaintext_lower or "dns" in plaintext_lower[:80]:
-                interaction_type = "dns"
-
-            try:
-                import json as _json
-                parsed = _json.loads(plaintext)
-                proto = (parsed.get("protocol") or "").lower()
-                if proto in ("http", "https"):
-                    interaction_type = "http"
-                elif proto == "dns":
-                    interaction_type = "dns"
-            except Exception:
-                pass
-
-            results.append(
-                {
-                    "received_at": now,
-                    "type": interaction_type,
-                    "raw": plaintext[:500],
-                }
-            )
-
-        return results
-
-    except Exception as exc:
-        logger.debug("interactions _poll_once error", error=str(exc))
-        return []
+                await _broadcast_fn({
+                    "type": "interaction",
+                    "session_id": session_id,
+                    "oob_url": session["oob_url"],
+                    "callback": callback,
+                })
+            except Exception as exc:
+                logger.warning("interactions broadcast failed", session_id=session_id, error=str(exc))

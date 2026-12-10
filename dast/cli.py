@@ -58,6 +58,7 @@ def _print_findings(findings, output_dir: str) -> None:
 # ---------------------------------------------------------------------------
 
 @click.group()
+@click.version_option(package_name="dast-ai", prog_name="dast-ai")
 @click.option("--debug", is_flag=True, default=False, help="Enable debug logging")
 def main(debug: bool):
     configure_logging("DEBUG" if debug else "INFO")
@@ -86,7 +87,7 @@ def scan(
     max_depth, max_pages, workers, delay_ms,
     iterations, confidence, output_dir, no_headless, attack_types,
 ):
-    """Fully automated scan: crawl then attack."""
+    """[legacy] Fully automated scan: crawl then attack. Prefer `dast-ai proxy`."""
     enabled = _parse_attack_types(attack_types)
 
     config = ScanConfig(
@@ -162,7 +163,7 @@ def browse(
     auth_url, username, password,
 ):
     """
-    Open a real browser for manual navigation.
+    [legacy] Open a real browser for manual navigation. Prefer `dast-ai proxy`.
 
     Browse the application normally — log in, click around, trigger API calls.
     Every request and response within scope is silently recorded.
@@ -183,7 +184,7 @@ def browse(
         Path(output_dir) / f"session-{ts}.json"
     )
 
-    console.print(f"\n[bold cyan]Frieren DAST-AI browse[/bold cyan]" + (f" — {target}" if target else ""))
+    console.print("\n[bold cyan]Frieren DAST-AI browse[/bold cyan]" + (f" — {target}" if target else ""))
     if not target:
         console.print("[dim]Free roam: navigate to any app. All domains you visit are captured.[/dim]")
     elif live:
@@ -243,7 +244,7 @@ def browse(
     effective_target = target or _target_from_endpoints(endpoints)
 
     if then_attack:
-        console.print(f"\n[bold cyan]Starting attack phase...[/bold cyan]")
+        console.print("\n[bold cyan]Starting attack phase...[/bold cyan]")
         _run_attack_on_endpoints(
             endpoints=endpoints,
             target=effective_target,
@@ -283,7 +284,7 @@ def attack(
     confidence, output_dir, attack_types, auth_url, username, password,
 ):
     """
-    Attack endpoints from a previously saved browse session.
+    [legacy] Attack endpoints from a previously saved browse session. Prefer `dast-ai proxy`.
 
     Loads the session JSON file saved by 'browse', then runs the AI
     attack engine (payload generation + feedback loop) against every
@@ -601,7 +602,7 @@ def verify(
     status, workers, iterations, confidence, output_dir, dry_run,
 ):
     """
-    Dynamically verify findings from an orchestrator-ai report.
+    [legacy] Dynamically verify findings from an orchestrator-ai report.
 
     FINDINGS_FILE is a scanner-findings_*.json or security-report_*.md produced
     by the orchestrator-ai pipeline.
@@ -612,9 +613,9 @@ def verify(
     dynamically.
 
     Example:
-      uv run dast-ai verify security-scan-results/20260512/ccm/scanner-findings_ccm.json \\
-        --target https://ccm.example.com \\
-        --auth-url https://ccm.example.com/login \\
+      uv run dast-ai verify security-scan-results/20260512/myapp/scanner-findings_myapp.json \\
+        --target https://myapp.example.com \\
+        --auth-url https://myapp.example.com/login \\
         --username admin@test.com --password secret
     """
     from dast.importers.findings_reader import read_findings
@@ -706,6 +707,10 @@ def verify(
 
 @main.command()
 @click.option("--proxy-port", default=8080, show_default=True, help="Proxy port (configure in your browser)")
+@click.option("--proxy-host", default="127.0.0.1", show_default=True,
+              help="Proxy bind host. Use a LAN IP or 0.0.0.0 to accept connections "
+                   "from other devices (open proxy — only on trusted networks). "
+                   "Overridden by a bind host saved in the Setup tab.")
 @click.option("--dashboard-port", default=8088, show_default=True, help="Dashboard port")
 @click.option("--auth-url", default=None, help="Login page URL (pre-authenticates the scan pool)")
 @click.option("--username", default=None, help="Login username")
@@ -715,10 +720,16 @@ def verify(
 @click.option("--confidence", default=0.7, show_default=True, help="Min confidence to report finding")
 @click.option("--output-dir", default="./scan-results", show_default=True, help="Output directory")
 @click.option("--attack-types", default=None, help="Comma-separated attack types (default: all)")
+@click.option("--authorized", "authorized", is_flag=True, default=False,
+              help="Declare full written authorization for all targets under test and "
+                   "accept full responsibility for the testing performed. Skips the "
+                   "startup authorization prompt. Use only in an environment you are "
+                   "authorized to test.")
 def proxy(
-    proxy_port, dashboard_port,
+    proxy_port, proxy_host, dashboard_port,
     auth_url, username, password,
     workers, iterations, confidence, output_dir, attack_types,
+    authorized,
 ):
     """
     Start HTTP/HTTPS proxy + web dashboard.
@@ -735,7 +746,40 @@ def proxy(
     """
     from dast.proxy.runner import ProxyRunner
     from dast.utils.logger import set_log_file
+    from dast import authorization
     import datetime
+
+    # Active testing requires an explicit authorization declaration before anything
+    # starts. --authorized declares it up front (for authorized/headless environments);
+    # otherwise the operator must confirm the term interactively or the tool aborts.
+    if authorized:
+        authorization.set_full_authorization(True)
+        console.print("[green]Authorized engagement declared via --authorized "
+                      "(full authorization and responsibility accepted).[/green]\n")
+    else:
+        console.print(
+            "\n[bold yellow]AUTHORIZATION REQUIRED[/bold yellow]\n"
+            "Frieren DAST-AI performs active security testing: it sends attack payloads\n"
+            "to every target you route through it. You must be authorized to test them.\n\n"
+            "By continuing you confirm that:\n"
+            "  - You hold explicit written authorization to test every target you use\n"
+            "    with this tool.\n"
+            "  - You accept full responsibility and liability for all testing performed.\n"
+            "[dim]Run with --authorized to skip this prompt in an authorized environment.[/dim]\n"
+        )
+        try:
+            confirmed = click.confirm(
+                "Do you confirm you are fully authorized and accept full responsibility?",
+                default=False,
+            )
+        except click.Abort:
+            confirmed = False
+        if not confirmed:
+            console.print("\n[red]Authorization not confirmed - aborting. "
+                          "Nothing was started.[/red]")
+            raise SystemExit(1)
+        authorization.set_full_authorization(True)
+        console.print("[green]Authorization confirmed.[/green]")
 
     enabled = _parse_attack_types(attack_types)
 
@@ -749,18 +793,19 @@ def proxy(
     _log_file = _log_dir / f"proxy_{_session_ts}.log"
     set_log_file(_log_file)
 
-    console.print(f"\n[bold cyan]Frieren DAST-AI proxy[/bold cyan]")
-    console.print(f"  Proxy:     [bold]127.0.0.1:{proxy_port}[/bold]  ← set in browser proxy settings")
+    console.print("\n[bold cyan]Frieren DAST-AI proxy[/bold cyan]")
+    console.print(f"  Proxy:     [bold]{proxy_host}:{proxy_port}[/bold]  ← set in browser proxy settings")
     console.print(f"  Dashboard: [bold]http://127.0.0.1:{dashboard_port}[/bold]  ← opens automatically")
     console.print(f"  CA cert:   [dim]{_ca.ca_cert_path}[/dim]")
     console.print(f"  Log file:  [dim]{_log_file}[/dim]")
-    console.print(f"  [dim]Install the CA cert once to intercept HTTPS — see Setup tab in dashboard.[/dim]")
-    console.print(f"  [dim]If either port above is already in use, the proxy falls back to the next"
-                  f" free one and prints a WARNING below — watch for it.[/dim]")
-    console.print(f"  [dim]Press Ctrl+C to stop.[/dim]\n")
+    console.print("  [dim]Install the CA cert once to intercept HTTPS — see Setup tab in dashboard.[/dim]")
+    console.print("  [dim]If either port above is already in use, the proxy falls back to the next"
+                  " free one and prints a WARNING below — watch for it.[/dim]")
+    console.print("  [dim]Press Ctrl+C to stop.[/dim]\n")
 
     runner = ProxyRunner(
         proxy_port=proxy_port,
+        proxy_host=proxy_host,
         dashboard_port=dashboard_port,
         workers=workers,
         iterations=iterations,
@@ -777,6 +822,123 @@ def proxy(
         asyncio.run(runner.run())
     except KeyboardInterrupt:
         console.print("\n[yellow]Proxy stopped[/yellow]")
+
+
+# ---------------------------------------------------------------------------
+# mcp — expose the shared tool layer over the Model Context Protocol (stdio)
+# ---------------------------------------------------------------------------
+
+@main.group()
+def schedule():
+    """Recurring autonomous runs, fired by a running `dast-ai proxy`."""
+
+
+@schedule.command("list")
+def schedule_list():
+    """List schedules with last/next run."""
+    import datetime as _dt
+    from dast.proxy.scheduler import ScheduleBook
+
+    def _fmt(ts):
+        return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
+
+    rows = ScheduleBook().listing()
+    if not rows:
+        click.echo("No schedules.")
+        return
+    for r in rows:
+        state = "on " if r.get("enabled", True) else "off"
+        err = f"  error: {r['last_error']}" if r.get("last_error") else ""
+        click.echo(f"[{state}] {r['id']}  {r['name']}  every {r['every_minutes']}m  "
+                   f"last {_fmt(r.get('last_run_at'))}  next {_fmt(r.get('next_run_at'))}{err}")
+
+
+@schedule.command("add")
+@click.option("--name", required=True, help="Unique schedule name")
+@click.option("--every", "every_minutes", type=int, required=True, help="Interval in minutes (>= 5)")
+@click.option("--run-json", required=True,
+              help='Autonomous-run body, same as POST /api/copilot/autonomous, e.g. '
+                   '\'{"objective": "...", "focus_hosts": ["app.test"], "profile_slug": "admin"}\'')
+@click.option("--disabled", is_flag=True, default=False, help="Create it disabled")
+def schedule_add(name, every_minutes, run_json, disabled):
+    """Add a recurring autonomous run."""
+    import json as _json
+    from dast.proxy.scheduler import ScheduleBook
+    try:
+        run = _json.loads(run_json)
+    except ValueError as exc:
+        raise click.ClickException(f"--run-json is not valid JSON: {exc}") from exc
+    if not isinstance(run, dict):
+        raise click.ClickException("--run-json must be a JSON object")
+    try:
+        sched = ScheduleBook().add(name, every_minutes, run, enabled=not disabled)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Added {sched['id']} ({sched['name']}), every {sched['every_minutes']}m.")
+
+
+@schedule.command("remove")
+@click.argument("key")
+def schedule_remove(key):
+    """Remove a schedule by id or name."""
+    from dast.proxy.scheduler import ScheduleBook
+    if not ScheduleBook().remove(key):
+        raise click.ClickException(f"no schedule {key!r}")
+    click.echo(f"Removed {key}.")
+
+
+@schedule.command("enable")
+@click.argument("key")
+@click.option("--off", is_flag=True, default=False, help="Disable instead")
+def schedule_enable(key, off):
+    """Enable (or --off disable) a schedule."""
+    from dast.proxy.scheduler import ScheduleBook
+    if not ScheduleBook().set_enabled(key, not off):
+        raise click.ClickException(f"no schedule {key!r}")
+    click.echo(f"{'Disabled' if off else 'Enabled'} {key}.")
+
+
+@main.command("proxy-env")
+@click.option("--proxy-port", default=8080, show_default=True, help="Port of the running Frieren proxy")
+@click.option("--proxy-host", default="127.0.0.1", show_default=True, help="Host of the running Frieren proxy")
+@click.option("--shell", "shell_name", type=click.Choice(["sh", "fish", "powershell"]), default="sh",
+              show_default=True, help="Output syntax")
+def proxy_env_cmd(proxy_port, proxy_host, shell_name):
+    """
+    Print env vars that route your CLI tools through Frieren and trust its CA.
+
+    Covers curl, Python requests/httpx, Node, git, pip and the AWS CLI in one go
+    (each reads a different CA variable). Usage: eval "$(dast-ai proxy-env)".
+    """
+    from dast.proxy.proxy_env import proxy_env, render
+    try:
+        env = proxy_env(proxy_host, proxy_port)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(render(env, shell_name))
+
+
+@main.command()
+@click.option("--proxy-port", default=8080, show_default=True, help="Proxy port of the running Frieren instance")
+@click.option("--dashboard-port", default=8088, show_default=True, help="Dashboard port of the running Frieren instance")
+def mcp(proxy_port, dashboard_port):
+    """
+    Start the MCP server (stdio) exposing Frieren's tool layer to AI clients.
+
+    Drives an ALREADY-RUNNING Frieren instance: sends traffic through its proxy
+    port and reads live state via its dashboard API. Start `dast-ai proxy` first,
+    then register this command as an MCP server in your client (e.g. Claude
+    Desktop/Code). Tools: send_request (out-of-scope targets prompt the dashboard
+    operator for approval), get_history, get_findings, content_discovery,
+    param_mining, triage_report, list_login_profiles, oob_generate/oob_poll (blind
+    OOB detection), and url/base64/html encode+decode — all scope- and
+    payload-safety-gated.
+    """
+    from dast.mcp import run_stdio
+
+    # No console banner: stdout is the MCP transport and must carry only protocol
+    # frames. Logs go to structlog (stderr / log file).
+    asyncio.run(run_stdio(proxy_port=proxy_port, dashboard_port=dashboard_port))
 
 
 if __name__ == "__main__":

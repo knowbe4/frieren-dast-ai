@@ -23,11 +23,10 @@ raw signal for a targeted, user-triggered fuzzing run.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import httpx
 
@@ -129,8 +128,8 @@ def coerce_payload(payload: str, inferred_type: str) -> Any:
             parsed = json.loads(payload)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("failed to parse object payload as JSON; using raw payload", error=str(exc))
         return payload
 
     return payload

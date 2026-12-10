@@ -5,7 +5,6 @@ Report exporter — writes scan results to JSON, Markdown, and HTML.
 import json
 import time
 from pathlib import Path
-from typing import List
 
 from dast.models import Finding, ScanResult, Severity
 from dast.utils.logger import get_logger
@@ -45,14 +44,14 @@ def _export_json(result: ScanResult, path: Path) -> None:
 def _export_markdown(result: ScanResult, path: Path) -> None:
     lines = [
         f"# Frieren DAST-AI Security Report — {result.config.target_url}",
-        f"",
+        "",
         f"**Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}",
         f"**Status:** {result.status.value}",
         f"**Duration:** {result.scan_duration_s:.1f}s",
         f"**Pages crawled:** {result.pages_crawled}",
         f"**Endpoints discovered:** {len(result.endpoints_discovered)}",
         f"**Attack attempts:** {len(result.attack_attempts)}",
-        f"",
+        "",
         "## Summary",
         "",
         "| Severity | Count |",
@@ -69,19 +68,19 @@ def _export_markdown(result: ScanResult, path: Path) -> None:
         for i, finding in enumerate(result.findings, 1):
             lines += [
                 f"### {i}. [{finding.severity.value}] {finding.title}",
-                f"",
+                "",
                 f"**CWE:** {finding.cwe or 'N/A'}  ",
                 f"**Confidence:** {finding.confidence:.0%}  ",
                 f"**Attack type:** {finding.attack_type}  ",
                 f"**Endpoint:** `{finding.endpoint.method} {finding.endpoint.url}`",
-                f"",
-                f"**Evidence:**",
-                f"```",
+                "",
+                "**Evidence:**",
+                "```",
                 finding.evidence,
-                f"```",
-                f"",
+                "```",
+                "",
                 f"**AI Reasoning:** {finding.ai_reasoning}",
-                f"",
+                "",
                 "---",
                 "",
             ]
@@ -109,7 +108,7 @@ def _finding_to_dict(f: Finding) -> dict:
     }
 
 
-def _count_by_severity(findings: List[Finding]) -> dict:
+def _count_by_severity(findings: list[Finding]) -> dict:
     counts = {s.value: 0 for s in Severity}
     for f in findings:
         counts[f.severity.value] += 1

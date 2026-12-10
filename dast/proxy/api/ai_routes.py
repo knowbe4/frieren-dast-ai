@@ -9,6 +9,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from dast.proxy.api.context import DashboardContext
+from dast.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def make_router(ctx: DashboardContext) -> APIRouter:
@@ -46,22 +49,23 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     groups = list(data.get("payloads", {}).keys())
                     count = sum(len(v) for v in data.get("payloads", {}).values() if isinstance(v, list))
                     payload_files.append({"file": fname, "groups": groups, "count": count})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("failed to read payload file for AI stats", file=fname, error=str(exc))
 
-        ai_scanned = len([e for e in store._entries.values() if e.scan_result in ("vulnerable", "safe", "error")])
+        all_entries = store.all_entries()
+        ai_scanned = len([e for e in all_entries if e.scan_result in ("vulnerable", "safe", "error")])
         ai_findings = [
-            f for e in store._entries.values()
+            f for e in all_entries
             for f in e.findings
             if f.get("validated_by") in ("ai", "pattern") and f.get("confirmed")
         ]
         passive_findings = [
-            f for e in store._entries.values()
+            f for e in all_entries
             for f in e.findings
             if f.get("validated_by") in ("passive", "passive+ai")
         ]
         ai_rejected = sum(
-            1 for e in store._entries.values()
+            1 for e in all_entries
             if e.scan_result == "safe" and not any(
                 f.get("validated_by") in ("ai", "pattern") for f in e.findings
             )
@@ -82,6 +86,29 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def get_ai_log():
         from dast.ai.coordinator import _activity_log
         return {"events": list(_activity_log)}
+
+    @router.get("/api/ai/validator-verdicts")
+    async def get_validator_verdicts(
+        host: str = "", attack_type: str = "", verdict: str = "", limit: int = 100,
+    ):
+        """Candidates the red-team validator did NOT confirm (9b audit trail):
+        lets the operator tell a well-rejected FP from a dropped real finding."""
+        from dast.ai.validator_audit import audit
+        settings = getattr(store, "_settings", None)
+        records = [
+            r for r in audit.list(
+                host=host or None, attack_type=attack_type or None,
+                verdict=verdict or None, limit=max(1, min(limit, 500)),
+            )
+            if settings is None or not r["url"] or settings.is_in_scope(r["url"])
+        ]
+        return {"verdicts": records, "counts": audit.counts()}
+
+    @router.post("/api/ai/validator-verdicts/clear")
+    async def clear_validator_verdicts():
+        from dast.ai.validator_audit import audit
+        audit.clear()
+        return {"ok": True}
 
     @router.get("/api/logs")
     async def get_system_logs():
@@ -203,10 +230,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                     request_body=None,
                     source="imported",
                 )
-                with store._lock:
-                    store._entries[synthetic_id] = best
-                    store._order.append(synthetic_id)
-                store._notify(best)
+                store.add_synthetic_entry(best)
 
             hint = {"parameter": parameter, "payload": "", "attack_type": attack_type}
             existing = list(best.import_hints or [])
@@ -272,10 +296,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 request_body=None,
                 source="imported",
             )
-            with store._lock:
-                store._entries[synthetic_id] = best
-                store._order.append(synthetic_id)
-            store._notify(best)
+            store.add_synthetic_entry(best)
 
         hint = {"parameter": parameter, "payload": "", "attack_type": attack_type}
         existing = list(best.import_hints or [])

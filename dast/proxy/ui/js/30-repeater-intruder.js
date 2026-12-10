@@ -1,6 +1,6 @@
 // ── tab switching ──────────────────────────────────────────────────────
 function switchMain(tab) {
-  ['overview', 'proxy', 'browse', 'ai', 'scan', 'plugins', 'graphql', 'repeater', 'intruder', 'logs', 'extras'].forEach(t => {
+  ['overview', 'findings', 'proxy', 'browse', 'settings', 'scan', 'plugins', 'graphql', 'repeater', 'intruder', 'logs', 'extras', 'copilot'].forEach(t => {
     document.getElementById('panel-' + t).classList.toggle('on', t === tab);
     document.getElementById('mt-' + t).classList.toggle('on', t === tab);
   });
@@ -8,33 +8,37 @@ function switchMain(tab) {
   if (tab === 'extras') {
     // Re-fire the currently active Extras sub-tab's load call (mirrors the old
     // per-top-level-tab dispatch for h1/code/fedramp/interactions).
-    const activeSub = ['h1', 'code', 'fedramp', 'interactions'].find(
-      s => document.getElementById('st-extras-' + s).classList.contains('on')
+    const activeSub = ['code', 'fedramp', 'interactions'].find(
+      s => document.getElementById('st-extras-' + s)?.classList.contains('on')
     );
     if (activeSub) switchExtrasSub(activeSub);
   }
   if (tab === 'logs')     loadLogs();
   if (tab === 'plugins')  loadPlugins();
   if (tab === 'scan')     loadScanQueue();
-  if (tab === 'ai') {
-    // Re-fire the currently active AI sub-tab's load call.
-    const activeSub = ['suggestions', 'settings'].find(
-      s => document.getElementById('st-ai-' + s).classList.contains('on')
+  if (tab === 'settings') {
+    // Re-fire the active Settings sub-tab's load call (mirrors the old per-tab
+    // dispatch that ran when the AI tab / Proxy▸Settings sub-tab opened).
+    const activeSub = ['ai', 'proxy'].find(
+      s => document.getElementById('st-set-' + s)?.classList.contains('on')
     );
-    if (activeSub) switchAiSub(activeSub);
+    switchSettingsSub(activeSub || 'ai');
   }
+  if (tab === 'copilot')  cpOnOpen();
+  if (tab === 'findings') renderAllIssues();
   if (tab === 'overview') loadOverview();
   if (tab === 'browse') {
-    // Re-fire the currently active Browse sub-tab's load call (mirrors the old
-    // per-top-level-tab dispatch for the folded-in Crawl tab).
-    const isManualActive = document.getElementById('st-browse-manual').classList.contains('on');
-    switchBrowseSub(isManualActive ? 'manual' : 'crawl');
+    // Re-fire the currently active Browse sub-tab's load call.
+    const activeSub = ['manual', 'crawl', 'discovery', 'logins'].find(
+      s => document.getElementById('st-browse-' + s).classList.contains('on')
+    );
+    switchBrowseSub(activeSub || 'manual');
   }
   if (tab === 'proxy') {
     // Re-fire the currently active Proxy sub-tab's load call (mirrors the old
     // per-top-level-tab dispatch for the folded-in Target tab, plus the
     // existing Settings-on-first-open behavior).
-    const activeSub = ['history', 'intercept', 'sitemap', 'issues', 'psettings'].find(
+    const activeSub = ['history', 'intercept', 'sitemap', 'issues'].find(
       s => document.getElementById('st-' + s).classList.contains('on')
     );
     if (activeSub) switchProxySub(activeSub);
@@ -299,7 +303,7 @@ async function _repSendTab(id) {
   if (!url) { if (stEl) stEl.textContent = 'Enter a URL'; return; }
   tab.followRedirects = followRedirects;
 
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of hdrsRaw.split('\n')) {
     const idx2 = line.indexOf(':');
     if (idx2 > 0) headers[line.slice(0,idx2).trim()] = line.slice(idx2+1).trim();
@@ -439,8 +443,6 @@ function _repClearTab(id) {
 }
 
 // Legacy shims so existing callers (itrLoadFromRepeater etc.) still work
-function repSend()  { if (_repActiveId) _repSendTab(_repActiveId); }
-function repClear() { if (_repActiveId) _repClearTab(_repActiveId); }
 
 // ── Send to AI ──────────────────────────────────────────────────────────────
 function openSendToAI() {
@@ -467,10 +469,13 @@ async function confirmSendToAI() {
     showToast('Failed to queue', 'error');
   }
 }
-// Close popover on outside click (btn-send-ai removed — triggered via context menu only)
+// Close popover on outside click (btn-send-ai removed — triggered via context menu only).
+// Ignore clicks originating inside the context menu: the same click that picks
+// "Scan with AI" opens this popover, and without this guard it would bubble to
+// document and immediately close the popover it just opened.
 document.addEventListener('click', e => {
   const pop = document.getElementById('send-ai-popover');
-  if (pop && !pop.contains(e.target)) {
+  if (pop && !pop.contains(e.target) && !e.target.closest('#ctx-menu')) {
     pop.style.display = 'none';
   }
 });
@@ -547,7 +552,7 @@ function itrMarkSelection() {
   const ta = document.getElementById('itr-body');
   const start = ta.selectionStart;
   const end   = ta.selectionEnd;
-  if (start === end) { alert('Select text in the Body field first, then click Mark selection.'); return; }
+  if (start === end) { showToast('Select text in the Body field first, then click Mark selection.', true); return; }
   const before  = ta.value.slice(0, start);
   const sel     = ta.value.slice(start, end);
   const after   = ta.value.slice(end);
@@ -597,12 +602,12 @@ function _itrResetResults() {
 async function itrStartAttack() {
   const method  = document.getElementById('itr-method').value;
   const url     = document.getElementById('itr-url').value.trim();
-  if (!url) { alert('Enter a target URL first.'); return; }
+  if (!url) { showToast('Enter a target URL first.', true); return; }
 
   const headersRaw = document.getElementById('itr-headers').value;
   const body       = document.getElementById('itr-body').value;
   const attackTypes = Array.from(document.querySelectorAll('.itr-type-cb:checked')).map(cb => cb.value);
-  if (attackTypes.length === 0) { alert('Select at least one attack type.'); return; }
+  if (attackTypes.length === 0) { showToast('Select at least one attack type.', true); return; }
 
   const aiMode       = document.querySelector('input[name="itr-ai-mode"]:checked')?.value || 'full';
   const payloadSrc   = document.querySelector('input[name="itr-payload-src"]:checked')?.value || 'yaml';
@@ -690,16 +695,18 @@ function _itrRenderResults(results) {
     const rowColor = r.finding ? 'background:rgba(220,50,50,.12)' :
                      r.hit     ? 'background:rgba(255,140,0,.12)' : '';
     if (rowColor) tr.style.cssText = rowColor;
-    const payload = String(r.payload || '').slice(0, 80).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    // Payloads are attack strings by design (built-in, custom or LLM lists):
+    // esc() covers the quotes too, so "  onmouseover=..." cannot leave title="".
+    const payload = esc(String(r.payload ?? '').slice(0, 80));
     const finding = r.finding_title
-      ? `<span style="color:var(--red);font-weight:600">${r.finding_title.replace(/</g,'&lt;')}</span>` : '';
+      ? `<span style="color:var(--red);font-weight:600">${esc(r.finding_title)}</span>` : '';
     const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
     tr.innerHTML = `
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.n}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.n)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr);max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${payload}">${payload}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.status_code ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.duration_ms ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.length_bytes ?? ''}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.status_code ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.duration_ms ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.length_bytes ?? '')}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${hitBadge}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${finding}</td>
     `;

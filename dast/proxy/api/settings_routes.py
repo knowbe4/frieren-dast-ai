@@ -4,10 +4,36 @@ Settings routes: proxy settings, scope rules, bypass, extensions, projects, scan
 
 from __future__ import annotations
 
+import ipaddress
+
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
 from dast.proxy.api.context import DashboardContext
+
+
+def _normalize_bind_host(raw: str) -> tuple[str | None, str | None, bool]:
+    """
+    Validate and normalize a proxy bind host.
+
+    Returns (host, error, is_loopback). ``host`` is None when invalid.
+    Accepts "localhost", any literal IPv4/IPv6 address, and the wildcards
+    "0.0.0.0"/"::". Hostnames other than localhost are rejected because the
+    listener binds a socket, not a name — an unresolvable name would fail to
+    bind and strand the proxy.
+    """
+    host = (raw or "").strip()
+    if not host:
+        return None, "host required", False
+    if host.lower() == "localhost":
+        return "127.0.0.1", None, True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None, f"'{host}' is not a valid IP address (or 'localhost')", False
+    # Wildcard binds (0.0.0.0 / ::) are not loopback — they expose every interface.
+    is_loopback = addr.is_loopback
+    return host, None, is_loopback
 
 
 def make_router(ctx: DashboardContext) -> APIRouter:
@@ -15,11 +41,19 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     settings = ctx.settings
     _scan_config = ctx._scan_cfg
 
+    def _settings_view() -> dict:
+        """settings.to_dict() as the API shows it: hmac rule keys masked, same
+        as GET /api/settings/match-replace (the key is never echoed back)."""
+        from dast.proxy.proxy_settings import masked_rule
+        view = settings.to_dict()
+        view["match_replace"] = [masked_rule(r) for r in view.get("match_replace", [])]
+        return view
+
     @router.get("/api/settings")
     async def get_settings():
         if settings is None:
             return {"bypass_domains": [], "hidden_extensions": []}
-        return settings.to_dict()
+        return _settings_view()
 
     @router.post("/api/settings/scope")
     async def add_scope(body: dict):
@@ -61,7 +95,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": "settings not available"}, status_code=503)
         if not settings.load_project(project_id):
             return JSONResponse({"error": "project not found"}, status_code=404)
-        return settings.to_dict()
+        return _settings_view()
 
     @router.delete("/api/projects/{project_id}")
     async def delete_project(project_id: str):
@@ -69,6 +103,49 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": "settings not available"}, status_code=503)
         found = settings.delete_project(project_id)
         return {"ok": found}
+
+    @router.get("/api/settings/bind-host")
+    async def get_bind_host():
+        host = settings.get_bind_host() if settings else "127.0.0.1"
+        _, _, is_loopback = _normalize_bind_host(host)
+        return {"host": host, "port": ctx.proxy_port, "is_loopback": is_loopback}
+
+    @router.post("/api/settings/bind-host")
+    async def set_bind_host(body: dict):
+        host, error, is_loopback = _normalize_bind_host(str(body.get("host", "")))
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        # Optional port change. Absent/None keeps the current port.
+        port = body.get("port")
+        if port is not None and str(port) != "":
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return JSONResponse({"error": f"'{body.get('port')}' is not a valid port"}, status_code=400)
+            if not (1 <= port <= 65535):
+                return JSONResponse({"error": "port must be between 1 and 65535"}, status_code=400)
+        else:
+            port = None
+        # Persist first so the choice survives a restart even if no runner is
+        # attached (e.g. settings edited before the proxy is up).
+        if settings is not None:
+            settings.set_bind_host(host)
+            if port is not None:
+                settings.set_bind_port(port)
+        if ctx.runner is None:
+            return {"ok": True, "host": host, "port": port or ctx.proxy_port,
+                    "is_loopback": is_loopback, "applied": False,
+                    "note": "saved — will apply when the proxy restarts"}
+        result = await ctx.runner.restart_proxy_listener(host, port)
+        if result.get("ok"):
+            ctx.proxy_host = result["host"]
+            ctx.proxy_port = result["port"]
+        # Refresh the cached /api/status payload so the Setup tab reflects the new
+        # listener immediately instead of the stale (5-min TTL) host/port.
+        if ctx.status_cache:
+            ctx.status_cache["proxy_host"] = ctx.proxy_host
+            ctx.status_cache["proxy_port"] = ctx.proxy_port
+        return {**result, "is_loopback": is_loopback, "applied": bool(result.get("ok"))}
 
     @router.post("/api/settings/bypass")
     async def add_bypass(body: dict):
@@ -98,33 +175,47 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def get_match_replace():
         if settings is None:
             return []
-        return settings.get_match_replace()
+        from dast.proxy.proxy_settings import masked_rule
+        return [masked_rule(r) for r in settings.get_match_replace()]
 
     @router.post("/api/settings/match-replace")
     async def add_match_replace(body: dict):
         if settings is None:
             return JSONResponse({"error": "settings not available"}, status_code=503)
-        settings.add_match_replace(body)
-        return {"ok": True}
+        try:
+            rule = settings.add_match_replace(body)
+        except ValueError as exc:
+            # invalid enum/regex/cap (3-I) — a 400 instead of the old silent fallback
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        from dast.proxy.proxy_settings import masked_rule
+        return {"ok": True, "rule": masked_rule(rule)}
 
     @router.delete("/api/settings/match-replace")
     async def remove_match_replace(body: dict):
         if settings is None:
             return JSONResponse({"error": "settings not available"}, status_code=503)
-        idx = body.get("index")
-        if idx is None:
-            return JSONResponse({"error": "index required"}, status_code=400)
-        settings.remove_match_replace(int(idx))
+        identifier = body.get("id", body.get("index"))
+        if identifier is None:
+            return JSONResponse({"error": "id (or legacy index) required"}, status_code=400)
+        try:
+            settings._find_mr_index(identifier)
+        except KeyError:
+            return JSONResponse({"error": "rule not found"}, status_code=404)
+        settings.remove_match_replace(identifier)
         return {"ok": True}
 
     @router.post("/api/settings/match-replace/toggle")
     async def toggle_match_replace(body: dict):
         if settings is None:
             return JSONResponse({"error": "settings not available"}, status_code=503)
-        idx = body.get("index")
-        if idx is None:
-            return JSONResponse({"error": "index required"}, status_code=400)
-        settings.toggle_match_replace(int(idx), bool(body.get("enabled", True)))
+        identifier = body.get("id", body.get("index"))
+        if identifier is None:
+            return JSONResponse({"error": "id (or legacy index) required"}, status_code=400)
+        try:
+            settings._find_mr_index(identifier)
+        except KeyError:
+            return JSONResponse({"error": "rule not found"}, status_code=404)
+        settings.toggle_match_replace(identifier, bool(body.get("enabled", True)))
         return {"ok": True}
 
     @router.post("/api/settings/import")
@@ -143,13 +234,15 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         # is set so the UI can show a "configured" state without leaking secrets.
         from dast.config import settings as _settings
         safe = dict(_scan_config)
-        for key in ("anthropic_api_key", "openai_api_key"):
+        for key in ("anthropic_api_key", "openai_api_key", "glm_api_key", "interactsh_token"):
             if key in safe:
                 safe[f"{key}_set"] = bool(safe[key])
                 del safe[key]
         # Named model presets for the AI tab's dropdowns — sourced from
         # dast.config.settings so the UI never hardcodes model ARNs.
         safe["model_presets"] = _settings.model_presets
+        from dast.scanners import oob_backend as _oob
+        safe["oob_status"] = _oob.status()
         return safe
 
     @router.get("/api/scan-config")
@@ -159,22 +252,74 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     @router.post("/api/scan-config")
     async def set_scan_config(body: dict):
         import dast.scanners.active_checks as _ac
+        import asyncio as _asyncio
+
+        if "target_hosts" in body:
+            hosts = [h.strip().lower() for h in body["target_hosts"] if isinstance(h, str) and h.strip()]
+            existing = settings.get_scope_hosts()
+            for host in hosts:
+                if host not in existing:
+                    settings.add_scope_rule({
+                        "enabled": True, "protocol": "any", "host": host,
+                        "port": "", "file": "", "kind": "include",
+                    })
+
+        def _resize_global_probe_sem() -> int:
+            # probe_concurrency is per endpoint scan; the semaphore is global across
+            # all concurrently-scanning endpoints. Scale by worker count so each
+            # concurrent scan keeps its full probe budget instead of starving on a
+            # shared handful of slots (see runner._scan_worker for the rationale).
+            workers = max(1, int(_scan_config.get("workers", 4) or 4))
+            per_scan = max(1, int(_scan_config.get("probe_concurrency", 3) or 3))
+            slots = per_scan * workers
+            _ac._PROBE_SEM = _asyncio.Semaphore(slots)
+            return slots
+
         if "workers" in body:
             n = max(1, min(20, int(body["workers"])))
             _scan_config["workers"] = n
             if ctx.runner is not None:
                 ctx.runner._workers = n
-                import asyncio as _asyncio
                 ctx.runner._scan_sem = _asyncio.Semaphore(n)
+            _resize_global_probe_sem()
         if "probe_concurrency" in body:
             n = max(1, min(20, int(body["probe_concurrency"])))
             _scan_config["probe_concurrency"] = n
-            import asyncio as _asyncio
-            _ac._PROBE_SEM = _asyncio.Semaphore(n)
+            _resize_global_probe_sem()
+        if "host_scan_concurrency" in body:
+            # Concurrent endpoint scans allowed against a single host. Default 1
+            # serializes per host so a single-worker target's slower agents keep
+            # their per-endpoint budget (see active_checks._HostScanGate).
+            n = max(1, min(20, int(body["host_scan_concurrency"])))
+            _scan_config["host_scan_concurrency"] = n
+            _ac.configure_host_scan_concurrency(n)
         for flag in ("passive_enabled", "passive_ai", "active_enabled", "llm_planner",
-                     "llm_validator", "discovery_llm_classify", "probe_diff"):
+                     "llm_validator", "discovery_llm_classify", "probe_diff",
+                     "coordinator_replan"):
             if flag in body:
                 _scan_config[flag] = bool(body[flag])
+        if any(k in body for k in ("oob_backend", "interactsh_server_url", "interactsh_token")):
+            # Out-of-band collaborator backend (5c). interactsh is opt-in: it
+            # sends every OOB probe's callback domain to that server (a third
+            # party unless self-hosted). A token absent from the body keeps the
+            # current one; an empty string clears it.
+            from dast.scanners import oob_backend as _oob
+            backend = str(body.get("oob_backend", _scan_config.get("oob_backend", "local"))
+                          or "local").strip().lower()
+            if backend not in _oob.BACKENDS:
+                return JSONResponse({"error": f"oob_backend must be one of {list(_oob.BACKENDS)}"},
+                                    status_code=400)
+            server_url = str(body.get("interactsh_server_url",
+                                      _scan_config.get("interactsh_server_url", "")) or "").strip()
+            if server_url and not server_url.lower().startswith(("http://", "https://")):
+                return JSONResponse({"error": "interactsh_server_url must be an http(s) URL"},
+                                    status_code=400)
+            if "interactsh_token" in body:
+                _scan_config["interactsh_token"] = str(body["interactsh_token"] or "").strip()
+            _scan_config["oob_backend"] = backend
+            _scan_config["interactsh_server_url"] = server_url
+            _oob.configure(backend, server_url=server_url,
+                           auth_token=_scan_config.get("interactsh_token", ""))
         if "confidence_threshold" in body:
             _scan_config["confidence_threshold"] = max(0.0, min(1.0, float(body["confidence_threshold"])))
         if "passive_aggressive_rules" in body:
@@ -182,6 +327,22 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             enabled = bool(body["passive_aggressive_rules"])
             _scan_config["passive_aggressive_rules"] = enabled
             set_aggressive_rules(enabled)
+        if "ai_response_cache" in body:
+            from dast.ai import response_cache as _rc
+            enabled = bool(body["ai_response_cache"])
+            _scan_config["ai_response_cache"] = enabled
+            _rc.set_enabled(enabled)  # toggling clears any stored decisions
+        if "noise_profile" in body:
+            # Noise governor (3-G): unknown names fall back to off (set_profile
+            # returns False) so the echoed config always reflects reality.
+            from dast.scanners import noise_governor as _ng
+            name = str(body["noise_profile"]).strip().lower()
+            _scan_config["noise_profile"] = name if _ng.set_profile(name) else "off"
+        if "noise_user_agent" in body:
+            from dast.scanners import noise_governor as _ng
+            ua = str(body["noise_user_agent"]).strip()
+            _scan_config["noise_user_agent"] = ua
+            _ng.set_user_agent(ua)  # applies only while a profile is active
         if "model_id" in body:
             new_model = str(body["model_id"]).strip()
             _scan_config["model_id"] = new_model
@@ -196,28 +357,73 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             _bc2.set_tiered_models(fast=fast, validation=validation)
         _provider_keys = (
             "ai_provider", "anthropic_api_key", "anthropic_base_url",
-            "openai_api_key", "openai_base_url",
+            "openai_api_key", "openai_base_url", "glm_api_key", "glm_base_url",
+            "gateway_base_url",
         )
         if any(k in body for k in _provider_keys):
             from dast.ai import bedrock_client as _bc3
+            from dast.config import is_ollama_provider as _is_ollama
+            was_ollama = _is_ollama(_scan_config.get("ai_provider", ""))
             # Empty string in the body means "clear"; a key absent from the body
             # keeps the current value. This lets the UI omit a key field it is
             # not touching (e.g. re-selecting provider without re-typing a key).
             for k in _provider_keys:
                 if k in body:
                     _scan_config[k] = str(body[k] or "").strip()
+            # "ollama" (the Local model choice) and "openai" share the openai_*
+            # fields. Moving between them never carries the stored key/URL over:
+            # a cloud OpenAI key must not reach a local server (and a local key
+            # must not reach the cloud). Cleared values fall back to each one's
+            # own defaults.
+            if was_ollama != _is_ollama(_scan_config.get("ai_provider", "")):
+                for k in ("openai_api_key", "openai_base_url"):
+                    if k not in body:
+                        _scan_config[k] = ""
             _bc3.set_provider(
                 provider=_scan_config.get("ai_provider", ""),
                 anthropic_api_key=_scan_config.get("anthropic_api_key", ""),
                 anthropic_base_url=_scan_config.get("anthropic_base_url", ""),
                 openai_api_key=_scan_config.get("openai_api_key", ""),
                 openai_base_url=_scan_config.get("openai_base_url", ""),
+                glm_api_key=_scan_config.get("glm_api_key", ""),
+                glm_base_url=_scan_config.get("glm_base_url", ""),
+                gateway_base_url=_scan_config.get("gateway_base_url", ""),
             )
+            # set_provider auto-heals the active model when the previous one was a
+            # Bedrock ARN under a non-Bedrock provider. Persist the healed NAME into
+            # scan config so GET /api/scan-config and the model badge reflect the
+            # model that will actually be used, instead of the stale ARN.
+            effective_model = _bc3.get_active_model()
+            if effective_model and effective_model != _scan_config.get("model_id"):
+                _scan_config["model_id"] = effective_model
+            # Invalidate the AI-status cache (5-min TTL) so the connection badge
+            # re-probes the just-selected provider on the next poll instead of
+            # showing the previous provider's stale "connected/not connected".
+            ctx.status_cache.clear()
+            ctx.status_cache_ts[0] = 0.0
+        if "llm_call_budget" in body:
+            # Cap on LLM calls per run (0 = unlimited). A "run" (the window the
+            # count covers) starts when an autonomous run begins with no other
+            # autonomous run already active (concurrent runs share it), or when
+            # the limit itself changes here (purpose_gate.set_call_budget).
+            # Ambient scanning between runs counts toward the current window.
+            try:
+                _scan_config["llm_call_budget"] = max(0, min(1_000_000, int(body["llm_call_budget"] or 0)))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "llm_call_budget must be an integer"}, status_code=400)
         if "scan_budget_seconds" in body:
             from dast.ai.coordinator import Coordinator as _Coord
             budget = max(30, min(900, int(body["scan_budget_seconds"])))
             _scan_config["scan_budget_seconds"] = budget
             _Coord.SCAN_BUDGET_SECONDS = float(budget)
+
+        # Push the feature toggles into the components that consume them. The
+        # flags were historically persisted only; applying them here (and in
+        # ApiContext startup) makes "off" mean "no LLM call / no probe".
+        from dast.ai import purpose_gate as _pg
+        _pg.configure_from_scan_config(_scan_config)
+        from dast.plugins import passive_scanner as _ps
+        _ps.set_passive_enabled(bool(_scan_config.get("passive_enabled", True)))
         return {"ok": True, "config": _safe_scan_config()}
 
     return router

@@ -19,8 +19,11 @@ import uuid
 from typing import Callable, List, Optional
 from urllib.parse import urlparse
 
+from dast.proxy.browser_session import proxied_browser_context
 from dast.proxy.session_store import SessionStore
+from dast.utils import read_only as read_only_policy
 from dast.utils.logger import get_logger
+from dast.utils.tasks import spawn_tracked
 
 logger = get_logger(__name__)
 
@@ -53,9 +56,6 @@ _DANGEROUS_KEYWORDS = {
     "reset password", "change password",
 }
 
-# Header injected by the crawler browser so the proxy can tag entries correctly
-_CRAWLER_HEADER = "x-dast-crawler"
-
 
 class SpaCrawler:
     def __init__(
@@ -75,7 +75,7 @@ class SpaCrawler:
         import inspect
         logger.debug(msg, session_id=self.session_id)
         if inspect.iscoroutinefunction(self._log_cb):
-            asyncio.ensure_future(self._log_cb(msg))
+            spawn_tracked(self._log_cb(msg), name="crawl-log")
         else:
             self._log_cb(msg)
 
@@ -86,8 +86,13 @@ class SpaCrawler:
         max_clicks: int = 200,
         headless: bool = True,
         extra_seeds: Optional[List[str]] = None,
+        read_only: bool = False,
+        session_name: Optional[str] = None,
     ) -> None:
-        from playwright.async_api import async_playwright
+
+        self._read_only = read_only
+        if read_only:
+            self._log("Read-only mode: only GET/HEAD/OPTIONS requests are sent and action buttons are not clicked")
 
         proxy_url = f"http://127.0.0.1:{self._proxy_port}"
         self._log(f"Crawler session {self.session_id} starting → {target_url}")
@@ -108,67 +113,19 @@ class SpaCrawler:
                 return True
             return False
 
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
-                headless=headless,
-                proxy={"server": proxy_url},
-                args=["--ignore-certificate-errors"],
-            )
-            context = await browser.new_context(
-                ignore_https_errors=True,
-                viewport={"width": 1280, "height": 900},
-            )
-
-            # Inject crawler header on ALL requests (including JS fetch/XHR)
-            # set_extra_http_headers only works for navigation, not subrequests
-            _request_count = [0]
-            async def _inject_crawler_header(route):
-                headers = {**route.request.headers, _CRAWLER_HEADER: self.session_id}
-                _request_count[0] += 1
-                if _request_count[0] <= 5 or _request_count[0] % 20 == 0:
-                    logger.debug("crawler request",
-                                 n=_request_count[0],
-                                 method=route.request.method,
-                                 url=route.request.url[:100],
-                                 session_id=self.session_id)
-                await route.continue_(headers=headers)
-            await context.route("**/*", _inject_crawler_header)
-
-            # Inject session cookies captured by the proxy during the browse/login
-            # flow. Uses get_crawl_cookies() (not get_all_cookies()) so cookies
-            # from NAMED / headless-credentials logins — which are isolated in
-            # named_sessions and invisible to the shared jar — are also injected;
-            # otherwise a logged-in user's crawl runs unauthenticated.
-            all_cookies = self._store.get_crawl_cookies()
-            if all_cookies:
-                try:
-                    await context.add_cookies(all_cookies)
-                    self._log(f"Injected {len(all_cookies)} session cookie(s) from proxy store — crawler will use authenticated session")
-                except Exception as exc:
-                    # add_cookies is atomic — one malformed cookie rejects the whole
-                    # batch. Retry cookie-by-cookie so a single bad entry doesn't
-                    # strand an otherwise-valid session (log-and-continue).
-                    logger.warning("crawler: batch cookie injection failed, retrying individually", error=str(exc))
-                    injected = 0
-                    for cookie in all_cookies:
-                        try:
-                            await context.add_cookies([cookie])
-                            injected += 1
-                        except Exception as inner:
-                            logger.warning("crawler: skipping malformed cookie",
-                                           cookie=cookie.get("name", ""), error=str(inner))
-                    self._log(f"Injected {injected}/{len(all_cookies)} session cookie(s) from proxy store — crawler will use authenticated session")
-            else:
-                self._log("No session cookies in proxy store — if the target requires authentication, use the Browse tab to log in first, then start the crawl")
-
-            page = await context.new_page()
+        cookie_count = len(self._store.get_crawl_cookies() or [])
+        total_browser_requests = 0
+        async with proxied_browser_context(
+            self._store, self._proxy_port, self.session_id,
+            read_only=read_only, headless=headless, log_cb=self._log,
+            session_name=session_name, target_host=parsed.hostname,
+        ) as (context, page, request_count):
 
             # If the scanner already declared this host unreachable, don't spend a
             # 45s navigation timeout on it — abort the crawl immediately.
             from dast.scanners.active_checks import is_host_dead
             if is_host_dead(parsed.hostname or base_host):
                 self._log(f"Host unreachable ({base_host}) — skipping crawl")
-                await browser.close()
                 self._store.active_crawler_session_id = None
                 return
 
@@ -186,7 +143,7 @@ class SpaCrawler:
                 kw in current_url.lower() for kw in ("login", "signin", "auth", "sso", "account")
             ):
                 self._log(f"WARNING: redirected to login page ({current_url}) — not authenticated")
-                self._log(f"Injected {len(all_cookies)} cookie(s) but the session was not accepted — the cookies may be expired, or the login set an Authorization header rather than a cookie")
+                self._log(f"Injected {cookie_count} cookie(s) but the session was not accepted — the cookies may be expired, or the login set an Authorization header rather than a cookie")
                 self._log("To fix: open the Browse tab, log in to the target again (a fresh login updates the captured session), then start the crawl again")
             else:
                 self._log(f"Page loaded: {current_url}")
@@ -205,6 +162,10 @@ class SpaCrawler:
             clicked_fps: set = set()
             visited_routes: set = {page.url.split("?")[0].split("#")[0]}
             discovered_routes: list = []
+            # Pages left mid-interaction (a click navigated away) are queued once
+            # more so their remaining elements are still clicked; clicked_fps
+            # stops already-clicked elements from being clicked again.
+            pending_revisits: set = set()
 
             # Also collect any real links from DOM (rare in SPAs but helps)
             link_urls: set = set()
@@ -217,23 +178,30 @@ class SpaCrawler:
             # Main exploration loop: interact + navigate discovered routes
             clicks = 0
             stale_rounds = 0
+            revisited: set = set()
             while clicks < max_clicks and not self._stop.is_set():
                 url_before = page.url
                 clicks_before = len(clicked_fps)
 
                 # Interact with current page
-                await self._interact_page(page, _is_allowed_host, max_per_page=20,
-                                          clicked_fps=clicked_fps,
-                                          routes_to_visit=discovered_routes,
-                                          visited_urls=visited_routes)
+                left_page = await self._interact_page(page, _is_allowed_host, max_per_page=20,
+                                                      clicked_fps=clicked_fps,
+                                                      visited_urls=visited_routes)
                 clicks = len(clicked_fps)
+                left_key = url_before.split("?")[0].split("#")[0]
+                if left_page and left_key not in revisited and left_key not in pending_revisits:
+                    pending_revisits.add(left_key)
+                    discovered_routes.append(url_before)
 
                 # If no new clicks happened, try navigating to a discovered route
                 if clicks == clicks_before:
                     if discovered_routes:
                         route = discovered_routes.pop(0)
                         route_key = route.split("?")[0].split("#")[0]
-                        if route_key in visited_routes:
+                        if route_key in pending_revisits:
+                            pending_revisits.discard(route_key)
+                            revisited.add(route_key)
+                        elif route_key in visited_routes:
                             continue
                         visited_routes.add(route_key)
                         # Skip routes on hosts the scanner already found unreachable.
@@ -280,12 +248,11 @@ class SpaCrawler:
                     await asyncio.sleep(1.5)
                     await self._interact_page(page, _is_allowed_host, max_per_page=20,
                                               clicked_fps=clicked_fps,
-                                              routes_to_visit=discovered_routes,
                                               visited_urls=visited_routes)
                 except Exception as e:
                     self._log(f"Seed navigation error: {e}")
 
-            await browser.close()
+            total_browser_requests = request_count[0]
 
         # Clear crawler tag
         self._store.active_crawler_session_id = None
@@ -294,7 +261,6 @@ class SpaCrawler:
         crawl_start_ts = time.time() - 600
         crawler_entries = [e for e in self._store.all_entries() if e.source == "crawler" and e.ts >= crawl_start_ts]
         browse_entries = [e for e in self._store.all_entries() if e.source == "browse" and e.ts >= crawl_start_ts]
-        total_browser_requests = _request_count[0]
 
         self._log(f"Crawl complete — {clicks} clicks, {len(crawler_entries)} crawler entries, "
                   f"{len(browse_entries)} browse entries, {total_browser_requests} total browser requests")
@@ -349,9 +315,12 @@ class SpaCrawler:
             logger.warning("crawler: collect_links JS failed", error=str(exc))
 
     async def _interact_page(self, page, is_allowed_host, max_per_page: int,
-                            clicked_fps: set, routes_to_visit: list = None,
-                            visited_urls: set = None) -> None:
-        """Click interactive elements and track URL changes to discover SPA routes."""
+                            clicked_fps: set, visited_urls: set = None) -> bool:
+        """Click interactive elements and track URL changes to discover SPA routes.
+
+        Returns True when a click navigated to a new route before every element
+        on the starting page was tried (the caller re-queues that page).
+        """
         elements = []
         for selector in _CLICKABLE:
             try:
@@ -382,6 +351,13 @@ class SpaCrawler:
                 combined = f"{text} {aria} {href}".lower()
                 if any(kw in combined for kw in _DANGEROUS_KEYWORDS):
                     continue
+                # Read-only: stay out of action buttons and form submits. Any
+                # write they trigger is blocked at the network layer anyway;
+                # skipping them avoids confirm dialogs and half-filled forms.
+                if getattr(self, "_read_only", False) and tag != "a":
+                    element_type = (await el.get_attribute("type") or "").lower()
+                    if element_type == "submit" or read_only_policy.is_action_label(f"{text} {aria}"):
+                        continue
                 if href and any(seg in href.lower() for seg in
                                 ("logout", "signout", "sign-out", "log-out",
                                  "end-session", "revoke", "/delete")):
@@ -420,9 +396,9 @@ class SpaCrawler:
                         await page.wait_for_load_state("networkidle", timeout=5000)
                     except Exception:
                         pass  # networkidle timeout expected — WebSocket/long-poll keeps network busy
-                    url_before = url_after
                     # Break out of element loop to re-scan elements on the new page
-                    break
+                    return True
 
             except Exception as exc:
                 logger.debug("crawler: element interaction failed", error=str(exc))
+        return False

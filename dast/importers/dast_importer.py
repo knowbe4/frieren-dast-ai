@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from dast.ai import bedrock_client
+from dast.ai.schemas import DAST_IMPORT_SCHEMA
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -71,7 +72,7 @@ Path / URL inference rules:
   Example: schema says "createCourse($input: CreateCourseInput { title: String, locale: String })"
   → request_body: {"query":"mutation CreateCourse($input: CreateCourseInput!) { createCourse(input: $input) { course { id } } }","variables":{"input":{"title":"test","locale":"en"}}}
 - For GraphQL findings without a schema, infer the path from the endpoint listed in the schema
-  section header (e.g. "/modstore/graphql") if the mutation/query name matches. Otherwise use "/graphql".
+  section header (e.g. "/serviceA/graphql") if the mutation/query name matches. Otherwise use "/graphql".
 - Rails REST controllers: app/controllers/users_controller.rb action=update → path="/users/:id", method=PATCH
 - Vue/Nuxt frontend-only findings (postMessage, v-html, CSP): these are client-side; path="/" method=GET
 - If the report already contains a full example HTTP request with payload, extract the URL, body and payload from it exactly.
@@ -151,6 +152,8 @@ def parse_findings(
             user=prompt,
             model_id=bedrock_client.get_active_model(),
             max_tokens=8192,
+            schema=DAST_IMPORT_SCHEMA,
+            purpose="import_parse",
         )
     except Exception as exc:
         logger.error("Findings import parse failed", error=str(exc))
@@ -253,8 +256,8 @@ def _preprocess(text: str) -> str:
         try:
             data = json.loads(stripped)
             return _preprocess_orchestrator_json(data)
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            logger.debug("input is not orchestrator JSON; trying Markdown strategy", error=str(exc))
 
     # ── Strategy 2: orchestrator-ai / generic Markdown ────────────────────
     if stripped.startswith("#") or "## " in stripped[:200]:

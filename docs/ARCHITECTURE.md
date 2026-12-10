@@ -1084,10 +1084,16 @@ dast/
 
 ---
 
-## CI Mode (Planned)
+## CI Mode (not implemented — design proposal)
+
+**Status:** none of the flags below exist in `dast/cli.py` today. What works now:
+SARIF 2.1.0 export from a running proxy via `GET /api/export/sarif`
+(`dast/report/sarif.py`), and the scripted proxy-driven flow in
+`tests/live/vuln_bench.py`. The section below is the target design, kept so the
+CLI surface is decided once when it is built.
 
 ```
-# Planned CLI usage
+# Proposed CLI usage (does not exist yet)
 uv run dast-ai scan \
   --openapi https://api.example.com/openapi.json \
   --exit-code medium \

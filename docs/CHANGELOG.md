@@ -695,6 +695,12 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
   `includes()`-style allowlists. Without the LLM planner the canaries are skipped.
 - **`scan`, `browse`, `attack` and `verify` marked legacy (`dast/cli.py`)** — the standalone
   pipeline is labelled as not kept in step with the proxy pipeline in the CLI help.
+- **CodeQL also runs on `develop` (`.github/workflows/codeql.yml`,
+  `.github/codeql/codeql-config.yml`)** — pushes and pull requests to `develop` are analysed, not
+  only `main`; `tests/` and `scripts/lint_ui.js` are left out of the analysis.
+- **`POST /api/code/validate-hypothesis` rejects a `path` over 2048 characters
+  (`dast/proxy/api/code_routes.py`)** — answers 400 before the path reaches the route-template
+  matching.
 
 ### Fixed
 - **Makefile `.env` reading** — `AWS_PROFILE` is read with a quote/CR/comment-safe parser
@@ -949,6 +955,12 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
 - **Discovered routes filed under the wrong host (`dast/proxy/suggestions.py`)** — synthetic
   discovery entries used the bare hostname, so on a non-default port they landed under a different
   site-map host and never deduplicated against real requests.
+- **open-redirect false positives (`dast/ai/canaries.py`, `active_checks.py`,
+  `open_redirect_agent.py`, `oauth_agent.py`)** — the checks looked for the test host anywhere in
+  `Location`, so a target that reflected the payload inside its own URL
+  (`/login?next=https%3A%2F%2F...`) was reported. They compare the host a browser would navigate to
+  (backslashes, scheme-relative and `https:host` forms, userinfo, trailing dot), for `Location` and
+  for meta-refresh.
 
 ### Security
 - **untrusted response bodies fenced in six more LLM prompts (`dast/ai/`, `dast/agents/`)** — the
@@ -963,6 +975,42 @@ Versions 0.8.2 and 0.9.0 were development versions and were never released.
 - **credentials were written into findings (`dast/plugins/credential_in_url.py`)** — the plugin
   stored the raw value. It is limited to password-class parameters and masks values with the shared
   `dast/utils/redact.redact_secret`.
+- **proxy: remote clients are not relayed to local addresses (`dast/proxy/proxy_server.py`,
+  `ws_relay.py`)** — with the proxy bound to `0.0.0.0` or a LAN address, any client on the network
+  could request `http://127.0.0.1:<dashboard port>/api/...` through it and reach the dashboard API,
+  which has no login (captured traffic, Repeater). For clients that are not on loopback the proxy
+  answers 403 when the destination resolves to loopback or the any-address on any port, or to this
+  host's own addresses on Frieren's ports. This covers plain requests, `CONNECT` and WebSocket
+  upgrades; the address actually connected to is checked again, and a name that does not resolve is
+  refused. Loopback clients are unaffected. A device proxied over the network can no longer reach
+  services on the tester's `localhost`.
+- **dashboard: anti-framing headers (`dast/proxy/api/origin_guard.py`)** — every response carries
+  `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. Any page could
+  frame the dashboard, and clicks inside the frame passed the Origin check.
+- **dashboard: imported session fields cannot run script (`dast/proxy/ui/js/`, `session_store.py`,
+  `dashboard_server.py`)** — an imported or saved session file with HTML in an entry's `status` ran
+  in the dashboard origin (history row, site map, response view). Entry fields are escaped and typed
+  on the client, `ProxyEntry.from_dict` coerces `status`, `duration_ms` and `ts`, and session import
+  validates every entry instead of the first 20. A text `duration_ms` no longer breaks
+  `/api/entries` for the whole history.
+- **dashboard: Intruder and GraphQL-fuzz payloads escaped in attributes (`30-repeater-intruder.js`,
+  `40-graphql.js`)** — a payload containing `"` left the `title` attribute of its result row and
+  could run on hover.
+- **dashboard: names such as `__proto__` and `constructor` (`dast/proxy/ui/js/`)** — a request to a
+  host with one of these names threw in the host index and stopped the history from rendering, and a
+  header with that name was dropped by Repeater, Intercept and the GraphQL tools. The maps keyed by
+  target-controlled strings no longer have a prototype.
+- **reproduce page and desktop app open only http(s) URLs (`dast/proxy/api/proxy_routes.py`,
+  `desktop/navigation-policy.js`)** — the "reproduce in browser" page linked any captured URL, so an
+  imported `javascript:` URL ran on click; the desktop app handed any non-dashboard URL to the OS
+  and recognised the dashboard by string prefix. Both accept only `http:` and `https:`; the desktop
+  app compares origins and applies the rule to window opens, navigations and redirects.
+- **profile slugs and payload categories checked before use in a file path
+  (`dast/profiles/store.py`, `dast/payloads/loader.py`)** — `POST /api/profiles` with a `slug`
+  containing `../` wrote outside the profiles directory, the copilot's `activate_login_profile`
+  could read a JSON file outside it, and Intruder `attack_types` reached the payload file name. A
+  slug must be 1-60 letters, digits, `_` or `-` (400 otherwise); a category must name a file in the
+  payloads directory.
 
 ### Removed
 - **report validator tab and `/api/h1/*` routes** — the Extras sub-tab that validated a pasted

@@ -57,6 +57,9 @@ Browser (or automated crawler)
   - Intercepts all HTTP/HTTPS
   - TLS termination via per-host CA-signed certificate
   - Strips internal headers before forwarding
+  - Clients not on loopback (listener bound to 0.0.0.0 / a LAN IP) are never
+    relayed to this machine: loopback and 0.0.0.0 on any port, and this host's
+    own addresses on Frieren's ports, get a 403
     |
     v
 [SessionStore]                dast/proxy/session_store.py

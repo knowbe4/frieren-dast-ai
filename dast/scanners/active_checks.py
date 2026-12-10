@@ -313,6 +313,49 @@ async def is_self_targeting_url_async(url: str) -> bool:
     return is_self_targeting_url(url)
 
 
+# Relay guard for the intercepting proxy. A client that is not on loopback must
+# never be relayed into this machine: stricter than the probe guard above, so
+# loopback and the any-address are refused on EVERY port, this host's interface
+# addresses on Frieren's ports, and resolution is fresh and fails CLOSED.
+_RELAY_RESOLVE_TIMEOUT_S = 5.0
+
+
+def is_relay_blocked_ip(ip_text: str, port: int, extra_ports: "tuple[int, ...]" = ()) -> bool:
+    """True when the proxy must not connect to ``ip_text:port`` for a non-loopback
+    client. An address that does not parse is refused."""
+    ip = _parse_ip(_normalise_host(ip_text))
+    if ip is None or ip.is_loopback or ip.is_unspecified:
+        return True
+    return (port in _RESERVED_LOCAL_PORTS or port in extra_ports) and str(ip) in _local_interface_ips()
+
+
+async def relay_destination_verdict(
+    host: str, port: int, extra_ports: "tuple[int, ...]" = (),
+) -> Optional[str]:
+    """Check a proxy destination for a non-loopback client. Returns ``"local"``
+    when it resolves to an address :func:`is_relay_blocked_ip` refuses,
+    ``"unresolved"`` when resolution fails or times out, None when allowed.
+    Uncached on purpose: a cached answer widens the DNS-rebinding window."""
+    host = _normalise_host(host)
+    if not host or host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return "local"
+    if _parse_ip(host) is not None:
+        return "local" if is_relay_blocked_ip(host, port, extra_ports) else None
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, None, proto=socket.IPPROTO_TCP),
+            timeout=_RELAY_RESOLVE_TIMEOUT_S,
+        )
+    except (asyncio.TimeoutError, OSError, UnicodeError, ValueError):
+        return "unresolved"
+    ips = {str(info[4][0]) for info in infos}
+    if not ips:
+        return "unresolved"
+    if any(is_relay_blocked_ip(ip, port, extra_ports) for ip in ips):
+        return "local"
+    return None
+
+
 async def _guard_self_targeting_request(request: httpx.Request) -> None:
     """httpx request hook: blocks direct or redirected requests to Frieren's own ports."""
     if await is_self_targeting_url_async(str(request.url)):

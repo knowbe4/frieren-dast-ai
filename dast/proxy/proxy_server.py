@@ -15,11 +15,13 @@ The CA cert must be installed once in the browser/OS trust store:
 """
 
 import asyncio
+import ipaddress
 import ssl
 import tempfile
 import os
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -27,6 +29,7 @@ from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.session_store import SessionStore
 from dast.proxy.ws_capture import register_active
 from dast.proxy.ws_relay import is_websocket_upgrade, relay_websocket
+from dast.scanners.active_checks import is_relay_blocked_ip, relay_destination_verdict
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -152,6 +155,71 @@ class ProxyServer:
         self._server = None
 
     # ------------------------------------------------------------------
+    # Relay guard for non-loopback clients
+    # ------------------------------------------------------------------
+    # The dashboard binds to loopback and trusts loopback traffic. Once this
+    # listener is bound off-loopback, a LAN client could otherwise ask the proxy
+    # to fetch http://127.0.0.1:<dashboard_port>/api/... and get the whole local
+    # API. For such clients the proxy refuses any destination that resolves to
+    # loopback or the any-address (every port) or to this host's own addresses
+    # on Frieren's ports. Loopback clients are not affected.
+
+    def _listen_port(self) -> int:
+        """The port actually bound (``self._port`` is 0 when the OS picked one)."""
+        if self._server and self._server.sockets:
+            return self._server.sockets[0].getsockname()[1]
+        return self._port
+
+    async def _refuse_local_target(
+        self, writer: asyncio.StreamWriter, host: str, port: int,
+    ) -> bool:
+        """Answer 403 and return True when a remote client's destination is local."""
+        verdict = await relay_destination_verdict(host, port, (self._listen_port(),))
+        if verdict is None:
+            return False
+        await self._write_refusal(writer, host, port, verdict)
+        return True
+
+    async def _refuse_connected_addr(
+        self, writer: asyncio.StreamWriter, host: str, port: int, server_addr,
+    ) -> bool:
+        """After an upstream connect that did its own DNS lookup: answer 403 and
+        return True when the address really reached is local (or unknown)."""
+        if server_addr and not is_relay_blocked_ip(str(server_addr[0]), port, (self._listen_port(),)):
+            return False
+        await self._write_refusal(writer, host, port, "local-after-connect")
+        return True
+
+    @staticmethod
+    async def _write_refusal(writer: asyncio.StreamWriter, host: str, port: int, reason: str) -> None:
+        logger.warning("Proxy refused a remote client's request to a local address",
+                       peer=writer.get_extra_info("peername"), host=host, port=port, reason=reason)
+        body = b"Forbidden: this proxy does not relay remote clients to local addresses.\n"
+        try:
+            writer.write(
+                b"HTTP/1.1 403 Forbidden\r\n"
+                b"content-type: text/plain\r\n"
+                b"content-length: " + str(len(body)).encode() + b"\r\n"
+                b"connection: close\r\n\r\n" + body
+            )
+            await writer.drain()
+        except Exception:
+            pass
+
+    def _guarded_transport(self) -> httpx.AsyncHTTPTransport:
+        """httpx transport whose connections are refused when the connected
+        address is local (checked before any request byte is sent)."""
+        transport = httpx.AsyncHTTPTransport(verify=False)
+        pool = getattr(transport, "_pool", None)
+        inner = getattr(pool, "_network_backend", None)
+        if inner is None:
+            # httpx/httpcore internals moved: the destination pre-check still applies.
+            logger.warning("Proxy relay guard: cannot check connected addresses on this httpx version")
+            return transport
+        pool._network_backend = _RelayGuardBackend(inner, (self._listen_port(),))
+        return transport
+
+    # ------------------------------------------------------------------
     # Connection dispatcher
     # ------------------------------------------------------------------
 
@@ -187,10 +255,13 @@ class ProxyServer:
             headers = await _read_headers(reader)
             logger.info("Request received", method=method, target=target, peer=peer)
 
+            # A client that is not on loopback (proxy bound to 0.0.0.0 / a LAN IP)
+            # must not be relayed into this machine: see _refuse_local_target.
+            remote = not _is_loopback_peer(peer)
             if method == "CONNECT":
-                await self._handle_connect(reader, writer, target, headers)
+                await self._handle_connect(reader, writer, target, headers, remote=remote)
             else:
-                await self._handle_http(reader, writer, method, target, headers)
+                await self._handle_http(reader, writer, method, target, headers, remote=remote)
 
         except (ConnectionResetError, asyncio.IncompleteReadError, BrokenPipeError) as e:
             logger.debug("Connection closed by client", peer=peer, error=str(e))
@@ -220,13 +291,30 @@ class ProxyServer:
         url: str,
         headers: dict,
         scheme: str = "http",
+        remote: bool = True,
     ) -> None:
+        # Checked before anything else (WebSocket relay, intercept, history) and
+        # per request, so every request on a kept-alive tunnel is covered.
+        if remote:
+            try:
+                _parsed = urlparse(url)
+                _host = _parsed.hostname or ""
+                _port = _parsed.port or (443 if _parsed.scheme in ("https", "wss") else 80)
+            except ValueError:
+                _host, _port = "", 0
+            if await self._refuse_local_target(writer, _host, _port):
+                return
+
         # WebSocket handshakes are relayed as a raw upgraded socket — httpx
         # cannot speak WS and would strip the Upgrade header (hop-by-hop).
         if is_websocket_upgrade(method, headers):
             await relay_websocket(
                 reader, writer, url, headers,
                 store=self._store, settings=self._settings, capture=self._ws_capture,
+                # The relay resolves the host again: check the address it reached.
+                refuse_upstream=(
+                    (lambda w, addr: self._refuse_connected_addr(w, _host, _port, addr))
+                    if remote else None),
             )
             return
 
@@ -334,6 +422,10 @@ class ProxyServer:
                 follow_redirects=False,
                 timeout=httpx.Timeout(connect=10, read=60, write=10, pool=10),
                 verify=False,
+                # Remote clients: re-check the address actually connected to, so a
+                # second DNS answer (rebinding) or an edited URL cannot reach a local
+                # socket. None keeps httpx's default transport for loopback clients.
+                transport=self._guarded_transport() if remote else None,
             ) as client:
                 async with client.stream(
                     method=method, url=url,
@@ -511,6 +603,7 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         target: str,
         headers: dict,
+        remote: bool = True,
     ) -> None:
         host = target.split(":")[0]
         try:
@@ -520,10 +613,14 @@ class ProxyServer:
 
         logger.info("CONNECT tunnel", host=host, port=port)
 
+        # Check the host/port this code will actually use, not a re-parse of it.
+        if remote and await self._refuse_local_target(writer, host, port):
+            return
+
         # Bypassed hosts: raw TCP pipe, no MITM
         if self._settings and self._settings.is_bypassed(host):
             logger.debug("Bypassing host", host=host)
-            await self._tcp_tunnel(reader, writer, host, port)
+            await self._tcp_tunnel(reader, writer, host, port, remote=remote)
             return
 
         # Acknowledge the CONNECT tunnel
@@ -544,7 +641,8 @@ class ProxyServer:
         if first_byte is not None and first_byte != 0x16:
             logger.info("CONNECT tunnel carries cleartext HTTP", host=host, port=port)
             writer.transport.resume_reading()
-            await self._handle_https_session(reader, writer, host, port, scheme="http")
+            await self._handle_https_session(reader, writer, host, port, scheme="http",
+                                             remote=remote)
             return
 
         # Build per-domain SSL context (CPU-bound, run in thread pool).
@@ -577,7 +675,7 @@ class ProxyServer:
         tls_writer = asyncio.StreamWriter(ssl_transport, tls_proto, tls_reader, loop)
 
         try:
-            await self._handle_https_session(tls_reader, tls_writer, host, port)
+            await self._handle_https_session(tls_reader, tls_writer, host, port, remote=remote)
         finally:
             try:
                 tls_writer.close()
@@ -592,6 +690,7 @@ class ProxyServer:
         host: str,
         port: int,
         scheme: str = "https",
+        remote: bool = True,
     ) -> None:
         """Handle one or more HTTP requests inside a CONNECT tunnel (decrypted
         TLS, or cleartext when ``scheme`` is "http")."""
@@ -624,7 +723,8 @@ class ProxyServer:
             url = f"{scheme}://{host}{':' + str(port) if port != default_port else ''}{path}"
             logger.info("Tunnelled request", method=method, url=url)
 
-            await self._handle_http(reader, writer, method, url, headers, scheme=scheme)
+            await self._handle_http(reader, writer, method, url, headers, scheme=scheme,
+                                    remote=remote)
 
             # A relayed WebSocket owns the socket until it closes — no further
             # HTTP requests can follow on this tunnel.
@@ -641,6 +741,7 @@ class ProxyServer:
         writer: asyncio.StreamWriter,
         host: str,
         port: int,
+        remote: bool = True,
     ) -> None:
         """Raw TCP pipe for bypassed hosts — no MITM, no recording."""
         try:
@@ -649,6 +750,12 @@ class ProxyServer:
             logger.debug("Bypass tunnel connect failed", host=host, error=str(e))
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n")
             await writer.drain()
+            return
+
+        # The connect did its own DNS lookup: check the address it really reached.
+        if remote and await self._refuse_connected_addr(
+                writer, host, port, rem_writer.get_extra_info("peername")):
+            rem_writer.close()
             return
 
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -685,6 +792,50 @@ class ProxyServer:
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
+def _is_loopback_peer(peer) -> bool:
+    """True when the client socket's address is loopback. Unknown means remote."""
+    try:
+        ip = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
+    except (TypeError, IndexError, ValueError):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+class _RelayRefusedError(OSError):
+    """Raised when an upstream connection for a remote client reached a local address."""
+
+
+class _RelayGuardBackend:
+    """httpcore network backend wrapper: after each TCP connect, refuse (and close)
+    the stream when the address actually connected to is local. Closes the gap
+    between the destination pre-check and httpx's own DNS lookup."""
+
+    def __init__(self, inner, extra_ports: "tuple[int, ...]") -> None:
+        self._inner = inner
+        self._extra_ports = extra_ports
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        stream = await self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address,
+            socket_options=socket_options,
+        )
+        server_addr = stream.get_extra_info("server_addr")
+        if not server_addr or is_relay_blocked_ip(str(server_addr[0]), port, self._extra_ports):
+            await stream.aclose()
+            logger.warning("Proxy refused a remote client's request to a local address",
+                           host=host, port=port, reason="local-after-connect")
+            raise _RelayRefusedError(f"connection to {host}:{port} reached a local address")
+        return stream
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise _RelayRefusedError("unix sockets are not relayed for remote clients")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
 
 async def _read_headers(reader: asyncio.StreamReader) -> dict:
     headers: dict = {}

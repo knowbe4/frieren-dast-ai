@@ -22,6 +22,15 @@ Two checks close all three:
 Requests without an Origin header (curl, the desktop launcher's health checks,
 same-origin GETs) are allowed — browsers always send Origin on cross-origin
 POSTs and on WebSocket handshakes, which is exactly the traffic we must reject.
+
+Every HTTP response (including this guard's own 403s) also carries
+``X-Frame-Options: DENY`` and ``Content-Security-Policy: frame-ancestors 'none'``:
+a framed dashboard's own clicks would pass the Origin check (clickjacking).
+Nothing frames the dashboard; the desktop app loads it as a top-level window.
+
+The loopback trust above assumes loopback traffic is local. The proxy keeps that
+true when it is bound off-loopback by refusing to relay non-loopback clients to
+local addresses (``ProxyServer._refuse_local_target``).
 """
 
 from __future__ import annotations
@@ -34,6 +43,7 @@ logger = get_logger(__name__)
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_FRAME_ANCESTORS = b"frame-ancestors 'none'"
 
 Scope = dict
 Receive = Callable[[], Awaitable[dict]]
@@ -70,6 +80,32 @@ def is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool
     return origin.strip().lower() == f"http://{host_header.strip().lower()}"
 
 
+def with_frame_headers(headers: Iterable) -> list:
+    """Response headers plus anti-framing headers. An existing X-Frame-Options is
+    kept; an existing CSP gets ``frame-ancestors 'none'`` appended unless it
+    already sets frame-ancestors."""
+    out = list(headers)
+    names = {key.lower() for key, _ in out}
+    if b"x-frame-options" not in names:
+        out.append((b"x-frame-options", b"DENY"))
+    for i, (key, value) in enumerate(out):
+        if key.lower() == b"content-security-policy":
+            if b"frame-ancestors" not in value.lower():
+                out[i] = (key, value.rstrip(b"; ") + b"; " + _FRAME_ANCESTORS)
+            break
+    else:
+        out.append((b"content-security-policy", _FRAME_ANCESTORS))
+    return out
+
+
+def _frame_headers_send(send: Send) -> Send:
+    async def _send(message: dict) -> None:
+        if message.get("type") == "http.response.start":
+            message = {**message, "headers": with_frame_headers(message.get("headers") or [])}
+        await send(message)
+    return _send
+
+
 class OriginGuardMiddleware:
     """Reject non-loopback Host headers and cross-origin state-changing requests."""
 
@@ -82,6 +118,9 @@ class OriginGuardMiddleware:
         if scope_type not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
+
+        if scope_type == "http":
+            send = _frame_headers_send(send)
 
         host_header = _header(scope, b"host")
         origin = _header(scope, b"origin")

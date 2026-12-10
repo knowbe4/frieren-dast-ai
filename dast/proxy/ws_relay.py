@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from dast.proxy.ws_capture import (
@@ -269,9 +269,13 @@ async def relay_websocket(
     store: Any,
     settings: Any = None,
     capture: Optional[WebSocketCaptureStore] = None,
+    refuse_upstream: Optional[Callable[[asyncio.StreamWriter, Any], Awaitable[bool]]] = None,
 ) -> Optional[WsConnection]:
     """Relay one WebSocket connection. ``url`` is the absolute http(s) URL of
     the handshake; ``headers`` are the browser's lowercased request headers.
+    ``refuse_upstream(client_writer, upstream_peername)``, when given, runs right
+    after the upstream connect and before any byte is sent; if it returns True
+    (it has answered the client) the upstream socket is closed unused.
     Returns the capture connection (None when frames were not captured)."""
     parsed = urlparse(url)
     use_tls = parsed.scheme in ("https", "wss")
@@ -295,11 +299,11 @@ async def relay_websocket(
 
     start = time.time()
 
-    def _complete_as_bad_gateway() -> None:
+    def _complete_as_bad_gateway(status: int = 502) -> None:
         # Every failed handshake must close its history entry — otherwise it
         # stays "pending" in the history forever.
         if entry_id and store is not None:
-            store.complete_entry(entry_id, status=502, response_headers={},
+            store.complete_entry(entry_id, status=status, response_headers={},
                                  response_body=b"", duration_ms=(time.time() - start) * 1000)
 
     try:
@@ -308,6 +312,12 @@ async def relay_websocket(
         logger.warning("ws relay: upstream connect failed", url=url, error=str(exc))
         await _write_bad_gateway(client_writer)
         _complete_as_bad_gateway()
+        return None
+
+    if refuse_upstream is not None and await refuse_upstream(
+            client_writer, upstream_writer.get_extra_info("peername")):
+        upstream_writer.close()
+        _complete_as_bad_gateway(403)
         return None
 
     connection: Optional[WsConnection] = None

@@ -37,6 +37,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   apt systems), `env`, `hooks`, `imports`, `doctor` (OK/WARN/FAIL environment check, never
   prints secrets), `update`, `ci` (what CI runs), `run`/`stop` aliases, `status`, `version`,
   `clean`. `HOST_OS`/`HOST_ARCH` are detected for later packaging targets.
+- **Makefile: scanner installers, CA trust, desktop arch (`scripts/tools.sh`, `scripts/ca_trust.sh`)** —
+  `secrets-tools` installs the pinned gitleaks 8.18.4 / trufflehog 3.100.1 into `TOOLS_BIN`
+  (sha256-verified before extraction, no sudo); `doctor` warns on a missing or drifted scanner.
+  `ca-path` / `ca-trust` / `ca-untrust` print the trust-store recipe for macOS, Debian/Ubuntu,
+  Alpine, Fedora/RHEL and Arch, and only run it with `CONFIRM=1` (root steps are printed, never
+  elevated). `desktop-dist*` take `ARCH=arm64|x64|universal` (universal: macOS only) with host
+  guards. `desktop/package.json` license is now `Apache-2.0`, matching `LICENSE`.
 
 ### Changed
 - **Makefile: `install`/`setup` are built from the new `deps browsers env imports hooks`

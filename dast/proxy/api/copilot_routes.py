@@ -25,7 +25,7 @@ in-process. These routes are a thin HTTP adapter over that service.
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
+from typing import Optional, Tuple
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -60,6 +60,44 @@ def _resolve_profile_slug(body: dict) -> Optional[str]:
     """Read profile_slug, accepting 'profile' as an alias (common misspelling)."""
     value = (body.get("profile_slug") or body.get("profile") or "").strip()
     return value or None
+
+
+def parse_autonomous_body(body: dict) -> Tuple[Optional[dict], Optional[str]]:
+    """Validate an autonomous-run body. Returns (run_autonomous kwargs, None) or
+    (None, error). Shared by POST /api/copilot/autonomous and the run scheduler
+    so a scheduled run can never carry a body the API would refuse."""
+    if not isinstance(body, dict):
+        return None, "body must be an object"
+    unknown = _unknown_keys(body, _AUTONOMOUS_KEYS)
+    if unknown:
+        return None, (f"unexpected field(s): {', '.join(unknown)} "
+                      f"(use 'profile_slug' for the login profile)")
+    objective = (body.get("objective") or "").strip()
+    if not objective:
+        return None, "objective required"
+    if len(objective) > _MAX_MESSAGE_CHARS:
+        return None, f"objective too large (max {_MAX_MESSAGE_CHARS} chars)"
+    focus_hosts = body.get("focus_hosts")
+    if focus_hosts is not None and not isinstance(focus_hosts, list):
+        return None, "focus_hosts must be a list"
+    budget = body.get("budget")
+    if budget is not None and not isinstance(budget, dict):
+        return None, "budget must be an object"
+    mode = (body.get("mode") or "bounded").strip().lower()
+    if mode not in ("bounded", "complete"):
+        return None, "mode must be 'bounded' or 'complete'"
+    return {
+        "objective": objective,
+        "focus_hosts": focus_hosts,
+        "profile_slug": _resolve_profile_slug(body),
+        "budget": budget,
+        "auto_ai_mode": bool(body.get("auto_ai_mode", True)),
+        "session_safe": bool(body.get("session_safe", False)),
+        "read_only": bool(body.get("read_only", False)),
+        "mode": mode,
+        "submit_forms": bool(body.get("submit_forms", False)),
+        "validation_only": bool(body.get("validation_only", False)),
+    }, None
 
 
 def _collect_jar_cookies(ctx: DashboardContext, pause: dict) -> dict:
@@ -176,45 +214,12 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         evidence auto-route, no exhaustive recon) so only the finding's endpoint is
         tested.
         """
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "body must be an object"}, status_code=400)
-        unknown = _unknown_keys(body, _AUTONOMOUS_KEYS)
-        if unknown:
-            return JSONResponse(
-                {"error": f"unexpected field(s): {', '.join(unknown)} "
-                          f"(use 'profile_slug' for the login profile)"},
-                status_code=400,
-            )
-        objective = (body.get("objective") or "").strip()
-        if not objective:
-            return JSONResponse({"error": "objective required"}, status_code=400)
-        if len(objective) > _MAX_MESSAGE_CHARS:
-            return JSONResponse(
-                {"error": f"objective too large (max {_MAX_MESSAGE_CHARS} chars)"},
-                status_code=400,
-            )
-        focus_hosts = body.get("focus_hosts")
-        if focus_hosts is not None and not isinstance(focus_hosts, list):
-            return JSONResponse({"error": "focus_hosts must be a list"}, status_code=400)
-        budget = body.get("budget")
-        if budget is not None and not isinstance(budget, dict):
-            return JSONResponse({"error": "budget must be an object"}, status_code=400)
-        profile_slug = _resolve_profile_slug(body)
-        auto_ai_mode = bool(body.get("auto_ai_mode", True))
-        session_safe = bool(body.get("session_safe", False))
-        read_only = bool(body.get("read_only", False))
-        mode = (body.get("mode") or "bounded").strip().lower()
-        if mode not in ("bounded", "complete"):
-            return JSONResponse({"error": "mode must be 'bounded' or 'complete'"}, status_code=400)
-        submit_forms = bool(body.get("submit_forms", False))
-        validation_only = bool(body.get("validation_only", False))
+        kwargs, error = parse_autonomous_body(body)
+        if error:
+            return JSONResponse({"error": error}, status_code=400)
+        objective = kwargs.pop("objective")
         try:
-            sid = service.run_autonomous(
-                objective, focus_hosts=focus_hosts, profile_slug=profile_slug,
-                budget=budget, auto_ai_mode=auto_ai_mode, session_safe=session_safe,
-                read_only=read_only, mode=mode, submit_forms=submit_forms,
-                validation_only=validation_only,
-            )
+            sid = service.run_autonomous(objective, **kwargs)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except RuntimeError:

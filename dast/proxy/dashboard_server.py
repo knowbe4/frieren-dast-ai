@@ -308,6 +308,16 @@ def build_app(
     @app.on_event("startup")
     async def _startup() -> None:
         await prefetch_ai_status(ctx)
+        # Recurring autonomous runs — only in a real proxy process
+        # (runner set), never in tests/embedded apps; DAST_SCHEDULER=0 opts out.
+        import os as _os
+        if runner is not None and _os.environ.get("DAST_SCHEDULER", "1") != "0":
+            from dast.proxy.scheduler import (
+                RunScheduler, ScheduleBook, copilot_is_running, copilot_launcher,
+            )
+            _sched = RunScheduler(ScheduleBook(), copilot_launcher(ctx.copilot),
+                                  copilot_is_running(ctx.copilot))
+            ctx.scheduler_task = asyncio.create_task(_sched.loop())
 
     @app.get("/", response_class=HTMLResponse)
     async def ui():
@@ -354,5 +364,7 @@ def build_app(
     app.include_router(login_adaptive_router(ctx))
     app.include_router(mcp_approval_router(ctx))
     app.include_router(copilot_router(ctx))
+    from dast.proxy.api.schedule_routes import make_router as schedule_router
+    app.include_router(schedule_router(ctx))
 
     return app

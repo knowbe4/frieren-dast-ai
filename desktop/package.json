@@ -4,7 +4,7 @@
   "description": "Frieren DAST-AI desktop launcher — native window for the proxy + dashboard",
   "main": "main.js",
   "author": "Frieren DAST-AI contributors",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true,
   "scripts": {
     "start": "electron .",

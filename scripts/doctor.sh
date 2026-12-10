@@ -186,6 +186,21 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
     fi
 fi
 
+# ---- secret scanners (make secrets-scan) ---------------------------------
+# WARN only: they are needed for 'make secrets-scan', not to run Frieren.
+tools_out=$(sh scripts/tools.sh check 2>/dev/null)
+while read -r t_name t_state t_detail; do
+    [ -n "$t_name" ] || continue
+    case $t_state in
+        ok) ok "$t_name" "$t_detail" ;;
+        missing) warn "$t_name" "not found, $t_detail (only 'make secrets-scan' needs it)" "make secrets-tools" ;;
+        drift) warn "$t_name" "$t_detail (version drift)" "make secrets-tools" ;;
+        *) warn "$t_name" "$t_detail" "make secrets-tools" ;;
+    esac
+done <<EOF
+$tools_out
+EOF
+
 # ---- .env ----------------------------------------------------------------
 if [ -f .env ]; then
     ok .env "present"
@@ -196,7 +211,7 @@ fi
 # ---- proxy CA ------------------------------------------------------------
 ca="${HOME:-}/.dast-ai/ca.crt"
 if [ -f "$ca" ]; then
-    ok "proxy CA" "$ca (trust it once to intercept HTTPS: dashboard Setup tab)"
+    ok "proxy CA" "$ca (trust it once to intercept HTTPS: make ca-trust, or the dashboard Setup tab)"
 else
     warn "proxy CA" "not created yet; the first 'make proxy' writes ~/.dast-ai/ca.crt" \
         "make proxy, then install the CA from the dashboard Setup tab"

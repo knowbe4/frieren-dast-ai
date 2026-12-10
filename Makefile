@@ -12,8 +12,9 @@ SHELL := /bin/sh
 
 .PHONY: help bootstrap install setup deps browsers env hooks imports doctor update \
         sso sso-configure proxy run kill stop status validate \
+        ca-path ca-trust ca-untrust \
         desktop desktop-install desktop-dist desktop-dist-mac desktop-dist-win desktop-dist-linux desktop-test \
-        test test-fast test-integration lint ci check evals secrets-scan \
+        test test-fast test-integration lint ci check evals secrets-scan secrets-tools \
         version bump-version clean
 
 # ---- Platform -------------------------------------------------------------
@@ -27,6 +28,14 @@ HOST_ARCH := $(if $(filter arm64 aarch64,$(UNAME_M)),arm64,$(if $(filter x86_64 
 
 PROJECT_VERSION := $(shell awk -F'"' '/^version[ ]*=/ { print $$2; exit }' pyproject.toml 2>/dev/null)
 DESKTOP_DIR := desktop
+
+# The caller's PATH from before the append below, so scripts/tools.sh can warn
+# when TOOLS_BIN is not on the PATH your shell really uses. Kept across
+# recursive makes (they inherit it from the environment).
+ifeq ($(origin CALLER_PATH),undefined)
+CALLER_PATH := $(PATH)
+endif
+export CALLER_PATH
 
 # The uv installer puts uv in ~/.local/bin; append it so `make bootstrap deps`
 # works in one go. Appended, so an existing uv on PATH always wins.
@@ -60,6 +69,12 @@ LOGIN_TIMEOUT ?=
 SUITE ?=
 MIN_ACCURACY ?=
 VERSION ?=
+# ca-trust / ca-untrust: 1 = execute the recipe (default: print it only).
+CONFIRM ?=
+# secrets-tools: install directory (default ~/.local/bin, chosen by scripts/tools.sh).
+TOOLS_BIN ?=
+# desktop-dist*: arm64 | x64 | universal (macOS only). Default: the host arch.
+ARCH ?=
 
 # AUTH_URL, USERNAME and PASSWORD are deliberately NOT declared: they are only
 # honoured when given on the make command line (`make proxy USERNAME=...`).
@@ -96,6 +111,9 @@ help: ## Show this help (default target)
 	@echo "  WITH_DEPS=1                            browsers: also install Chromium's Linux system libraries (apt)"
 	@echo "  AWS_PROFILE=...                        sso: profile name (default: AWS_PROFILE in .env)"
 	@echo "  PY_VERSION=3.12                        deps: Python for a new .venv (default: the CI version)"
+	@echo "  CONFIRM=1                              ca-trust/ca-untrust: execute the recipe (default: print it)"
+	@echo "  TOOLS_BIN=~/.local/bin                 secrets-tools: where gitleaks/trufflehog are installed"
+	@echo "  ARCH=arm64|x64|universal               desktop-dist*: target arch (default $(HOST_ARCH); universal: macOS only)"
 	@echo ""
 	@echo "Examples:"
 	@echo "  make bootstrap setup doctor            first install on a new machine"
@@ -146,7 +164,7 @@ setup: install ## install + the first-run next steps
 	@echo "  5. Run 'make proxy' to start the proxy + dashboard"
 	@echo "  6. Open http://127.0.0.1:8088 in your browser"
 	@echo "  7. Install the CA cert: download from http://127.0.0.1:8088/ca.crt"
-	@echo "     then add it to your browser/OS trust store"
+	@echo "     then add it to your browser/OS trust store ('make ca-trust' prints the steps for this OS)"
 
 deps: ## Install/refresh the Python dependencies (uv sync; a new .venv uses Python PY_VERSION, like CI)
 	@command -v uv >/dev/null 2>&1 || { echo "ERROR: uv not found. Run 'make bootstrap' first."; exit 1; }
@@ -303,6 +321,20 @@ validate: ## Validate a report against a live target (REPORT=... TARGET=...; AI-
 		$(if $(GITLAB_TOKEN),--gitlab-token "$$GITLAB_TOKEN") \
 		$(if $(LOGIN_TIMEOUT),--login-timeout $(LOGIN_TIMEOUT))
 
+##@ Proxy CA (trust it once to intercept HTTPS)
+
+# ca-trust / ca-untrust print the recipe for this OS and change nothing unless
+# CONFIRM=1. Steps that need root are printed for you to run, never elevated by
+# the script. See scripts/ca_trust.sh.
+ca-path: ## Print the proxy CA file path (~/.dast-ai/ca.crt; the first 'make proxy' creates it)
+	@sh scripts/ca_trust.sh path
+
+ca-trust: ## Print how to trust the proxy CA on this OS (CONFIRM=1 runs it)
+	@CONFIRM="$(CONFIRM)" sh scripts/ca_trust.sh trust
+
+ca-untrust: ## Print how to remove exactly what ca-trust added (CONFIRM=1 runs it)
+	@CONFIRM="$(CONFIRM)" sh scripts/ca_trust.sh untrust
+
 ##@ Desktop (Electron launcher, needs Node.js + npm)
 
 # Native desktop window for the proxy + dashboard (Burp-style). The launcher
@@ -348,17 +380,52 @@ desktop-test: ## Run the desktop launcher's e2e test (real Electron + backend)
 # Package a distributable. desktop-dist builds an unpacked dir for the current
 # OS; the per-OS targets build installers/portables. See desktop/README.md for
 # the Phase 1 caveat (packages the launcher, not a self-contained backend).
-desktop-dist: ## Build an unpacked desktop app for the current OS
-	cd $(DESKTOP_DIR) && npm run dist
+#
+# ARCH=arm64|x64|universal (default: the host arch) is passed to electron-builder
+# as --arm64 / --x64 / --universal, after the npm script's own arguments:
+#   make desktop-dist-mac ARCH=x64  ->  electron-builder --mac --x64
+# universal (one app for Apple silicon + Intel) is macOS only. Building for an
+# arch or OS other than the host's is not tested.
+DIST_ARCH_IN := $(strip $(or $(ARCH),$(HOST_ARCH)))
+DIST_ARCH := $(if $(word 2,$(DIST_ARCH_IN)),,$(if $(filter arm64 aarch64,$(DIST_ARCH_IN)),arm64,$(if $(filter x64 x86_64 amd64,$(DIST_ARCH_IN)),x64,$(if $(filter universal,$(DIST_ARCH_IN)),universal,))))
+desktop_dist_check = @if [ -z "$(DIST_ARCH)" ]; then \
+		echo "ERROR: ARCH='$(DIST_ARCH_IN)' is not supported. Use ARCH=arm64, ARCH=x64 or ARCH=universal (macOS only)."; exit 1; fi; \
+	if [ ! -d "$(DESKTOP_DIR)/node_modules" ]; then \
+		echo "Dependencies not installed. Run 'make desktop-install' first."; exit 1; fi
+desktop_not_universal = @if [ "$(DIST_ARCH)" = universal ]; then \
+		echo "ERROR: ARCH=universal only exists for macOS builds (make desktop-dist-mac ARCH=universal)."; exit 1; fi
 
-desktop-dist-mac: ## Build the macOS desktop app (dmg + zip)
-	cd $(DESKTOP_DIR) && npm run dist:mac
+desktop-dist: ## Build an unpacked desktop app for the current OS (ARCH=...; universal: macOS host only)
+	$(desktop_dist_check)
+	@if [ "$(DIST_ARCH)" = universal ] && [ "$(HOST_OS)" != macos ]; then \
+		echo "ERROR: ARCH=universal only exists for macOS builds; this host is $(HOST_OS)."; exit 1; fi
+	@echo "electron-builder --dir --$(DIST_ARCH)  (via npm run dist)"
+	cd $(DESKTOP_DIR) && npm run dist -- --$(DIST_ARCH)
 
-desktop-dist-win: ## Build the Windows desktop app (portable)
-	cd $(DESKTOP_DIR) && npm run dist:win
+desktop-dist-mac: ## Build the macOS app, dmg + zip (macOS host only; ARCH=arm64|x64|universal)
+	$(desktop_dist_check)
+	@if [ "$(HOST_OS)" != macos ]; then \
+		echo "ERROR: the macOS build makes a dmg, which needs macOS (hdiutil). This host is $(HOST_OS)."; exit 1; fi
+	@echo "electron-builder --mac --$(DIST_ARCH)  (via npm run dist:mac)"
+	cd $(DESKTOP_DIR) && npm run dist:mac -- --$(DIST_ARCH)
 
-desktop-dist-linux: ## Build the Linux desktop app (AppImage)
-	cd $(DESKTOP_DIR) && npm run dist:linux
+desktop-dist-win: ## Build the Windows portable .exe, no NSIS installer (ARCH=arm64|x64; not tested off Windows)
+	$(desktop_dist_check)
+	$(desktop_not_universal)
+	@case "$(HOST_OS)" in mingw* | msys* | cygwin* | windows*) ;; \
+	*) echo "WARNING: building the Windows app on $(HOST_OS) is not tested. If electron-builder asks for"; \
+	   echo "  wine (it uses wine for some Windows-only steps), install it, or build on Windows." ;; esac
+	@echo "electron-builder --win portable --$(DIST_ARCH)  (via npm run dist:win)"
+	cd $(DESKTOP_DIR) && npm run dist:win -- --$(DIST_ARCH)
+
+desktop-dist-linux: ## Build the Linux AppImage (ARCH=arm64|x64; on macOS: not tested)
+	$(desktop_dist_check)
+	$(desktop_not_universal)
+	@if [ "$(HOST_OS)" != linux ]; then \
+		echo "WARNING: building the Linux AppImage on $(HOST_OS) is not tested. electron-builder downloads"; \
+		echo "  its own AppImage tools (mksquashfs) for this; if that fails, build on Linux or in a Linux container."; fi
+	@echo "electron-builder --linux AppImage --$(DIST_ARCH)  (via npm run dist:linux)"
+	cd $(DESKTOP_DIR) && npm run dist:linux -- --$(DIST_ARCH)
 
 ##@ Quality
 
@@ -408,17 +475,23 @@ evals: ## Run the LLM decision-quality evals (opt-in, real model calls cost toke
 		$(if $(MIN_ACCURACY),--min-accuracy $(MIN_ACCURACY))
 
 # On-demand full-repo scan for secrets / internal data. Runs the same checks as
-# the git hooks and CI. gitleaks and trufflehog must be installed
-# (brew install gitleaks trufflehog).
+# the git hooks and CI. gitleaks and trufflehog must be on PATH: 'make
+# secrets-tools' installs the pinned versions (or: brew install gitleaks trufflehog).
 secrets-scan: ## Full-history gitleaks + trufflehog scan and the internal-data guard on tracked files
-	@command -v gitleaks >/dev/null 2>&1 || { echo "ERROR: gitleaks not found (macOS: brew install gitleaks)."; exit 1; }
-	@command -v trufflehog >/dev/null 2>&1 || { echo "ERROR: trufflehog not found (macOS: brew install trufflehog)."; exit 1; }
+	@command -v gitleaks >/dev/null 2>&1 || { echo "ERROR: gitleaks not found. Install the pinned version: make secrets-tools"; exit 1; }
+	@command -v trufflehog >/dev/null 2>&1 || { echo "ERROR: trufflehog not found. Install the pinned version: make secrets-tools"; exit 1; }
 	@echo "Running gitleaks (full history)..."
 	gitleaks detect --config .gitleaks.toml --no-banner
 	@echo "Running trufflehog (verified secrets)..."
 	trufflehog git file://. --only-verified --fail --no-update --exclude-detectors=lob
 	@echo "Running internal-data guard on tracked files..."
 	git ls-files -z | xargs -0 uv run python scripts/check_no_internal_data.py
+
+# Pinned, sha256-verified downloads from the projects' GitHub releases (gitleaks
+# = the version CI pins). Only for 'make secrets-scan': the pre-commit hooks
+# manage their own gitleaks. See scripts/tools.sh.
+secrets-tools: ## Install the pinned gitleaks + trufflehog into TOOLS_BIN (default ~/.local/bin; no sudo)
+	@TOOLS_CALLER_PATH="$$CALLER_PATH" $(if $(TOOLS_BIN),TOOLS_BIN="$(TOOLS_BIN)") sh scripts/tools.sh install
 
 ##@ Maintenance
 

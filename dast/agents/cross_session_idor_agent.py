@@ -279,6 +279,23 @@ def _deterministic_idor_proof(
     )
 
 
+def _leaked_owner_fields(baseline_text: str, probe_text: str) -> Dict[str, str]:
+    """The owner/PII fields Session B received identically from Session A's
+    record, values masked (impact shown, data not kept)."""
+    from dast.utils.redact import redact_secret
+
+    fields_a = _extract_json_identity_fields(baseline_text)
+    fields_b = _extract_json_identity_fields(probe_text)
+    leaked: Dict[str, str] = {}
+    for key in sorted(set(fields_a) & set(fields_b)):
+        if key not in _OWNER_PII_JSON_KEYS and key != "__email__":
+            continue
+        common = sorted(fields_a[key] & fields_b[key])
+        if common:
+            leaked[key.strip("_")] = ", ".join(redact_secret(str(v)) for v in common[:3])
+    return leaked
+
+
 def _serves_same_resource(
     baseline_text: str,
     other_text: str,
@@ -519,6 +536,13 @@ class CrossSessionIdorAgent(VulnAgent):
                     confirmed=True,
                     bypass_validation=True,
                     reasoning=det_proof,
+                    # Demonstrated impact (PoE 4): which of the owner's fields
+                    # the other account read — masked, never stored in clear.
+                    extracted_data={
+                        "note": (f"session '{other_session.name}' read session "
+                                 f"'{owner.name}''s record (values masked)"),
+                        **_leaked_owner_fields(baseline_text, probe_resp.text),
+                    },
                     raw_request=baseline_req_text,
                     raw_response=baseline_resp_text,
                     probe_request=probe_req_text,

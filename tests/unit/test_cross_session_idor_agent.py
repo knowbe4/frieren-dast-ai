@@ -73,6 +73,12 @@ async def test_deterministic_idor_confirms_without_llm_when_owner_json_leaks(mon
     assert findings[0].attack_type == "cross_session_idor"
     assert findings[0].cwe == "CWE-639"
     assert findings[0].bypass_validation is True
+    # Demonstrated impact with masked values -> PoE 4.
+    extracted = findings[0].extracted_data
+    assert "alice@example.com" not in str(extracted)
+    assert any("@" not in v and "chars" in v for k, v in extracted.items() if k != "note")
+    from dast.report.poc import derive_poe
+    assert derive_poe({"extracted_data": extracted, "bypass_validation": True}) == 4
     assert "42" in findings[0].evidence
     llm_spy.assert_not_awaited()
 

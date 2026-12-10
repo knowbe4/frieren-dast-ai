@@ -10,6 +10,7 @@ API routes are split across dast/proxy/api/ modules.
 """
 
 import asyncio
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -133,9 +134,43 @@ def _detect_aws_sso_profile() -> str | None:
 
 
 _ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "CONNECT"}
-_ALLOWED_SOURCES = {"proxy", "crawler", "browse", "agent", "imported", "out-of-scope", "passive", "scanner", "copilot", "param-mining"}
+_ALLOWED_SOURCES = {"proxy", "crawler", "browse", "agent", "imported", "out-of-scope", "passive", "scanner", "copilot", "param-mining",
+                    "scan", "replay"}
 _ALLOWED_PROTOCOLS = {"any", "http", "https", ""}
 _ALLOWED_KINDS = {"include", "exclude"}
+
+
+def _is_number(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _validate_session_entry(e) -> str | None:
+    """Return why one imported history entry is invalid, or None."""
+    if not isinstance(e, dict):
+        return "is not an object"
+    method = e.get("method", "")
+    if method and (not isinstance(method, str) or method not in _ALLOWED_METHODS):
+        return "has invalid method"
+    source = e.get("source", "proxy")
+    if not isinstance(source, str) or source not in _ALLOWED_SOURCES:
+        return "has invalid source"
+    url = e.get("url", "")
+    if not isinstance(url, str) or len(url) > 8192:
+        return "has invalid URL"
+    for name in ("id", "host", "path", "origin", "content_type", "probe_payload"):
+        value = e.get(name)
+        if value is not None and not isinstance(value, str):
+            return f"has invalid {name}"
+    status = e.get("status")
+    if status is not None and (isinstance(status, bool) or not isinstance(status, int)):
+        return "has invalid status"
+    for name in ("duration_ms", "ts"):
+        value = e.get(name)
+        if value is not None and not _is_number(value):
+            return f"has invalid {name}"
+    return None
 
 
 def _validate_session_import(data: dict) -> str | None:
@@ -151,18 +186,11 @@ def _validate_session_import(data: dict) -> str | None:
     if entries:
         if len(entries) > 100_000:
             return "Too many entries (max 100 000)"
-        for i, e in enumerate(entries[:20]):
-            if not isinstance(e, dict):
-                return f"Entry {i} is not an object"
-            method = e.get("method", "")
-            if method and method not in _ALLOWED_METHODS:
-                return f"Entry {i} has invalid method"
-            source = e.get("source", "proxy")
-            if source not in _ALLOWED_SOURCES:
-                return f"Entry {i} has invalid source"
-            url = e.get("url", "")
-            if not isinstance(url, str) or len(url) > 8192:
-                return f"Entry {i} has invalid URL"
+        # Every entry, not a sample: one bad entry anywhere reaches the dashboard.
+        for i, e in enumerate(entries):
+            error = _validate_session_entry(e)
+            if error:
+                return f"Entry {i} {error}"
     cookies = data.get("cookies")
     if cookies is not None and not isinstance(cookies, dict):
         return "cookies must be an object"

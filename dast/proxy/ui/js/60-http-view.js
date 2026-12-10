@@ -380,7 +380,7 @@ function fmtResp(d, mode) {
         ? _fmtJsonTree(d.response_body)
         : esc(d.response_body))
     : '';
-  return `<span class="hm">HTTP/1.1 ${d.status}</span>\n${h}${body}`;
+  return `<span class="hm">HTTP/1.1 ${esc(d.status ?? '')}</span>\n${h}${body}`;
 }
 
 function esc(s) {

@@ -103,6 +103,26 @@ async def test_redirect_uri_rejected_is_not_a_finding(monkeypatch):
     assert all("Takeover" not in f.title for f in findings)
 
 
+@pytest.mark.parametrize("location", [
+    "https://evil-attacker.test.idp.example.com/callback?code=x",
+    "https://evil-attacker.test@idp.example.com/callback?code=x",
+])
+@pytest.mark.asyncio
+async def test_redirect_staying_on_idp_is_not_a_takeover(monkeypatch, location):
+    """A Location that only STARTS with the attacker URL but whose host is the IdP
+    (longer hostname, userinfo) does not send the code to the attacker."""
+    from dast.agents.oauth_agent import OAuthAgent
+
+    def responder(url):
+        if "evil-attacker.test" in url:
+            return _r(302, "", location=location)
+        return _r(200, "authorize page")
+
+    _install(monkeypatch, responder)
+    findings = await OAuthAgent().run(_target(), MagicMock(), None)
+    assert all("Takeover" not in f.title for f in findings)
+
+
 @pytest.mark.asyncio
 async def test_implicit_flow_flagged(monkeypatch):
     from dast.agents.oauth_agent import OAuthAgent

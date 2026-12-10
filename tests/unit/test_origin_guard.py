@@ -87,3 +87,59 @@ class TestWebSocket:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect("ws://127.0.0.1:8088/ws", headers={"Origin": "https://evil.example.com"}) as ws:
                 ws.receive_text()
+
+
+class TestFrameHeaders:
+    """Every dashboard HTTP response forbids framing (clickjacking)."""
+
+    @pytest.fixture
+    def framed_client(self) -> TestClient:
+        from fastapi.responses import HTMLResponse, PlainTextResponse
+
+        app = _app()
+
+        @app.get("/")
+        async def index():
+            return HTMLResponse("<html></html>")
+
+        @app.get("/api/with-csp")
+        async def with_csp():
+            return PlainTextResponse("x", headers={"Content-Security-Policy": "default-src 'self'"})
+
+        @app.get("/api/with-xfo")
+        async def with_xfo():
+            return PlainTextResponse("x", headers={"X-Frame-Options": "SAMEORIGIN"})
+
+        return TestClient(app, base_url="http://127.0.0.1:8088")
+
+    @staticmethod
+    def _assert_no_framing(resp) -> None:
+        assert resp.headers["x-frame-options"] == "DENY"
+        assert resp.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+    def test_index_page(self, framed_client):
+        resp = framed_client.get("/")
+        assert resp.status_code == 200
+        self._assert_no_framing(resp)
+
+    def test_api_response(self, framed_client):
+        resp = framed_client.get("/api/thing")
+        assert resp.status_code == 200
+        self._assert_no_framing(resp)
+
+    def test_guard_rejection(self, framed_client):
+        resp = framed_client.get("/api/thing", headers={"Host": "evil.example.com:8088"})
+        assert resp.status_code == 403
+        self._assert_no_framing(resp)
+        resp = framed_client.post("/api/thing", headers={"Origin": "https://evil.example.com"})
+        assert resp.status_code == 403
+        self._assert_no_framing(resp)
+
+    def test_existing_csp_is_merged_not_duplicated(self, framed_client):
+        resp = framed_client.get("/api/with-csp")
+        assert resp.headers.get_list("content-security-policy") == [
+            "default-src 'self'; frame-ancestors 'none'"]
+
+    def test_existing_x_frame_options_is_kept(self, framed_client):
+        resp = framed_client.get("/api/with-xfo")
+        assert resp.headers.get_list("x-frame-options") == ["SAMEORIGIN"]

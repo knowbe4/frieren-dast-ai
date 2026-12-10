@@ -1,0 +1,7 @@
+name: frieren-codeql
+
+# Test fixtures and the repository-only UI lint script are not shipped code.
+# Every query stays enabled; dismiss individual alerts instead of filtering rules.
+paths-ignore:
+  - tests
+  - scripts/lint_ui.js

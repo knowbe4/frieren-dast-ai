@@ -7,6 +7,7 @@ so the dashboard WebSocket can push updates without polling.
 
 import asyncio
 import concurrent.futures
+import math
 import re
 import threading
 import time
@@ -67,6 +68,41 @@ def normalise_endpoint_path(path: str) -> str:
     base = (path or "").split("?", 1)[0]
     segments = base.split("/")
     return "/".join(":id" if _ENDPOINT_ID_SEGMENT_RE.match(seg) else seg for seg in segments)
+
+
+# Type coercion for ProxyEntry.from_dict. Saved and imported session files are
+# untrusted JSON: a wrong type here would reach the dashboard (an HTML string in
+# the status cell) or break to_dict() (round() on a string) for every entry.
+def _coerce_status(value) -> Optional[int]:
+    """HTTP status as int, or None when absent or not a whole number."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_float(value, default: float) -> float:
+    """Finite float, or ``default`` when absent, non-numeric, NaN or infinite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _str_or(value, default):
+    """The value when it is a string, else ``default``."""
+    return value if isinstance(value, str) else default
 
 
 @dataclass
@@ -180,17 +216,17 @@ class ProxyEntry:
             id=d["id"],
             method=d["method"],
             url=d["url"],
-            host=d.get("host", ""),
-            path=d.get("path", ""),
+            host=_str_or(d.get("host"), ""),
+            path=_str_or(d.get("path"), ""),
             request_headers=d.get("request_headers") or {},
             request_body=req_body.encode("utf-8", errors="replace") if isinstance(req_body, str) else None,
-            response_status=d.get("status"),
+            response_status=_coerce_status(d.get("status")),
             response_headers=d.get("response_headers") or {},
             response_body=resp_body.encode("utf-8", errors="replace") if isinstance(resp_body, str) else None,
-            content_type=d.get("content_type", ""),
-            duration_ms=d.get("duration_ms", 0.0),
-            ts=d.get("ts", time.time()),
-            source=d.get("source", "proxy"),
+            content_type=_str_or(d.get("content_type"), ""),
+            duration_ms=_coerce_float(d.get("duration_ms"), 0.0),
+            ts=_coerce_float(d.get("ts"), time.time()),
+            source=_str_or(d.get("source"), "proxy"),
             browse_session_id=d.get("browse_session_id"),
             crawler_session_id=d.get("crawler_session_id"),
             queued_for_scan=d.get("queued_for_scan", False),
@@ -204,7 +240,7 @@ class ProxyEntry:
             import_hints=d.get("import_hints") or [],
             ai_queued=d.get("ai_queued", False),
             manual_note=d.get("manual_note"),
-            probe_payload=d.get("probe_payload"),
+            probe_payload=_str_or(d.get("probe_payload"), None),
         )
 
 

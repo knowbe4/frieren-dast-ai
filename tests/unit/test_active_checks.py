@@ -601,6 +601,49 @@ class TestCheckOpenRedirect:
             findings = await check_open_redirect(target, client)
         assert findings == []
 
+    @staticmethod
+    async def _run_with_location(location: str):
+        target = CheckTarget(
+            method="GET",
+            url="https://target.test/login",
+            headers={},
+            body=None,
+            params=[{"name": "next", "location": "query", "value": "/home"}],
+        )
+        with respx.mock:
+            respx.get(url__startswith="https://target.test/login").mock(
+                return_value=httpx.Response(302, headers={"location": location})
+            )
+            async with httpx.AsyncClient() as client:
+                return await check_open_redirect(target, client)
+
+    @pytest.mark.parametrize("location", [
+        "https://evil.example.com/x",
+        "//evil.example.com",
+        "/\\evil.example.com",
+        "\\\\evil.example.com",
+        "https://target.test@evil.example.com/",
+        "HTTPS://EVIL.Example.COM/",
+        "https://evil.example.com./",
+        "https:///evil.example.com",
+        # Tab-prefixed, "http:host" and "https:host" Locations make httpx itself
+        # raise InvalidURL, so they never reach this check; test_canaries covers
+        # them on the helper.
+    ])
+    async def test_redirect_to_payload_host_is_reported(self, location):
+        findings = await self._run_with_location(location)
+        assert [f.attack_type for f in findings] == ["open_redirect"]
+
+    @pytest.mark.parametrize("location", [
+        "/login?next=https%3A%2F%2Fevil.example.com",
+        "/login?next=https://evil.example.com",
+        "https://evil.example.com.target.test/",
+        "https://target.test/?u=evil.example.com",
+        "https://evil.example.com@target.test/",
+    ])
+    async def test_reflection_without_leaving_the_site_is_not_reported(self, location):
+        assert await self._run_with_location(location) == []
+
 
 # ── taint marker seeding ────────────────────────────────────────────────────
 

@@ -146,3 +146,38 @@ async def test_second_endpoint_of_same_host_is_skipped(monkeypatch):
     assert calls["n"] == 2  # example.com once, other.test once
     assert second == []
     assert first == [] and other == []
+
+
+@pytest.mark.asyncio
+async def test_tls_contexts_require_tls12_and_stay_certificate_agnostic(monkeypatch):
+    """Both TLS contexts (ALPN probe + h2 exchange) pin TLS 1.2+ (h2 needs it) and
+    keep verification off, since the probe targets arbitrary scanned hosts."""
+    import ssl
+
+    import dast.agents.http2_agent as mod
+
+    made = []
+    real = ssl.create_default_context
+
+    def recording(*a, **kw):
+        made.append(real(*a, **kw))
+        return made[-1]
+
+    monkeypatch.setattr(mod.ssl, "create_default_context", recording)
+
+    def refuse(*a, **kw):
+        raise OSError("no network in unit tests")
+
+    monkeypatch.setattr("socket.create_connection", refuse)
+
+    async def refuse_async(*a, **kw):
+        raise OSError("no network in unit tests")
+
+    monkeypatch.setattr(mod.asyncio, "open_connection", refuse_async)
+
+    assert mod._alpn_supports_h2("target.test", 443) is None
+    assert await mod._read_h2_exchange("target.test", 443, True, b"") in (None, b"")
+    assert len(made) == 2
+    for ctx in made:
+        assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert ctx.verify_mode == ssl.CERT_NONE and ctx.check_hostname is False

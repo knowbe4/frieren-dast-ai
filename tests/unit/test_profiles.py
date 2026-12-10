@@ -241,3 +241,54 @@ def test_secrets_unreadable_flag_surfaces_decrypt_failures(profiles_env):
     assert crypto_mod.secrets_unreadable() is True
     stats = crypto_mod.decrypt_failure_stats()
     assert stats["failures"] >= 1 and stats["last_error"]
+
+
+_UNSAFE_SLUGS = [
+    "../x",
+    "a/b",
+    "..\\x",
+    "x/../../y",
+    "<ABS>",  # replaced by an absolute path under tmp_path
+    "",
+    "a" * 300,
+    "a\x00b",
+    ".hidden",
+    "x.y",
+    "a\n",
+]
+
+
+@pytest.mark.parametrize("slug", _UNSAFE_SLUGS)
+def test_unsafe_slug_never_touches_files_outside_profiles_dir(profiles_env, tmp_path, slug):
+    _, models_mod, store_mod, _ = profiles_env
+    store_mod.profiles_dir()
+    if slug == "<ABS>":
+        slug = str(tmp_path / "abs-profile")
+    # A JSON file that would parse as a profile, one level above profiles_dir().
+    outside = tmp_path / ".dast-ai" / "x.json"
+    outside.write_text(json.dumps({"slug": "x", "name": "outside"}))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    assert store_mod.load_profile(slug) is None
+    assert store_mod.delete_profile(slug) is False
+    if slug:  # an empty slug on save is replaced by slugify(name), by design
+        with pytest.raises(ValueError):
+            store_mod.save_profile(models_mod.LoginProfile(slug=slug, name="n"))
+
+    after = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert after == before  # nothing created, rewritten or deleted anywhere
+    assert outside.exists()
+
+
+@pytest.mark.parametrize("name", [
+    "Training", "Staging App", "staging/app", "../../etc/passwd", "tenant_a",
+    "Café Admin", "x" * 200, "   ", "", "a.b.c", "Admin (read-only)",
+])
+def test_every_generated_slug_round_trips(profiles_env, name):
+    _, models_mod, store_mod, _ = profiles_env
+    slug = models_mod.slugify(name)
+    assert store_mod.is_valid_slug(slug)
+    saved = store_mod.save_profile(models_mod.LoginProfile(name=name or "unnamed"))
+    assert store_mod.load_profile(saved.slug) is not None
+    assert store_mod._path_for(saved.slug).parent == store_mod.profiles_dir()
+    assert store_mod.delete_profile(saved.slug) is True

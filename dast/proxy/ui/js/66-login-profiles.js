@@ -24,7 +24,7 @@ function _loginLoadDetectedHosts() {
     if (!hosts.length) { el.innerHTML = ''; return; }
     el.innerHTML = '<span style="font-size:10px;color:var(--txt2)">Detected in proxy: </span>'
       + hosts.map(h =>
-          `<span onclick="document.getElementById('qc-host').value='${_esc(h)}'"
+          `<span onclick="document.getElementById('qc-host').value=${jsArg(h)}"
                  style="cursor:pointer;font-size:10px;padding:1px 7px;background:var(--bg3);
                         border:1px solid var(--bd);border-radius:3px;margin:1px">${_esc(h)}</span>`
         ).join('');

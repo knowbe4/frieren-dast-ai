@@ -475,3 +475,70 @@ async def test_handshake_write_failure_still_completes_entry(monkeypatch) -> Non
     (entry,) = store.all_entries()
     assert entry.response_status == 101
 
+
+
+class _PeerWriter(_FakeWriter):
+    """Upstream writer that reports a peer address and records close()."""
+
+    def __init__(self, peername) -> None:
+        super().__init__()
+        self.peername = peername
+        self.closed = False
+
+    def get_extra_info(self, name, default=None):
+        return self.peername if name == "peername" else default
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_refuse_upstream_hook_closes_upstream_before_any_byte(monkeypatch) -> None:
+    # The proxy passes this hook for non-loopback clients: when the address the
+    # relay actually connected to is local, nothing is sent upstream.
+    upstream_writer = _PeerWriter(("127.0.0.1", 8088))
+    client_writer = _FakeWriter()
+    store = SessionStore()
+    seen = []
+
+    async def fake_open(host, port, use_tls):
+        return _fed_reader(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"), upstream_writer
+
+    async def refuse(writer, addr):
+        seen.append(addr)
+        writer.write(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+        return True
+
+    monkeypatch.setattr(ws_relay, "_open_upstream", fake_open)
+    result = await asyncio.wait_for(relay_websocket(
+        _fed_reader(b""), client_writer, "http://app.test/ws",
+        dict(_UPGRADE_HEADERS), store=store, settings=None, refuse_upstream=refuse),
+        timeout=5)
+
+    assert result is None
+    assert seen == [("127.0.0.1", 8088)]
+    assert upstream_writer.closed and bytes(upstream_writer.data) == b""
+    assert bytes(client_writer.data).startswith(b"HTTP/1.1 403")
+    (entry,) = store.all_entries()
+    assert entry.response_status == 403
+
+
+@pytest.mark.asyncio
+async def test_refuse_upstream_hook_returning_false_relays_normally(monkeypatch) -> None:
+    upstream_writer = _PeerWriter(("203.0.113.10", 80))
+    client_writer = _FakeWriter()
+
+    async def fake_open(host, port, use_tls):
+        return _fed_reader(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n"), upstream_writer
+
+    async def allow(writer, addr):
+        return False
+
+    monkeypatch.setattr(ws_relay, "_open_upstream", fake_open)
+    await asyncio.wait_for(relay_websocket(
+        _fed_reader(b""), client_writer, "http://app.test/ws",
+        dict(_UPGRADE_HEADERS), store=SessionStore(), settings=None, refuse_upstream=allow),
+        timeout=5)
+
+    assert bytes(upstream_writer.data).startswith(b"GET /ws HTTP/1.1")
+    assert bytes(client_writer.data).startswith(b"HTTP/1.1 101")

@@ -277,7 +277,7 @@ function _interceptClearEditor() {
 function _interceptParseRaw(raw) {
   const lines = raw.split(/\r?\n/);
   const [method, url] = (lines[0] || '').split(' ');
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   let bodyStart = -1;
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) { bodyStart = i + 1; break; }
@@ -292,7 +292,7 @@ function _interceptParseRawResponse(raw) {
   const lines = raw.split(/\r?\n/);
   const statusMatch = (lines[0] || '').match(/HTTP\/\S+\s+(\d+)/);
   const status = statusMatch ? parseInt(statusMatch[1]) : 200;
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   let bodyStart = -1;
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) { bodyStart = i + 1; break; }
@@ -463,7 +463,7 @@ function _renderMrTable() {
     <tr style="border-bottom:1px solid var(--bdr);opacity:${r.enabled ? 1 : 0.45}">
       <td style="padding:3px 6px;text-align:center">
         <input type="checkbox" ${r.enabled ? 'checked' : ''} style="accent-color:var(--acc)"
-               onchange="toggleMrRule('${esc(r.id)}', this.checked)">
+               onchange="toggleMrRule(${jsArg(r.id)}, this.checked)">
       </td>
       <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.scope)}</td>
       <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.type)}</td>
@@ -473,7 +473,7 @@ function _renderMrTable() {
       <td style="padding:3px 8px;text-align:right;font-size:10px;color:var(--txt2)" title="${esc(r.last_applied_at || 'never fired')}">${r.hits || 0}</td>
       <td style="padding:3px 8px;font-size:11px;color:var(--txt2);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.comment)}</td>
       <td style="padding:3px 4px;text-align:center">
-        <button class="tbtn" style="font-size:9px;padding:1px 5px;color:#ff6b6b;border-color:#7a2020" onclick="deleteMrRule('${esc(r.id)}')">x</button>
+        <button class="tbtn" style="font-size:9px;padding:1px 5px;color:#ff6b6b;border-color:#7a2020" onclick="deleteMrRule(${jsArg(r.id)})">x</button>
       </td>
     </tr>`).join('');
 }

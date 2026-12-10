@@ -362,12 +362,23 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         )
         if any(k in body for k in _provider_keys):
             from dast.ai import bedrock_client as _bc3
+            from dast.config import is_ollama_provider as _is_ollama
+            was_ollama = _is_ollama(_scan_config.get("ai_provider", ""))
             # Empty string in the body means "clear"; a key absent from the body
             # keeps the current value. This lets the UI omit a key field it is
             # not touching (e.g. re-selecting provider without re-typing a key).
             for k in _provider_keys:
                 if k in body:
                     _scan_config[k] = str(body[k] or "").strip()
+            # "ollama" (the Local model choice) and "openai" share the openai_*
+            # fields. Moving between them never carries the stored key/URL over:
+            # a cloud OpenAI key must not reach a local server (and a local key
+            # must not reach the cloud). Cleared values fall back to each one's
+            # own defaults.
+            if was_ollama != _is_ollama(_scan_config.get("ai_provider", "")):
+                for k in ("openai_api_key", "openai_base_url"):
+                    if k not in body:
+                        _scan_config[k] = ""
             _bc3.set_provider(
                 provider=_scan_config.get("ai_provider", ""),
                 anthropic_api_key=_scan_config.get("anthropic_api_key", ""),

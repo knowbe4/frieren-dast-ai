@@ -37,6 +37,23 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   apt systems), `env`, `hooks`, `imports`, `doctor` (OK/WARN/FAIL environment check, never
   prints secrets), `update`, `ci` (what CI runs), `run`/`stop` aliases, `status`, `version`,
   `clean`. `HOST_OS`/`HOST_ARCH` are detected for later packaging targets.
+- **AI settings: Test connection (`POST /api/ai/test`, `bedrock_client.check_connection`)** —
+  a "Test connection" button next to Apply Provider sends one tiny completion to the applied
+  provider and model (optional `tier`: active / fast / validation) through the scanners' own
+  client path, with a 20 s timeout and no retries or failover, and shows
+  `OK · model · latency` or a classified failure (`auth`, `not_found`, `rate_limited`,
+  `unreachable`, `timeout`, `refused`, `bad_request`, `server_error`, `bad_response`,
+  `not_configured`, `failed_over`, `busy`, `error`) with a hint. It does not count toward the
+  LLM call budget, is not blocked by the AI feature toggles, never returns provider error text,
+  and reports `failed_over` (not OK) when calls are being served by a fallback provider.
+- **AI settings: generic `AI_BASE_URL` / `AI_API_KEY` and the `ollama` provider
+  (`dast/config.py`, `bedrock_client.py`)** — the generic pair fills the configured
+  `AI_PROVIDER`'s own base URL / key when those are unset (ignored by bedrock; the gateway
+  takes only the URL); the provider-specific variables still win and a failover provider never
+  receives them. `AI_PROVIDER=ollama` is the OpenAI-compatible provider at
+  `http://localhost:11434/v1` (overridable by `AI_BASE_URL` / `OPENAI_BASE_URL`) and never
+  sends `OPENAI_API_KEY`; the dashboard's Local model choice now saves as `ollama`, so a stored
+  cloud OpenAI key is no longer used for the local server.
 
 ### Changed
 - **Makefile: `install`/`setup` are built from the new `deps browsers env imports hooks`
@@ -60,6 +77,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`make kill` no longer kills unrelated mitmproxy processes (`scripts/kill.py`)** — the
   `mitmproxy`/`mitmdump` patterns were dropped; the proxy is built in and mitmproxy is not a
   dependency.
+- **model tiers: `AI_FAST_MODEL` / `AI_VALIDATION_MODEL` honoured in proxy mode
+  (`dast/proxy/api/context.py`)** — the dashboard context seeded the runtime tier override
+  from the HAIKU / OPUS tier defaults, which shadowed the explicit variables. It now seeds
+  from the explicit value when set. Unchanged: the `AI_*_MODELS` chains still win, a
+  dashboard change still wins over both, and setups with only the tier defaults behave as before.
+- **config: `.env` now applies to the variables read from the process environment
+  (`dast/config.py`)** — `GATEWAY_JWT`, `GATEWAY_KEYCHAIN_SERVICE`, `BROWSER_HEADLESS`,
+  `DAST_PROFILES_KEY`, `DAST_TRAFFIC_DB`, `DAST_SCHEDULER`, `DAST_PROBE_DELAY_MS`,
+  `DAST_SSO_DOMAINS` and `DAST_TEST_ACCOUNT_SUFFIXES` were ignored unless exported in the
+  shell. Only these names are copied from `.env`; the shell always wins, and
+  `DAST_DISABLE_DOTENV=1` turns it off. No other `.env` entry (API keys, AWS credentials)
+  is exported. Behaviour change: a `.env` copied from `.env.example` has
+  `BROWSER_HEADLESS=true`, so the agent browser now starts headless there; set it to
+  `false` (or remove it) to keep the window visible.
 - **DVWA timeout false negatives (`file_read_agent.py`, `xss_agent.py`, `sqli_agent.py`,
   `coordinator.py`)** — `FileReadAgent` and `XssAgent` now return immediately once a
   deterministic `bypass_validation=True` finding is confirmed instead of timing out while

@@ -266,6 +266,8 @@ async function loadScanConfig() {
     if (s('sc-ai-response-cache')) s('sc-ai-response-cache').checked = c.ai_response_cache ?? false;
     if (s('sc-noise-profile'))     s('sc-noise-profile').value     = c.noise_profile      ?? 'off';
     if (s('sc-noise-ua'))          s('sc-noise-ua').value          = c.noise_user_agent   ?? '';
+    if (s('sc-llm-call-budget'))   s('sc-llm-call-budget').value   = c.llm_call_budget || '';
+    refreshLlmBudgetStatus();
     // Populate the model presets from the backend (dast.config.settings) —
     // the UI never hardcodes a model ARN/name.
     populateModelPresets(c.model_presets ?? []);
@@ -327,6 +329,7 @@ async function saveScanConfig() {
     ai_response_cache:     chk('sc-ai-response-cache', false),
     noise_profile:         v('sc-noise-profile', 'off'),
     noise_user_agent:      v('sc-noise-ua', '').trim(),
+    llm_call_budget:       Math.max(0, parseInt(v('sc-llm-call-budget', 0)) || 0),
     confidence_threshold:  parseFloat(v('sc-confidence', 0.5)),
     fast_model_id:         v('sc-fast-model-id', ''),
     validation_model_id:   v('sc-validation-model-id', ''),
@@ -620,3 +623,25 @@ async function loadNoiseStatus() {
 loadNoiseStatus();
 setInterval(loadNoiseStatus, 10000);
 
+
+
+// Show how much of the run's LLM call budget is spent.
+async function refreshLlmBudgetStatus() {
+  const el = document.getElementById('llm-budget-status');
+  if (!el) return;
+  try {
+    const r = await fetch('/api/ai/usage');
+    if (!r.ok) return;
+    const b = (await r.json()).call_budget;
+    if (!b || !b.limit) {
+      el.textContent = 'Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.';
+      el.style.color = 'var(--txt3)';
+      return;
+    }
+    const spent = b.used >= b.limit;
+    el.textContent = `${b.used} / ${b.limit} calls used` +
+      (b.refused ? ` · ${b.refused} refused (ran deterministic)` : '') +
+      (spent ? ' · budget spent' : '');
+    el.style.color = spent ? 'var(--red, #e5534b)' : 'var(--txt2)';
+  } catch (_) {}
+}

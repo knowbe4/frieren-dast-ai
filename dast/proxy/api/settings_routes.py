@@ -356,6 +356,13 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             # showing the previous provider's stale "connected/not connected".
             ctx.status_cache.clear()
             ctx.status_cache_ts[0] = 0.0
+        if "llm_call_budget" in body:
+            # Cap on LLM calls for this run (0 = unlimited). A new
+            # value starts a new count (purpose_gate.set_call_budget).
+            try:
+                _scan_config["llm_call_budget"] = max(0, min(1_000_000, int(body["llm_call_budget"] or 0)))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "llm_call_budget must be an integer"}, status_code=400)
         if "scan_budget_seconds" in body:
             from dast.ai.coordinator import Coordinator as _Coord
             budget = max(30, min(900, int(body["scan_budget_seconds"])))

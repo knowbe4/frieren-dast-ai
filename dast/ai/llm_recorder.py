@@ -233,6 +233,11 @@ def usage_snapshot() -> Dict[str, Any]:
         }
     snapshot["refusals"] = refusal_summary()
     try:
+        from dast.ai import purpose_gate
+        snapshot["call_budget"] = purpose_gate.budget_status()
+    except Exception:  # noqa: BLE001 — additive
+        pass
+    try:
         from dast.ai import response_cache
         snapshot["response_cache"] = response_cache.stats()
     except Exception:  # noqa: BLE001 — cache stats are additive

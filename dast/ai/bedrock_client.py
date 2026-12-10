@@ -1026,6 +1026,7 @@ def _invoke_raw(
     from dast.ai import purpose_gate
     if not purpose_gate.is_enabled(purpose):
         raise purpose_gate.AiPurposeDisabledError(purpose)
+    purpose_gate.consume_call(purpose)  # Per-run LLM call budget
 
     # ── LLM-call recorder (round 3-F): one record per attempt ──
     from dast.ai import llm_recorder

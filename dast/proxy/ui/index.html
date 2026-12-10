@@ -1153,6 +1153,13 @@
           <div id="noise-status" style="margin-top:8px">
             <span style="color:var(--txt3);font-size:10px">Governor off — probes run at full speed.</span>
           </div>
+          <!-- Aggression decided with numbers — LLM budget on the same screen -->
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">
+            <label for="sc-llm-call-budget" style="color:var(--txt2);font-size:11px">LLM call budget for this run</label>
+            <input id="sc-llm-call-budget" type="number" min="0" step="50" placeholder="0 = unlimited"
+                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
+            <span id="llm-budget-status" style="color:var(--txt3);font-size:10px">Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.</span>
+          </div>
         </div>
         <div style="margin-bottom:14px">
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Validation Confidence Threshold</p>

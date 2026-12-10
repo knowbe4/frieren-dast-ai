@@ -391,6 +391,11 @@ async def _activate_login_profile(ctx: ToolContext, args: Dict[str, Any]) -> Dic
     slug = str(args.get("slug") or args.get("profile", "")).strip()
     if not slug:
         return {"ok": False, "error": "slug is required"}
+    from dast.profiles.store import is_valid_slug
+    if not is_valid_slug(slug):
+        # The slug is model-chosen: never let it reach a file path or the HTTP
+        # fallback's URL path. Same answer as an unknown profile.
+        return {"ok": False, "error": f"no login profile with slug '{slug[:80]}'"}
     store = getattr(ctx, "store", None)
     if store is None:
         return await _activate_via_http(ctx, slug)

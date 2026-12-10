@@ -213,3 +213,18 @@ def test_capture_from_proxy_404_when_nothing_seen(client):
     client.post("/api/profiles", json={"name": "Empty", "host_pattern": "app.example.com"})
     r = client.post("/api/profiles/empty/capture-from-proxy", json={"host": "app.example.com"})
     assert r.status_code == 404
+
+
+@pytest.mark.parametrize("slug", ["../x", "a/b", "..\\x", "a" * 300, "x.y"])
+def test_create_rejects_unsafe_slug(client, tmp_path, slug):
+    before = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    r = client.post("/api/profiles", json={"name": "x", "slug": slug})
+    assert r.status_code == 400
+    assert r.json() == {"error": "invalid slug: use 1-60 letters, digits, '_' or '-'"}
+    after = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    assert after == before
+
+
+def test_unsafe_slug_in_url_path_is_not_found(client):
+    assert client.get("/api/profiles/..%5Cx").status_code == 404
+    assert client.delete("/api/profiles/..%5Cx").json() == {"deleted": False}

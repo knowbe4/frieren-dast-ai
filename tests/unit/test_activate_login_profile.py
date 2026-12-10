@@ -315,3 +315,49 @@ async def test_activate_fresh_clears_saved_session_and_relogins(monkeypatch):
     assert saved["saved_session"] is None
     # ...and the saved-cookie activate path was skipped entirely.
     assert store.imported is None
+
+
+# ── a model-chosen slug never reaches a path outside the profiles directory ───
+
+@pytest.mark.parametrize("use_store", [True, False])
+@pytest.mark.asyncio
+async def test_activate_rejects_traversal_slug(monkeypatch, tmp_path, use_store):
+    import importlib
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from dast.profiles import crypto as crypto_mod
+    importlib.reload(crypto_mod)
+    from dast.profiles import store as store_mod
+    importlib.reload(store_mod)
+    crypto_mod.profiles_dir()
+
+    # A profile-shaped JSON file one level ABOVE the profiles directory.
+    outside = tmp_path / ".dast-ai" / "x.json"
+    original = json.dumps({"slug": "../x", "name": "outside",
+                           "saved_session": {"cookies": [{"name": "c", "value": "v"}]}})
+    outside.write_text(original)
+
+    calls = []
+
+    async def _no_login(ctx, store, prof):
+        calls.append(("login", prof.slug))
+        return {"ok": True}
+
+    async def _no_http(ctx, slug):
+        calls.append(("http", slug))
+        return {"ok": True}
+
+    monkeypatch.setattr(session_tools, "_login_profile_with_credentials", _no_login)
+    monkeypatch.setattr(session_tools, "_activate_via_http", _no_http)
+    ctx = SimpleNamespace(browser=_FakeBrowser(), _session=_FakeEngine(),
+                          is_in_scope=lambda u: True,
+                          store=_FakeStore() if use_store else None,
+                          dashboard_base_url="http://127.0.0.1:1")
+
+    result = await session_tools._activate_login_profile(ctx, {"slug": "../x", "fresh": True})
+
+    assert result["ok"] is False
+    assert result["error"].startswith("no login profile with slug")
+    assert calls == []
+    assert outside.read_text() == original

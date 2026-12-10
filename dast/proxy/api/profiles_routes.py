@@ -27,6 +27,7 @@ from dast.profiles import crypto, session_import
 from dast.profiles.models import Credential, LoginProfile, slugify
 from dast.profiles.store import (
     delete_profile,
+    is_valid_slug,
     list_profiles,
     load_profile,
     save_profile,
@@ -140,6 +141,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if not req.name.strip():
             return JSONResponse({"error": "name is required"}, status_code=400)
         slug = req.slug or slugify(req.name)
+        if not is_valid_slug(slug):
+            return JSONResponse(
+                {"error": "invalid slug: use 1-60 letters, digits, '_' or '-'"},
+                status_code=400,
+            )
         # Slug-collision guard: when the caller did NOT pin a slug, a derived slug that
         # already belongs to a DIFFERENTLY-NAMED profile used to silently overwrite it
         # ("Staging App" vs "staging/app" both slug to "staging-app"). An explicit

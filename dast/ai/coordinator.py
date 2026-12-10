@@ -901,6 +901,34 @@ def _waf_suppressed_attack_types(host_intel: Optional[object]) -> List[str]:
     )
 
 
+# Planner prompt budget for the parameter listing. The planner used to see only
+# the first 10 params, so with an LLM in the loop the 11th onward could never be
+# picked out as interesting. Budget by characters instead of item count: names
+# with values while the detailed budget lasts, then bare names, then a count.
+_PLANNER_PARAMS_DETAILED_CHARS = 1200
+_PLANNER_PARAMS_TOTAL_CHARS = 2400
+_PLANNER_PARAM_VALUE_CHARS = 60
+
+
+def _planner_param_listing(params: List[dict]) -> str:
+    parts: List[str] = []
+    used = 0
+    for i, p in enumerate(params):
+        name = str(p.get("name", ""))
+        val = str(p.get("value", ""))[:_PLANNER_PARAM_VALUE_CHARS]
+        detailed = f"{name}={val!r}" if val else name
+        if used + len(detailed) + 2 <= _PLANNER_PARAMS_DETAILED_CHARS:
+            part = detailed
+        elif used + len(name) + 2 <= _PLANNER_PARAMS_TOTAL_CHARS:
+            part = name
+        else:
+            parts.append(f"(+{len(params) - i} more params not shown)")
+            break
+        parts.append(part)
+        used += len(part) + 2
+    return ", ".join(parts) or "(none)"
+
+
 def _select_attack_types_for_params(
     target: "CheckTarget",
     host_intel: Optional[object],
@@ -2579,12 +2607,7 @@ class Coordinator:
     ) -> tuple[List[str], str, bool]:
         available = ", ".join(cls._registry.keys())
 
-        # Show param names AND values (truncated) so the LLM has richer signal
-        param_parts = []
-        for p in (target.params or [])[:10]:
-            val = str(p.get("value", ""))[:60]
-            param_parts.append(f"{p['name']}={val!r}" if val else p["name"])
-        param_names = ", ".join(param_parts) or "(none)"
+        param_names = _planner_param_listing(target.params or [])
 
         # Hints below are derived from analysis of the target application, so they
         # are untrusted-adjacent — fence them so injected instructions in a crawled

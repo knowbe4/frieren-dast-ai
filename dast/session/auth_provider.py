@@ -12,6 +12,7 @@ overwrite another's; selection is by request path instead (``by_app`` index).
 
 from __future__ import annotations
 
+import re as _re
 import time as _time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -281,6 +282,10 @@ def collect_host_bearer(store: Any, host: str, *,
         except Exception:
             continue
     if host_level is None:
+        # SPAs that keep the token in localStorage/sessionStorage and
+        # have not sent it yet (or send it from a context the proxy never saw).
+        host_level = storage_bearer(store, host, now)
+    if host_level is None:
         # No same-apex token — fall back to a service-group sibling's token whose aud allows host.
         host_level = _cross_host_bearer(store, host, now, exclude_source)
         if host_level is None:
@@ -288,6 +293,70 @@ def collect_host_bearer(store: Any, host: str, *,
     if by_app:
         host_level["by_app"] = by_app
     return host_level
+
+
+_STORAGE_TOKEN_KEYS = ("access_token", "accessToken", "token", "id_token", "idToken",
+                       "jwt", "authToken", "auth_token", "bearer")
+_JWT_SHAPE = _re.compile(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
+
+
+def _jwts_in_storage_value(value: str) -> List[str]:
+    """JWTs held by one storage value: the value itself, or (one level of)
+    JSON with token-named fields — never a free-text scan."""
+    value = (value or "").strip().strip('"')
+    if _JWT_SHAPE.match(value):
+        return [value]
+    if not value.startswith("{"):
+        return []
+    try:
+        import json as _json
+        doc = _json.loads(value)
+    except ValueError:
+        return []
+    found: List[str] = []
+    holders = [doc] + [v for v in doc.values() if isinstance(v, dict)] if isinstance(doc, dict) else []
+    for holder in holders:
+        for key in _STORAGE_TOKEN_KEYS:
+            v = holder.get(key)
+            if isinstance(v, str) and _JWT_SHAPE.match(v.strip()):
+                found.append(v.strip())
+    return found
+
+
+def storage_bearer(store: Any, host: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Freshest unexpired JWT kept in the browser's localStorage/sessionStorage
+    for *host*'s registrable domain. Source: the Browse login's
+    Playwright storage_state (``store.auth_storage_state``). Never raises."""
+    try:
+        from urllib.parse import urlparse
+        state = getattr(store, "auth_storage_state", None) or {}
+        origins = state.get("origins") if isinstance(state, dict) else None
+        if not origins or not host:
+            return None
+        now = now if now is not None else _time.time()
+        parts = host.lower().split(".")
+        domain_suffix = ".".join(parts[-2:]) if len(parts) >= 2 else host.lower()
+        best: Optional[Dict[str, Any]] = None
+        for origin in origins:
+            origin_host = (urlparse(str(origin.get("origin", ""))).hostname or "").lower()
+            if not origin_host or not (origin_host == domain_suffix or origin_host.endswith("." + domain_suffix)
+                                       or origin_host == host.lower()):
+                continue
+            items = list(origin.get("localStorage") or []) + list(origin.get("sessionStorage") or [])
+            for item in items:
+                for token in _jwts_in_storage_value(str(item.get("value", ""))):
+                    exp = decode_jwt_exp(token)
+                    if exp is not None and exp < now:
+                        continue
+                    rec = {"token": token, "exp": exp, "auth_endpoint": "",
+                           "captured_at": now, "source_entry_id": "",
+                           "matched_host": origin_host,
+                           "source": f"storage:{str(item.get('name', ''))[:60]}"}
+                    if best is None or (exp or float("inf")) > (best["exp"] or float("inf")):
+                        best = rec
+        return best
+    except Exception:
+        return None
 
 
 def select_bearer(record: Optional[Dict[str, Any]], path: str) -> Optional[Dict[str, Any]]:

@@ -65,9 +65,10 @@ class WebsocketObserverPlugin(ProxyPlugin):
 
         # 4-B discovery channel: tag the entry so the coordinator's additive
         # focus path dispatches cswsh_agent against this endpoint (same
-        # mechanism the request-smuggling hints use).
+        # mechanism the request-smuggling hints use) — and ws_injection_agent,
+        # which injects into the JSON messages the proxy relay captured.
         entry.focus_attack_types = list(dict.fromkeys(
-            list(getattr(entry, "focus_attack_types", None) or []) + ["cswsh"]))
+            list(getattr(entry, "focus_attack_types", None) or []) + ["cswsh", "ws_injection"]))
 
         endpoint_key = (entry.host or "", entry.path or "")
         first_seen = endpoint_key not in _seen_endpoints

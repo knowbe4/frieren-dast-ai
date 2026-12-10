@@ -80,6 +80,28 @@ def _form_fields_from_body(body: str) -> tuple:
     return fields, [warning]
 
 
+# Browsers drop leading/trailing C0 controls and spaces from a URL and remove
+# tab/CR/LF anywhere in it before reading the scheme, so "\x01 java\tscript:"
+# is still javascript:. Same normalisation here before the scheme check.
+_URL_EDGE_STRIP = "".join(chr(c) for c in range(0x21))
+_URL_INNER_STRIP = str.maketrans("", "", "\t\n\r")
+
+
+def _is_web_url(url) -> bool:
+    """True only for an http:/https: URL, the only schemes this page may link to.
+
+    The page is served on the dashboard origin, so a javascript: (or data:,
+    file:, custom-handler) URL from an imported session would run or open with
+    the dashboard's privileges when the operator clicks the link or submits
+    the form.
+    """
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip(_URL_EDGE_STRIP).translate(_URL_INNER_STRIP)
+    scheme, sep, _ = cleaned.partition(":")
+    return bool(sep) and scheme.lower() in ("http", "https")
+
+
 def _build_reproduce_html(entry_dict: dict) -> str:
     method = (entry_dict.get("method") or "GET").upper()
     url = entry_dict.get("url") or ""
@@ -101,7 +123,13 @@ def _build_reproduce_html(entry_dict: dict) -> str:
         f'<ul class="warn">{warning_html}</ul>' if warnings else ""
     )
 
-    if is_get_like:
+    if not _is_web_url(url):
+        # No link and no form: the URL is shown as text below, never navigable.
+        body_html = ""
+        warning_block += ('<ul class="warn"><li>This request\'s URL is not an http or https '
+                          'URL, so it cannot be opened from here.</li></ul>')
+        action_html = ""
+    elif is_get_like:
         body_html = ""
         action_html = f'<a class="go" href="{_esc(url)}">OK — go to URL</a>'
     else:

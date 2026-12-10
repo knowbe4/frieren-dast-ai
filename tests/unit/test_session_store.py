@@ -5,6 +5,9 @@ deduplication, body_preview, noise filtering.
 
 from __future__ import annotations
 
+import time
+
+import pytest
 
 from dast.proxy.session_store import SessionStore, ProxyEntry
 
@@ -388,6 +391,77 @@ class TestFromDict:
         assert restored.method == entry.method
         assert restored.response_status == 201
         assert restored.request_body == b'{"a":1}'
+
+    @staticmethod
+    def _snapshot(**overrides) -> dict:
+        d = {"id": "1-1", "method": "GET", "url": "https://example.com/a",
+             "host": "example.com", "path": "/a", "status": 200,
+             "duration_ms": 12.5, "ts": 1700000000.0}
+        d.update(overrides)
+        return d
+
+    @pytest.mark.parametrize("value,expected", [
+        (200, 200),
+        (404.0, 404),
+        ("302", 302),
+        (None, None),
+        ("<img src=x onerror=alert(1)>", None),
+        (True, None),
+        (200.5, None),
+        ([200], None),
+        ({"code": 200}, None),
+    ])
+    def test_status_coerced_to_int_or_none(self, value, expected):
+        restored = ProxyEntry.from_dict(self._snapshot(status=value))
+        assert restored.response_status == expected
+        assert restored.response_status is None or type(restored.response_status) is int
+
+    @pytest.mark.parametrize("value,expected", [
+        (12.5, 12.5),
+        (7, 7.0),
+        ("40.5", 40.5),
+        ("slow", 0.0),
+        (None, 0.0),
+        (True, 0.0),
+        ({"ms": 1}, 0.0),
+        (float("nan"), 0.0),
+        (float("inf"), 0.0),
+        (10 ** 400, 0.0),
+    ])
+    def test_duration_coerced_to_finite_float(self, value, expected):
+        restored = ProxyEntry.from_dict(self._snapshot(duration_ms=value))
+        assert type(restored.duration_ms) is float
+        assert restored.duration_ms == expected
+
+    def test_invalid_ts_falls_back_to_now(self):
+        before = time.time()
+        restored = ProxyEntry.from_dict(self._snapshot(ts="<b>yesterday</b>"))
+        assert type(restored.ts) is float
+        assert restored.ts >= before
+
+    def test_valid_ts_kept(self):
+        restored = ProxyEntry.from_dict(self._snapshot(ts=1700000000))
+        assert restored.ts == 1700000000.0
+
+    def test_non_string_display_fields_dropped(self):
+        restored = ProxyEntry.from_dict(self._snapshot(
+            host=["evil.test"], path={"p": 1}, content_type=5,
+            probe_payload=["<svg onload=alert(1)>"], source={"x": 1},
+        ))
+        assert restored.host == ""
+        assert restored.path == ""
+        assert restored.content_type == ""
+        assert restored.probe_payload is None
+        assert restored.source == "proxy"
+
+    def test_hostile_snapshot_still_serialises(self):
+        # to_dict() used to raise (round() on a string duration), which broke
+        # /api/entries for the whole history, not only the bad entry.
+        restored = ProxyEntry.from_dict(self._snapshot(
+            status="<img src=x onerror=alert(1)>", duration_ms="12", ts="x"))
+        d = restored.to_dict()
+        assert d["status"] is None
+        assert d["duration_ms"] == 12.0
 
 
 # ── all_entries / clear ────────────────────────────────────────────────────

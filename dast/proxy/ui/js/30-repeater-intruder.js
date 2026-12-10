@@ -303,7 +303,7 @@ async function _repSendTab(id) {
   if (!url) { if (stEl) stEl.textContent = 'Enter a URL'; return; }
   tab.followRedirects = followRedirects;
 
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of hdrsRaw.split('\n')) {
     const idx2 = line.indexOf(':');
     if (idx2 > 0) headers[line.slice(0,idx2).trim()] = line.slice(idx2+1).trim();
@@ -695,16 +695,18 @@ function _itrRenderResults(results) {
     const rowColor = r.finding ? 'background:rgba(220,50,50,.12)' :
                      r.hit     ? 'background:rgba(255,140,0,.12)' : '';
     if (rowColor) tr.style.cssText = rowColor;
-    const payload = String(r.payload || '').slice(0, 80).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    // Payloads are attack strings by design (built-in, custom or LLM lists):
+    // esc() covers the quotes too, so "  onmouseover=..." cannot leave title="".
+    const payload = esc(String(r.payload ?? '').slice(0, 80));
     const finding = r.finding_title
-      ? `<span style="color:var(--red);font-weight:600">${r.finding_title.replace(/</g,'&lt;')}</span>` : '';
+      ? `<span style="color:var(--red);font-weight:600">${esc(r.finding_title)}</span>` : '';
     const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
     tr.innerHTML = `
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.n}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.n)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr);max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${payload}">${payload}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.status_code ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.duration_ms ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.length_bytes ?? ''}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.status_code ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.duration_ms ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.length_bytes ?? '')}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${hitBadge}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${finding}</td>
     `;

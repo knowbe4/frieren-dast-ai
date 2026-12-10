@@ -1,7 +1,10 @@
 // ── state ──────────────────────────────────────────────────────────────
-const entries = {};
+// entries/hosts are keyed by strings the target or an imported file controls
+// (entry ids, host names such as "__proto__" or "constructor"), so they have no
+// prototype: every key is an ordinary own property.
+const entries = Object.create(null);
 const order   = [];
-const hosts   = {};
+const hosts   = Object.create(null);
 let seq       = 0;
 let selId     = null;
 let selHost   = null;
@@ -817,7 +820,7 @@ function selectHost(host) {
 }
 
 // ── proxy request table ────────────────────────────────────────────────
-const _SRC_TAG = {
+const _SRC_TAG = Object.assign(Object.create(null), {
   proxy:          '<span class="src-tag src-proxy"    title="Manual browser via proxy">proxy</span>',
   browse:         '<span class="src-tag src-browse"   title="Headless browse session">browse</span>',
   crawler:        '<span class="src-tag src-crawler"  title="SPA crawler">crawl</span>',
@@ -827,11 +830,25 @@ const _SRC_TAG = {
   imported:       '<span class="src-tag src-imported" title="Imported finding replay">import</span>',
   replay:         '<span class="src-tag src-proxy"    title="Operator replay through the proxy (mini-Repeater)">replay</span>',
   'out-of-scope': '<span class="src-tag src-oos"      title="Outside configured scope">oos</span>',
-};
+});
+
+// Entry fields can come from an imported session file (untrusted JSON), so the
+// status class and the duration are derived from real numbers only; the cell
+// text itself always goes through esc().
+function _entryStatusClass(status) {
+  const n = Number(status);
+  return Number.isInteger(n) && n > 0 ? 's' + String(n)[0] : '';
+}
+
+function _entryMs(e) {
+  return typeof e.duration_ms === 'number' && Number.isFinite(e.duration_ms) ? e.duration_ms : null;
+}
 
 function renderRow(entry, isNew) {
   let tr = document.getElementById('row-' + entry.id);
-  const sc  = entry.status ? 's' + String(entry.status)[0] : '';
+  const sc  = _entryStatusClass(entry.status);
+  const ms  = _entryMs(entry);
+  const probePayload = entry.probe_payload == null ? '' : String(entry.probe_payload);
   const rc  = entry.scan_result === 'vulnerable' ? 'r-v'
             : entry.scan_result === 'safe'       ? 'r-s'
             : entry.queued_for_scan              ? 'r-q'
@@ -880,15 +897,15 @@ function renderRow(entry, isNew) {
   tr.innerHTML = `
     <td class="c0"><input type="checkbox" class="rchk" data-id="${esc(entry.id)}"
       onclick="event.stopPropagation();updateSelBtn()"></td>
-    <td class="c1">${entry._seq ?? ''}</td>
+    <td class="c1">${esc(entry._seq ?? '')}</td>
     <td class="csrc">${srcTag}</td>
     <td class="cm ${esc(entry.method)}">${esc(entry.method)}</td>
-    <td class="cs ${sc}">${entry.status || ''}</td>
+    <td class="cs ${sc}">${esc(entry.status || '')}</td>
     <td class="ch" title="${esc(entry.host)}">${esc(entry.host)}</td>
     <td class="cp" title="${esc(pathWithQuery(entry))}">${esc(pathWithQuery(entry))}${scanBdg}</td>
     <td class="cb">${bodyCell}</td>
-    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${entry.probe_payload ? `<span title="${esc(_isProbe ? _probeTip : entry.probe_payload)}">${esc(entry.probe_payload.slice(0,40))}${entry.probe_payload.length > 40 ? '…' : ''}</span>` : ''}</td>
-    <td class="cz" style="${entry.duration_ms > 2000 ? 'color:var(--red)' : entry.duration_ms > 500 ? 'color:var(--yellow)' : ''}">${entry.duration_ms != null ? entry.duration_ms.toFixed(0) : ''}</td>`;
+    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
+    <td class="cz" style="${ms > 2000 ? 'color:var(--red)' : ms > 500 ? 'color:var(--yellow)' : ''}">${ms != null ? ms.toFixed(0) : ''}</td>`;
   applyColOrderToRow(tr);  // keep cell order in sync with the (persisted) header order
   applyFilterRow(tr, entry);
   if (selId === entry.id) tr.classList.add('on');
@@ -992,7 +1009,7 @@ async function runArchiveSearch() {
     if (!r.ok) { list.innerHTML = `<div style="padding:8px;color:var(--txt2)">${esc(data.error || 'archive unavailable')}</div>`; return; }
     const st = data.stats || {};
     if (stats) stats.textContent = `${data.results.length} hit(s) · dropped ${st.dropped || 0}`;
-    list.innerHTML = data.results.map(h => `<div class="archive-hit" data-id="${h.archive_id}"
+    list.innerHTML = data.results.map(h => `<div class="archive-hit" data-id="${esc(h.archive_id)}"
         style="padding:3px 8px;cursor:pointer;border-bottom:1px solid var(--bdr);font-family:monospace"
         onclick="showArchiveEntry(${Number(h.archive_id)})">
         <span style="color:var(--txt3)">${esc(h.run_id)}</span>
@@ -1146,7 +1163,8 @@ function renderSmContents(host) {
     const e = entries[id];
     if (!e) continue;
     if (!showOos && e.source === 'out-of-scope') continue;
-    const sc = e.status ? 's' + String(e.status)[0] : '';
+    const sc = _entryStatusClass(e.status);
+    const ms = _entryMs(e);
     let tr = document.getElementById('smrow-' + id);
     if (!tr) {
       tr = document.createElement('tr');
@@ -1158,8 +1176,8 @@ function renderSmContents(host) {
     tr.innerHTML = `
       <td class="cm ${esc(e.method)}">${esc(e.method)}</td>
       <td title="${esc(e.path)}">${esc(e.path)}</td>
-      <td class="cs ${sc}">${e.status || ''}</td>
-      <td class="cz">${e.duration_ms != null ? e.duration_ms.toFixed(0) : ''}</td>`;
+      <td class="cs ${sc}">${esc(e.status || '')}</td>
+      <td class="cz">${ms != null ? ms.toFixed(0) : ''}</td>`;
   }
   // Reorder the DOM rows (appendChild moves existing nodes, so listeners and
   // selection state are preserved). With no active sort we fall back to the

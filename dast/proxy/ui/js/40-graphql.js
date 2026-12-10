@@ -121,7 +121,7 @@ function _gqlHeadersToText(headers) {
 }
 
 function _gqlHeadersFromText(text) {
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of (text || '').split('\n')) {
     const idx = line.indexOf(':');
     if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
@@ -342,7 +342,7 @@ async function gqlFuzzStart() {
   if (!url) { showToast('Enter a target URL first', true); return; }
 
   const headersRaw = document.getElementById('gql-fuzz-headers').value;
-  const headers = {};
+  const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
   for (const line of headersRaw.split('\n')) {
     const idx = line.indexOf(':');
     if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
@@ -426,16 +426,16 @@ function _gqlFuzzRenderResults(results) {
   for (const r of results) {
     const tr = document.createElement('tr');
     if (r.hit) tr.style.cssText = 'background:rgba(255,140,0,.12)';
-    const payload = String(r.payload || '').slice(0, 80).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const payload = esc(String(r.payload ?? '').slice(0, 80));  // attribute-safe: quotes escaped too
     const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
     const errBadge = r.errors_present ? '<span style="color:var(--yellow)">yes</span>' : '';
     tr.innerHTML = `
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.n}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.n)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.variable)}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr);max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${payload}">${payload}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.status_code ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.duration_ms ?? ''}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${r.length_bytes ?? ''}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.status_code ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.duration_ms ?? '')}</td>
+      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.length_bytes ?? '')}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${errBadge}</td>
       <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${hitBadge}</td>
     `;

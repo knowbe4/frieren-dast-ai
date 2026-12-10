@@ -130,8 +130,8 @@ function _renderIssuesPage() {
   }
   if (pager) pager.style.display = 'none';
 
-  // Group by severity
-  const groups = {};
+  // Group by severity (a finding's own string, so "__proto__"/"constructor" must not hit Object.prototype)
+  const groups = Object.create(null);
   list.forEach(({ host, f }, idx) => {
     const sev = (f.severity || 'info').toLowerCase();
     if (!groups[sev]) groups[sev] = [];
@@ -234,9 +234,10 @@ function _buildIssueCard(host, f, globalIdx) {
     const lbl = _VBY_LABEL[v] || v;
     const cls = _VBY_CLASS[v] || 'vbdg-pattern';
     const tip = (v === 'ai' && f.validated_at)
-      ? 'AI validated ' + f.validated_at.replace('T', ' ').slice(0, 16)
+      ? 'AI validated ' + String(f.validated_at).replace('T', ' ').slice(0, 16)
       : 'Detection method: ' + lbl;
-    return `<span class="vbdg ${cls}" title="${tip}">${lbl}</span>`;
+    // v and validated_at come from the finding (an imported session file can set them).
+    return `<span class="vbdg ${esc(cls)}" title="${esc(tip)}">${esc(lbl)}</span>`;
   }).join('');
   // 5-B-5: POE proof level + retest verdict badges (server computes `poe` on
   // every /api/findings row; retest_state arrives after a retest runs).
@@ -247,7 +248,7 @@ function _buildIssueCard(host, f, globalIdx) {
   const _rtLabel = { still_reproducible: 'Still-reproducible', fixed: 'Fixed (retest)', cannot_confirm: 'Cannot-confirm' };
   const retestBadge = (_rt && _rt.verdict)
     ? `<span class="vbdg ${_rt.verdict === 'fixed' ? 'vbdg-dismissed' : (_rt.verdict === 'still_reproducible' ? 'vbdg-oob_callback' : 'vbdg-pattern')}"
-        title="Retest ${esc(_rt.at || '')}: proof request replayed — ${esc(_rt.verdict)}${_rt.status ? ' (HTTP ' + _rt.status + ')' : ''}">${_rtLabel[_rt.verdict] || esc(_rt.verdict)}</span>`
+        title="Retest ${esc(_rt.at || '')}: proof request replayed — ${esc(_rt.verdict)}${_rt.status ? ' (HTTP ' + esc(_rt.status) + ')' : ''}">${_rtLabel[_rt.verdict] || esc(_rt.verdict)}</span>`
     : '';
   const importStatus = f.import_status;
   const _importTip = esc(f.reasoning || '');

@@ -460,16 +460,20 @@ function switchProxySub(sub) {
   const isHistory   = sub === 'history';
   const isIntercept = sub === 'intercept';
   const isSitemap   = sub === 'sitemap';
+  const isWebsockets = sub === 'websockets';
   const setDisp = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? 'flex' : 'none'; };
   const setOn   = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', on); };
   setDisp('proxy-history', isHistory);
   setDisp('proxy-intercept', isIntercept);
   setDisp('proxy-sitemap', isSitemap);
+  setDisp('proxy-websockets', isWebsockets);
   setOn('st-history', isHistory);
   setOn('st-intercept', isIntercept);
   setOn('st-sitemap', isSitemap);
+  setOn('st-websockets', isWebsockets);
   if (isIntercept) { interceptLoadStatus(); }
   if (isSitemap) renderSmHostList();
+  if (isWebsockets && typeof wsLoadConnections === 'function') wsLoadConnections();
 }
 
 // Settings tab sub-navigation: "AI & Models" (the relocated #ai-sub-settings) and

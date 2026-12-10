@@ -174,6 +174,7 @@
         Intercept<span id="intercept-badge"></span>
       </div>
       <div class="stab"    id="st-sitemap"   onclick="switchProxySub('sitemap')">Site map</div>
+      <div class="stab"    id="st-websockets" onclick="switchProxySub('websockets')">WebSockets</div>
       <div class="sp"></div>
       <button id="intercept-toggle-btn" class="intercept-btn" onclick="interceptToggle()"
               title="Pause matching requests for manual review">Intercept</button>
@@ -364,6 +365,45 @@
       </div>
     </div>
 
+    <!-- WebSockets: captured WS connections (relayed by the proxy) + replay/tamper -->
+    <div id="proxy-websockets" style="display:none;flex:1;overflow:hidden;">
+      <div class="hosts-col" id="ws-conn-col" style="width:280px">
+        <div class="hosts-hdr" style="display:flex;align-items:center;gap:6px">
+          <span style="flex:1">Connections</span>
+          <button class="tbtn" style="font-size:10px;padding:1px 6px" onclick="wsLoadConnections()" title="Refresh">Refresh</button>
+          <button class="tbtn" style="font-size:10px;padding:1px 6px" onclick="wsClearConnections()" title="Clear captured WebSocket traffic">Clear</button>
+        </div>
+        <div class="hosts-list" id="ws-conn-list" style="overflow:auto;flex:1">
+          <div class="empty">No WebSocket traffic captured yet.</div>
+        </div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:0">
+        <div id="ws-conn-meta" style="padding:6px 10px;border-bottom:1px solid var(--bdr);font-size:11px;color:var(--txt2)"></div>
+        <div style="flex:1;overflow:auto">
+          <table style="width:100%">
+            <thead><tr><th style="width:44px">#</th><th style="width:54px">Dir</th><th style="width:60px">Type</th><th style="width:70px">Length</th><th>Data</th></tr></thead>
+            <tbody id="ws-msg-tbody"></tbody>
+          </table>
+        </div>
+        <div style="height:42%;min-height:140px;display:flex;flex-direction:column;border-top:1px solid var(--bdr);overflow:hidden">
+          <div style="display:flex;align-items:center;gap:8px;padding:5px 10px;background:var(--bg2);font-size:11px;flex-shrink:0">
+            <strong>Replay / tamper</strong>
+            <label style="display:flex;align-items:center;gap:4px;color:var(--txt2)"
+                   title="Re-send the client messages captured before the selected one first (setup / auth / join exchange)">
+              <input type="checkbox" id="ws-replay-preamble" checked style="accent-color:var(--acc)"> include earlier client messages
+            </label>
+            <div class="sp" style="flex:1"></div>
+            <button class="tbtn" id="ws-replay-btn" onclick="wsReplay()" disabled>Send</button>
+          </div>
+          <div style="flex:1;display:flex;overflow:hidden">
+            <textarea id="ws-replay-input" class="code-area" spellcheck="false" aria-label="WebSocket message to send"
+                      style="flex:1;resize:none;border:0;border-right:1px solid var(--bdr);padding:8px;background:var(--bg);color:var(--txt);font-size:11px"
+                      placeholder="Select a client message to edit and replay it on a fresh socket"></textarea>
+            <pre id="ws-replay-output" class="detail-body" style="flex:1;margin:0;padding:8px;overflow:auto;font-size:11px;white-space:pre-wrap"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
 
   </div><!-- /panel-proxy -->
 
@@ -2370,6 +2410,7 @@
 <script src="/ui/js/70-logs-scan-plugins-crawl.js"></script>
 <script src="/ui/js/75-subtabs-ai-panel.js"></script>
 <script src="/ui/js/76-extras-decoder-jwt.js"></script>
+<script src="/ui/js/77-proxy-websockets.js"></script>
 <script src="/ui/js/80-setup-status-sessions.js"></script>
 <script src="/ui/js/85-overview-scanconfig-provider.js"></script>
 <script src="/ui/js/90-interactions.js"></script>

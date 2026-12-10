@@ -124,9 +124,16 @@ class WsConnection:
 
 
 def encode_payload(opcode: str, payload: bytes) -> str:
-    """Text messages are stored decoded; binary and close payloads as base64."""
+    """Text messages are stored decoded, close frames as "<code> <reason>",
+    binary payloads as base64."""
     if opcode == "text":
         return payload.decode("utf-8", errors="replace")
+    if opcode == "close":
+        if len(payload) < 2:
+            return ""
+        code = int.from_bytes(payload[:2], "big")
+        reason = payload[2:].decode("utf-8", errors="replace")
+        return f"{code} {reason}".strip()
     return base64.b64encode(payload).decode("ascii")
 
 

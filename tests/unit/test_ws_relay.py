@@ -323,3 +323,11 @@ async def test_wss_through_tls_mitm_round_trip(tmp_path, monkeypatch) -> None:
             assert any(m.direction == "client" and m.data == "ping-1" for m in conn.messages)
         finally:
             await proxy.stop()
+
+
+def test_close_frames_are_stored_as_code_and_reason() -> None:
+    capture = WebSocketCaptureStore()
+    conn = capture.open_connection("http://a.test/ws", {})
+    message = capture.add_message(conn, "server", "close", (1008).to_bytes(2, "big") + b"policy")
+    assert message.data == "1008 policy"
+    assert capture.add_message(conn, "client", "close", b"").data == ""

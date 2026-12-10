@@ -51,3 +51,13 @@ def test_bench_reports_poe_and_flags_shortfall() -> None:
 def test_best_level_across_duplicate_findings_counts() -> None:
     report = _bench(SPEC, [_f("/a", "cmdi", proof_level=2), _f("/a", "cmdi", proof_level=4)])
     assert report.endpoints[0].poe_shortfalls == set()
+
+
+def test_flattened_findings_carry_the_declared_level() -> None:
+    """/api/findings rows drop proof_level; their server-side ``poe`` must
+    still honour it (the bench reads that field)."""
+    from dast.tools.findings_tools import flatten_findings
+    rows = flatten_findings([{"id": "e1", "url": "http://h/x", "host": "h", "path": "/x",
+                              "findings": [{"title": "cmdi", "attack_type": "cmdi",
+                                            "confirmed": True, "proof_level": 4}]}])
+    assert rows[0]["poe"] == 4

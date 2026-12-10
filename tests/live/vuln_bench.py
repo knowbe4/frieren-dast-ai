@@ -417,7 +417,12 @@ class ProxyBench:
             elif f.get("confirmed"):
                 confirmed_by_path.setdefault(path, set()).add(attack)
                 best = self.poe_by_path.setdefault(path, {})
-                best[attack] = max(best.get(attack, 0), derive_poe(f))
+                # The flattened row drops proof_level/extracted_data; the server
+                # computed ``poe`` on the full finding — prefer it.
+                poe = f.get("poe")
+                if not isinstance(poe, int) or isinstance(poe, bool):
+                    poe = derive_poe(f)
+                best[attack] = max(best.get(attack, 0), poe)
         return confirmed_by_path, review_by_path
 
     def _collect_confirmed(self) -> Dict[str, Set[str]]:

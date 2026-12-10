@@ -27,6 +27,7 @@ logger = get_logger(__name__)
 
 _MAX_JOBS = 20
 _MAX_SOURCES = 10
+_MAX_HYPOTHESIS_PATH_LEN = 2048
 
 
 class AnalyzeRequest(BaseModel):
@@ -250,6 +251,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         notes            = str(body.get("notes", "")).strip()
         suggested_payload = str(body.get("suggested_payload", "")).strip()
         analysis_id      = str(body.get("analysis_id", "")).strip()
+
+        # Route paths are short; the cap also bounds the template regexes below
+        # (r'\{([^}]+)\}' is quadratic on a long run of unclosed braces).
+        if len(path) > _MAX_HYPOTHESIS_PATH_LEN:
+            return JSONResponse({"error": "path too long (max 2048 characters)"}, status_code=400)
 
         # Strip method prefix that the LLM sometimes includes in the path
         # e.g. "GET /Account/SignIn/AzureAD" → "/Account/SignIn/AzureAD"

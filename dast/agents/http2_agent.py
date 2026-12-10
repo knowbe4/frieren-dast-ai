@@ -65,6 +65,9 @@ def _alpn_supports_h2(host: str, port: int) -> Optional[bool]:
     """One TLS handshake advertising h2 — True/False; None on failure
     (plain-http targets never negotiate ALPN → None, not a finding)."""
     ssl_ctx = ssl.create_default_context()
+    # Already the default on Python 3.10+; explicit because HTTP/2 over TLS
+    # requires TLS 1.2+ (RFC 9113 section 9.2), so nothing below it can say h2.
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
     ssl_ctx.set_alpn_protocols([_H2_ALPN, "http/1.1"])
@@ -129,6 +132,7 @@ async def _read_h2_exchange(host: str, port: int, use_tls: bool,
     ssl_ctx = None
     if use_tls:
         ssl_ctx = ssl.create_default_context()
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # as above: h2 needs TLS 1.2+
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
         ssl_ctx.set_alpn_protocols([_H2_ALPN])

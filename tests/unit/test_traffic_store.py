@@ -32,6 +32,43 @@ def test_file_is_private(ts) -> None:
     assert stat.S_IMODE(ts.path.stat().st_mode) == 0o600
 
 
+def test_db_is_0600_before_sqlite_opens_it(tmp_path, monkeypatch) -> None:
+    import os
+
+    records = []        # db-file mode as each _connect() is entered
+    sibling_modes = []  # modes of -wal/-shm siblings seen after each connect
+    orig_connect = TrafficStore._connect
+
+    def spy(self):
+        try:
+            records.append(stat.S_IMODE(os.stat(self.path).st_mode))
+        except FileNotFoundError:
+            records.append("missing")
+        conn = orig_connect(self)
+        # The -wal/-shm siblings appear on the first write, not on the journal_mode
+        # pragma; force one so their mode is observable while the conn is open.
+        conn.execute("CREATE TABLE IF NOT EXISTS _mode_probe(x)")
+        conn.commit()
+        for suffix in ("-wal", "-shm"):
+            sib = self.path.with_name(self.path.name + suffix)
+            if sib.exists():
+                sibling_modes.append(stat.S_IMODE(sib.stat().st_mode))
+        return conn
+
+    monkeypatch.setattr(TrafficStore, "_connect", spy)
+    old = os.umask(0o022)
+    try:
+        store = TrafficStore(tmp_path / "t.db", start_writer=False)
+    finally:
+        os.umask(old)
+    store.close()
+
+    # The db file is already 0600 by the time SQLite first opens it, so the
+    # -wal/-shm siblings SQLite creates inherit 0600 (not the umask default).
+    assert records[0] == 0o600
+    assert sibling_modes and all(m == 0o600 for m in sibling_modes)
+
+
 def test_search_body_headers_and_url(ts) -> None:
     ts.archive(_entry(1, resp=b'{"token":"zq7SECRETzq7"}'))
     ts.archive(_entry(2, url="http://app.test/admin/panel", headers={"x-api-key": "K3Y9"}))

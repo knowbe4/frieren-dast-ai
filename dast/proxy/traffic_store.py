@@ -121,6 +121,18 @@ class TrafficStore:
         self._read_lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.path.exists()
+        if fresh:
+            # Create the file 0600 BEFORE SQLite touches it: SQLite gives the
+            # -wal/-shm siblings the database file's mode at the moment it
+            # creates them, so a chmod after connect() left those (which hold
+            # the same cookies/bodies) at the umask default. fchmod (not the
+            # O_CREAT mode, which umask masks) so an unusual umask cannot leave
+            # the file 0400.
+            fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         conn = self._connect()
         if fresh:
             os.chmod(self.path, 0o600)

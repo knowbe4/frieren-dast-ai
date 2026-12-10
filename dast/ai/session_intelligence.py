@@ -29,7 +29,7 @@ from contextlib import nullcontext
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 
 # Minimum number of DISTINCT paths on which an attack type must produce no signal
@@ -171,6 +171,14 @@ class HostIntel:
     )
     suppressed_retests: Dict[str, int] = field(default_factory=dict)
 
+    # Param names (lowercased) each attack type was tested against without a
+    # signal. Suppression is PARAM-SCOPED: a consistently-ineffective type is
+    # still tested on an endpoint offering a param it never saw on this host
+    # (DVWA: cmdi failing on `id`/`name` must not veto it on /exec/'s `ip`).
+    ineffective_params: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
     # The owning SessionIntelligence lock (set by SessionIntelligence.get) —
     # readers that run outside it (planner/mutator hints) acquire it.
     _shared_lock: Optional[threading.Lock] = field(default=None, repr=False, compare=False)
@@ -310,6 +318,7 @@ class HostIntel:
         self.effective_attack_types.add(attack_type)
         self.ineffective_attack_types.discard(attack_type)
         self.ineffective_paths.pop(attack_type, None)
+        self.ineffective_params.pop(attack_type, None)
         self.suppressed_skip_paths.pop(attack_type, None)
         self.suppressed_retests.pop(attack_type, None)
         self.ts = time.time()
@@ -322,6 +331,7 @@ class HostIntel:
         operation: str = "",
         structural_error: Optional[str] = None,
         waf_signal: Optional[Tuple[str, str]] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         if structural_error:
             self.structural_errors[(path, operation)].append(structural_error)
@@ -334,7 +344,19 @@ class HostIntel:
             self.ineffective_attack_types.add(attack_type)
             if path:
                 self.ineffective_paths[attack_type].add(path)
+            for name in params or ():
+                if name:
+                    self.ineffective_params[attack_type].add(str(name).lower())
         self.ts = time.time()
+
+    def has_untested_params(self, attack_type: str, param_names: Iterable[str]) -> bool:
+        """True when ``param_names`` includes one ``attack_type`` was never
+        tested against on this host — suppression must not apply then."""
+        with self._shared_lock or nullcontext():
+            tested = set(self.ineffective_params.get(attack_type, ()))
+        if not tested:
+            return False  # misses recorded without param info: host-wide, as before
+        return any(str(n).lower() not in tested for n in param_names if n)
 
     def consistently_ineffective_types(self) -> Set[str]:
         """
@@ -651,11 +673,13 @@ class SessionIntelligence:
         auth_headers: Optional[Dict[str, str]] = None,
         rate_limited: bool = False,
         bypass_payload: Optional[str] = None,
+        params: Optional[Iterable[str]] = None,
     ) -> None:
         intel = self.get(host)
         with self._lock:
             intel.record_scan_result(
-                attack_type, found, path, operation, structural_error, waf_signal
+                attack_type, found, path, operation, structural_error, waf_signal,
+                params=params,
             )
             if found and confirmed_param:
                 intel.record_confirmed_vuln(path, confirmed_param, attack_type)

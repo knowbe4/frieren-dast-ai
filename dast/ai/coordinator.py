@@ -1178,6 +1178,14 @@ def _select_attack_types_for_params(
     _path = _up(target.url).path or "/"
     for at in sorted(candidate_types):
         if at in ineffective and at not in effective:
+            # Param-scoped: a param this type never saw on the host is a new
+            # test, not a repeat of the failures that suppressed it.
+            _untested = getattr(host_intel, "has_untested_params", None)
+            if callable(_untested) and _untested(
+                    at, [p.get("name", "") for p in (target.params or [])
+                         if p.get("location") not in ("header", "cookie")]):
+                result.append(at)
+                continue
             # Consistently failed, no new signal — skip, unless the periodic
             # re-test is due (a suppressed type can never clear itself otherwise).
             if callable(_retest) and _retest(at, _path):
@@ -2072,6 +2080,7 @@ class Coordinator:
                                 found=False,
                                 operation=_operation,
                                 auth_headers=target.headers,
+                                params=[p.get("name", "") for p in (target.params or [])],
                             )
 
                     # Collect observations the agent recorded during its run

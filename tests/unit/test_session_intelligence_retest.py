@@ -94,3 +94,40 @@ class TestSelectorReTest:
         intel = HostIntel(host="app.test")
         assert "sqli" in _select_attack_types_for_params(_target("/item"), intel)
         assert intel.suppressed_skip_paths.get("sqli") is None
+
+
+class TestParamScopedSuppression:
+    """A type suppressed after failing on `id`/`name` is still tested on an
+    endpoint offering a param it never saw (DVWA /exec/ `ip`, /fi/ `page`)."""
+
+    def _intel(self) -> HostIntel:
+        intel = HostIntel(host="app.test")
+        intel.record_scan_result("cmdi", found=False, path="/sqli/", params=["id", "Submit"])
+        intel.record_scan_result("cmdi", found=False, path="/xss_r/", params=["name"])
+        assert "cmdi" in intel.consistently_ineffective_types()
+        return intel
+
+    def _target(self, url, *names):
+        return CheckTarget(method="GET", url=url, headers={}, body=None,
+                           params=[{"name": n, "location": "query", "value": "x"} for n in names])
+
+    def test_new_param_is_tested(self) -> None:
+        intel = self._intel()
+        assert intel.has_untested_params("cmdi", ["ip", "Submit"])
+        assert "cmdi" in _select_attack_types_for_params(
+            self._target("https://app.test/exec/", "ip"), intel)
+
+    def test_same_params_stay_suppressed(self) -> None:
+        intel = self._intel()
+        assert not intel.has_untested_params("cmdi", ["ID", "submit"])
+        assert "cmdi" not in _select_attack_types_for_params(
+            self._target("https://app.test/sqli2/", "id"), intel)
+
+    def test_legacy_misses_without_params_stay_host_wide(self) -> None:
+        intel = _suppressed("cmdi")
+        assert not intel.has_untested_params("cmdi", ["brand_new"])
+
+    def test_confirmation_clears_param_record(self) -> None:
+        intel = self._intel()
+        intel.record_confirmed_vuln("/exec/", "ip", "cmdi")
+        assert "cmdi" not in intel.ineffective_params

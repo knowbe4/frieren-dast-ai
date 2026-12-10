@@ -25,6 +25,7 @@
     "productName": "Frieren DAST-AI",
     "files": [
       "main.js",
+      "navigation-policy.js",
       "loading.html",
       "build/icon.png"
     ],

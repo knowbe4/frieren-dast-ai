@@ -13,6 +13,7 @@ const { spawn } = require("child_process");
 const net = require("net");
 const path = require("path");
 const fs = require("fs");
+const { classifyNavigation } = require("./navigation-policy");
 
 // Set the app name before anything else reads it. In dev (`npm start`) the
 // process runs inside Electron.app, so without this the macOS application menu
@@ -243,13 +244,7 @@ function createWindow() {
   });
 
   // Open external links (docs, target apps) in the system browser, not in-app.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(DASHBOARD_URL)) {
-      shell.openExternal(url);
-      return { action: "deny" };
-    }
-    return { action: "allow" };
-  });
+  applyNavigationPolicy(mainWindow.webContents);
 
   mainWindow.on("close", (event) => {
     // A programmatic quit (tray "Quit", app.quit(), or the e2e harness) has
@@ -279,6 +274,41 @@ function createWindow() {
   });
 }
 
+// One rule for every way the page can leave the dashboard (see
+// navigation-policy.js): same-origin stays in-app, http(s) elsewhere goes to the
+// system browser, any other scheme is dropped. Applied to every webContents so
+// windows the dashboard opens follow it too; the WeakSet keeps it to one set of
+// listeners per webContents.
+const navigationPolicyApplied = new WeakSet();
+
+function applyNavigationPolicy(contents) {
+  if (navigationPolicyApplied.has(contents)) return;
+  navigationPolicyApplied.add(contents);
+
+  // window.open / target=_blank links.
+  contents.setWindowOpenHandler(({ url }) => {
+    const verdict = classifyNavigation(url, DASHBOARD_URL);
+    if (verdict === "external") shell.openExternal(url);
+    return { action: verdict === "dashboard" ? "allow" : "deny" };
+  });
+
+  // A link click or location change in the window itself.
+  contents.on("will-navigate", (event) => {
+    const verdict = classifyNavigation(event.url, DASHBOARD_URL);
+    if (verdict === "dashboard") return;
+    event.preventDefault();
+    if (verdict === "external") shell.openExternal(event.url);
+  });
+
+  // A server redirect away from the dashboard is not followed and not handed to
+  // the OS either: the operator did not ask for that URL.
+  contents.on("will-redirect", (event) => {
+    if (classifyNavigation(event.url, DASHBOARD_URL) !== "dashboard") event.preventDefault();
+  });
+}
+
+app.on("web-contents-created", (_event, contents) => applyNavigationPolicy(contents));
+
 function loadDashboard() {
   if (mainWindow) {
     mainWindow.loadURL(DASHBOARD_URL);
@@ -296,7 +326,7 @@ function loadDashboard() {
 function reloadDashboard() {
   if (!mainWindow || !backendReady) return;
   const currentUrl = mainWindow.webContents.getURL();
-  if (currentUrl.startsWith(DASHBOARD_URL)) {
+  if (classifyNavigation(currentUrl, DASHBOARD_URL) === "dashboard") {
     mainWindow.webContents.reload();
   } else {
     mainWindow.loadURL(DASHBOARD_URL);

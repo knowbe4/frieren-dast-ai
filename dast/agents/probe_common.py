@@ -40,6 +40,8 @@ from dast.scanners.active_checks import (
     _send as _default_send,
 )
 
+from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+
 if TYPE_CHECKING:
     import httpx
     from dast.scanners.active_checks import CheckTarget
@@ -137,6 +139,9 @@ async def send_probe(
     ``timeout`` is forwarded when given (sqli/cmdi time probes), ``payload`` only
     when ``forward_payload=True`` (cmdi's x-dast-payload history tagging)."""
     transport = send if send is not None else _default_send
+    is_cookie = param.get("location") == "cookie"
+    if is_cookie and is_control_cookie(target.url, param.get("name", "")):
+        return None  # The app resets this cookie — probing it tests nothing
     request = build_probe_request(target, param, payload,
                                   locations=locations, query_fallback=query_fallback)
     if request is None:
@@ -147,7 +152,10 @@ async def send_probe(
         kwargs["timeout"] = timeout
     if forward_payload:
         kwargs["payload"] = payload
-    return await transport(client, target.method, url, headers, body, **kwargs)
+    resp = await transport(client, target.method, url, headers, body, **kwargs)
+    if is_cookie:
+        observe_cookie_probe(target.url, param.get("name", ""), payload, resp)
+    return resp
 
 
 async def timed_probe_ms(

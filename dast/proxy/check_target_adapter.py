@@ -114,6 +114,8 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
     like any other entrypoint. Structural/auth headers and session cookies are
     skipped (fuzzing them corrupts the request or ends the session).
     """
+    from dast.scanners.control_cookies import is_control_cookie
+
     extra_params: list = []
 
     header_count = 0
@@ -146,6 +148,8 @@ def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
             cookie_name = cookie_name.strip()
             if not cookie_name or cookie_name.lower() in _SESSION_COOKIE_NAMES:
                 continue
+            if is_control_cookie(entry.url, cookie_name):
+                continue  # The app resets any fuzzed value
             extra_params.append({"name": cookie_name, "location": "cookie", "value": cookie_value})
             cookie_count += 1
 

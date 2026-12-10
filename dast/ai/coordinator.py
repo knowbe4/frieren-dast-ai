@@ -674,8 +674,13 @@ async def _send_canary_payload(
         headers = _inject_header(target.headers or {}, param["name"], payload)
         return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
     if loc == "cookie":
+        from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+        if is_control_cookie(target.url, param["name"]):
+            return None
         headers = _inject_cookie(target.headers or {}, param["name"], payload)
-        return await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+        resp = await _send(client, target.method, target.url, headers, target.body, timeout=timeout)
+        observe_cookie_probe(target.url, param["name"], payload, resp)
+        return resp
     if loc.startswith("multipart_") and getattr(target, "raw_body", None) is not None:
         # The adapter records the kind in ``location`` and the part name in
         # ``name``; ``_inject_multipart`` wants the combined

@@ -1675,8 +1675,13 @@ async def _inject_and_send(
         headers = _inject_header(target.headers, param["name"], value)
         return await _send(client, target.method, target.url, headers, target.body)
     if location == "cookie":
+        from dast.scanners.control_cookies import is_control_cookie, observe_cookie_probe
+        if is_control_cookie(target.url, param["name"]):
+            return None
         headers = _inject_cookie(target.headers, param["name"], value)
-        return await _send(client, target.method, target.url, headers, target.body)
+        resp = await _send(client, target.method, target.url, headers, target.body)
+        observe_cookie_probe(target.url, param["name"], value, resp)
+        return resp
     return None
 
 

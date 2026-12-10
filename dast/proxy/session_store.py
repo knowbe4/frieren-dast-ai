@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from dast.proxy.service_graph import ServiceGraph
+from dast.proxy.ws_capture import WebSocketCaptureStore
 from dast.discovery.engine import DiscoveryEngine
 # Re-exported for backward compatibility: raw HTTP evidence formatting now lives
 # in dast.proxy.http_format. Existing callers still import these names from here.
@@ -348,6 +349,9 @@ class SessionStore:
 
         # service graph — auto-detects multi-host application boundaries
         self.service_graph = ServiceGraph()
+        # Bounded per-connection capture of relayed WebSocket messages
+        # (dast/proxy/ws_relay.py); in-memory only, reset by clear().
+        self.ws_capture = WebSocketCaptureStore()
         # discovery engine — enriches CheckTarget with tech stack, JS endpoints, call chains
         self.discovery_engine = DiscoveryEngine()
         # Session-wide scan intelligence — accumulated across all endpoints/hosts.
@@ -1179,6 +1183,7 @@ class SessionStore:
             # those findings could never be reported again in this session.
             self.passive_fired_hosts = {}
             self.passive_fired_endpoints = {}
+        self.ws_capture.clear()
         # Give previously-unreachable hosts a fresh chance after a clear —
         # the network may have changed (VPN up, DNS propagated).
         try:

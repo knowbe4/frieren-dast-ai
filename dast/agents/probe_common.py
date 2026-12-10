@@ -304,5 +304,7 @@ async def oob_confirm(
     poll), so concurrent agents cannot attribute each other's callbacks."""
     if collaborator is None:
         return False
-    await asyncio.sleep(settle_seconds)
+    from dast.scanners import collaborator as collab_api
+    await asyncio.sleep(collab_api.settle_seconds(collaborator, settle_seconds))
+    await collab_api.sync(collaborator)
     return bool(collaborator.was_hit(token))

@@ -24,6 +24,7 @@ deserialization SINKS honestly and SAFELY:
 
 from __future__ import annotations
 
+import asyncio
 import re
 import struct
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING, List, Optional
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send
+from dast.scanners import collaborator as collab_api
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -157,14 +159,21 @@ class DeserializationAgent(VulnAgent):
                 token = collaborator.issue_token()
                 collab_host = getattr(collaborator, "host", "") or \
                     getattr(collaborator, "collab_host", "")
-                collab_port = getattr(collaborator, "port", 0) or 0
-                collab_url = f"http://{collab_host}:{collab_port}/{token}" if collab_host else ""
+                # interactsh: http://<token>.<cid><nonce>.<domain>/<token> — URLDNS
+                # only RESOLVES the host, so the per-token label is what makes the
+                # (DNS-only) callback attributable. Local: http://host:port/token.
+                collab_url = collab_api.callback_url(collaborator, token) if collab_host else ""
                 spliced = _splice_urldns(data, collab_url) if collab_url else None
                 if spliced:
                     resp = await _send(client, target.method, target.url,
                                        {**target.headers, "content-type":
                                         "application/x-java-serialized-object"},
                                        spliced, payload="urldns-oob")
+                    if resp is not None and not collaborator.was_hit(token):
+                        settle = collab_api.settle_seconds(collaborator, 0.0)
+                        if settle > 0:
+                            await asyncio.sleep(settle)
+                        await collab_api.sync(collaborator)
                     if resp is not None and collaborator.was_hit(token):
                         raw_req, raw_resp = _fmt_http_pair(resp)
                         log_event("agent", "finding",

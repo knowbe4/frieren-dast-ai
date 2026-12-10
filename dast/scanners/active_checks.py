@@ -1755,7 +1755,7 @@ async def run_active_checks(
     unavailable.
     """
     import dast.agents  # noqa: F401 — triggers all Coordinator.register() calls
-    from dast.scanners.collaborator import CollaboratorService
+    from dast.scanners.oob_backend import open_collaborator
     from dast.ai.coordinator import Coordinator, ScanOutcome
 
     # Skip the entire pipeline (canary probes, LLM planner, agents) if this host
@@ -1784,7 +1784,9 @@ async def run_active_checks(
                 await seed_taint_markers(target, client, taint_store)
             except Exception as exc:
                 logger.warning("Taint seeding failed", url=target.url, error=str(exc))
-        async with CollaboratorService() as collaborator:
+        # Local listener by default; the opt-in interactsh backend (5c) when the
+        # operator selected it in scan config (see dast/scanners/oob_backend.py).
+        async with open_collaborator() as collaborator:
             return await Coordinator.run(
                 target, client, collaborator,
                 model_id=model_id,

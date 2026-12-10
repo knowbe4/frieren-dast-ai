@@ -16,6 +16,7 @@ from dast.agents.block_detector import detect_block
 from dast.agents.payload_filter import get_filtered_payloads
 from dast.payloads.loader import get_payloads, get_value
 from dast.scanners.active_checks import _fmt_http_pair, _send
+from dast.scanners import collaborator as collab_api
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -191,14 +192,20 @@ class SsrfAgent(VulnAgent):
         # 5-B-2: redirect-chain bypass group — always worth one probe when a
         # collaborator is available (the allowlist sees the collaborator, the
         # server-side fetch follows our 302 to internal space).
-        oob_templates = list(oob_templates) + list(get_payloads("ssrf", "redirect_chain"))
+        # Backends that cannot serve our 302 (interactsh) skip the group — it
+        # could never produce its follow/<token> proof there.
+        if collab_api.supports(collaborator, "redirect", default=True):
+            oob_templates = list(oob_templates) + list(get_payloads("ssrf", "redirect_chain"))
         payloads_to_try = []
         token_map = {}
         tech_context = build_mutator_context(target, "ssrf")
 
         for template in oob_templates:
             token = collaborator.issue_token()
-            resolved = _resolve(template, collaborator.host, collaborator.port, token)
+            # Per-token host (interactsh: <token>.<cid><nonce>.<domain>) so even a
+            # DNS-only callback is attributable; the local listener's host as-is.
+            resolved = _resolve(template, collab_api.callback_host(collaborator, token),
+                                collaborator.port, token)
             # Replace literal decimal-encoded IP (no template vars)
             if "{{" not in resolved:
                 payloads_to_try.append((resolved, token))
@@ -238,6 +245,26 @@ class SsrfAgent(VulnAgent):
 
             if collaborator.was_hit(token):
                 raw_request, raw_response = _fmt_http_pair(resp) if resp else ("", "")
+                if collab_api.hit_protocols(collaborator, token) == {"dns"}:
+                    # DNS lookup only, no fetch: proves the host was RESOLVED, not
+                    # requested — a URL validator, link-preview or WAF also does
+                    # that. Report the interaction, let the validator adjudicate.
+                    return AgentFinding(
+                        title="External Service Interaction (DNS) — Possible Blind SSRF",
+                        severity="medium",
+                        cwe="CWE-918",
+                        attack_type="ssrf",
+                        evidence=(f"DNS lookup of the collaborator host for token {token!r} "
+                                  f"was observed, but no HTTP request — the server resolved "
+                                  f"the attacker-controlled host; a fetch is not proven."),
+                        payload=payload,
+                        parameter=param["name"],
+                        url=target.url,
+                        request_method=target.method,
+                        bypass_validation=False,
+                        raw_request=raw_request,
+                        raw_response=raw_response,
+                    )
                 return AgentFinding(
                     title="Server-Side Request Forgery (SSRF)",
                     severity="high",
@@ -337,11 +364,15 @@ class SsrfAgent(VulnAgent):
                     if mutation:
                         mut_token = collaborator.issue_token()
                         mut_payload = _resolve(
-                            mutation.payload, collaborator.host, collaborator.port, mut_token
+                            mutation.payload,
+                            collab_api.callback_host(collaborator, mut_token),
+                            collaborator.port, mut_token,
                         )
                         await self._send_probe(target, client, param, mut_payload)
-                        await asyncio.sleep(1.5)
-                        if collaborator.was_hit(mut_token):
+                        await asyncio.sleep(collab_api.settle_seconds(collaborator, 1.5))
+                        await collab_api.sync(collaborator)
+                        if collaborator.was_hit(mut_token) and \
+                                collab_api.hit_protocols(collaborator, mut_token) != {"dns"}:
                             self.observe("waf_bypass", payload=mut_payload, signal="OOB callback via mutated bypass payload")
                             return AgentFinding(
                                 title="Server-Side Request Forgery (SSRF)",
@@ -359,7 +390,8 @@ class SsrfAgent(VulnAgent):
         # Single consolidated OOB settle wait per parameter (replaces per-payload
         # 1.5s sleeps that burned >30s/param on non-vulnerable endpoints).
         if sent_oob:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(collab_api.settle_seconds(collaborator, 1.5))
+            await collab_api.sync(collaborator)
             for payload, token, resp in sent_oob:
                 hit_finding = _check_oob_hit(payload, token, resp)
                 if hit_finding is not None:

@@ -101,9 +101,19 @@ class InteractshSession:
         self.hit_event: asyncio.Event = asyncio.Event()
         self._url: str = ""  # fixed after register(), never regenerated
 
-    async def register(self) -> bool:
+    async def register(
+        self,
+        servers: Optional[List[str]] = None,
+        auth_token: Optional[str] = None,
+    ) -> bool:
         """
-        Register a unique OOB subdomain. Tries public servers in order.
+        Register a unique OOB subdomain. Races the configured server plus the
+        public servers and keeps the first that answers.
+
+        ``servers`` (when given) replaces that list — the scanner's interactsh
+        collaborator backend passes exactly the operator-configured server so
+        traffic never goes to a third party the operator did not pick.
+        ``auth_token`` (when not None) overrides ``settings.interactsh_token``.
         Returns True on success.
         """
         import httpx
@@ -129,11 +139,14 @@ class InteractshSession:
         }
 
         from dast.config import settings as _cfg
-        token = _cfg.interactsh_token or ""
+        token = (_cfg.interactsh_token or "") if auth_token is None else auth_token
         headers = {"Authorization": token} if token else {}
 
-        custom = getattr(_cfg, "interactsh_server", None)
-        servers = ([custom.rstrip("/")] if custom else []) + _PUBLIC_SERVERS
+        if servers:
+            servers = [server.rstrip("/") for server in servers if server]
+        else:
+            custom = getattr(_cfg, "interactsh_server", None)
+            servers = ([custom.rstrip("/")] if custom else []) + _PUBLIC_SERVERS
 
         async def _try_register(server: str) -> Optional[str]:
             """Return the resolved domain on success, else None."""

@@ -1137,6 +1137,29 @@
           </div>
         </div>
         <div style="margin-bottom:14px">
+          <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Out-of-band Collaborator</p>
+          <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">Where blind-vuln callbacks (command injection, SSRF, XXE, deserialization) are received. The built-in listener runs on this machine, which a remote target usually cannot reach; interactsh gives the target a public callback domain instead.</p>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <select id="sc-oob-backend"
+                    style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:340px">
+              <option value="local">local — built-in listener on this host (default)</option>
+              <option value="interactsh">interactsh — external OOB server (opt-in)</option>
+            </select>
+            <input id="sc-interactsh-url" type="text" placeholder="interactsh server URL (empty = ProjectDiscovery public servers)"
+                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:340px">
+            <input id="sc-interactsh-token" type="password" placeholder="interactsh auth token (optional)" autocomplete="off"
+                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:12px;width:220px">
+            <span id="sc-interactsh-token-set" style="display:none;color:var(--green);font-size:10px">token set</span>
+          </div>
+          <p style="color:var(--yellow,#ff9800);font-size:10px;margin:6px 0 0 0;line-height:1.4">
+            ⚠ interactsh sends traffic to a third-party server: the scanner registers with it and polls it,
+            and the target's DNS/HTTP callbacks (which include the probe hostnames and, for HTTP, the full
+            request the target sent) are stored there. With an empty URL that is ProjectDiscovery's public
+            servers. Self-host interactsh for engagements where that data must stay private.
+          </p>
+          <p id="sc-oob-status" style="color:var(--txt2);font-size:10px;margin-top:4px"></p>
+        </div>
+        <div style="margin-bottom:14px">
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Target Noise (egress pacing)</p>
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">Proactively pace scanner probes against fragile targets (per-host token bucket, in-flight caps, whole-host pause on 429/503). Applies to agent probes, SQLi tools and copilot requests — never to your own browsing. Takes effect on the next request.</p>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">

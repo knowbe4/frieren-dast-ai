@@ -13,7 +13,7 @@ Safety: max 5s delay, detection only (id/whoami), no destructive commands.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
@@ -21,6 +21,7 @@ from dast.ai.coordinator import Coordinator
 from dast.payloads.loader import get_payloads
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send, scaled_delay_variant, serialize_time_probe, zero_delay_variant
+from dast.scanners import collaborator as collab_api
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -55,7 +56,7 @@ _SHELL_ERROR_RE = re.compile(
 # Time-based blind threshold — server must respond >3s slower than baseline
 # Blind RCE proven by a callback. CLOSED allowlist — the
 # command is built here from these templates only (never operator/LLM text),
-# its sole effect is one HTTP request to OUR collaborator with a per-payload
+# its sole effect is one HTTP request (or DNS lookup) to OUR collaborator with a per-payload
 # token: no pipe, no redirection, no download-and-execute, nothing written
 # (wget --spider fetches headers only). Every built payload still passes the
 # triage/payload_safety gate before it is sent.
@@ -72,23 +73,50 @@ _OOB_COMMANDS = (
     ("curl -s {url}", _OOB_WRAPPERS),
     ("wget -q --spider {url}", _OOB_WRAPPERS[:2]),
 )
+# DNS-only callback (5c): only when the collaborator SEES DNS (interactsh) — the
+# local HTTP listener never would. Reaches targets whose HTTP egress is blocked
+# but whose resolver still recurses; the token is a label of the queried name.
+_OOB_DNS_COMMANDS = (
+    ("nslookup {dns_host}", _OOB_WRAPPERS[:2]),
+)
 _OOB_SETTLE_S = 2.0
 
 
-def build_oob_payloads(host: str, port: int, issue_token) -> List[tuple]:
+def build_oob_payloads(
+    host: str,
+    port: int,
+    issue_token: Callable[[], str],
+    url_for: Optional[Callable[[str], str]] = None,
+    dns_host_for: Optional[Callable[[str], str]] = None,
+) -> List[tuple]:
     """(payload, token) pairs from the closed allowlist. Payloads the safety
-    gate flags are dropped (none should be — the gate is the backstop)."""
+    gate flags are dropped (none should be — the gate is the backstop).
+
+    ``url_for(token)`` builds the callback URL (default ``http://host:port/token``);
+    ``dns_host_for(token)`` enables the nslookup templates with that hostname."""
     from dast.triage.payload_safety import classify
 
+    def default_url(token: str) -> str:
+        return f"http://{host}:{port}/{token}"
+
+    build_url = url_for or default_url
     out: List[tuple] = []
     for template, wrappers in _OOB_COMMANDS:
         for wrapper in wrappers:
             token = issue_token()
-            cmd = template.format(url=f"http://{host}:{port}/{token}")
+            cmd = template.format(url=build_url(token))
             payload = wrapper.format(cmd=cmd)
             if classify(payload, "cmdi").is_destructive:
                 continue
             out.append((payload, token))
+    if dns_host_for is not None:
+        for template, wrappers in _OOB_DNS_COMMANDS:
+            for wrapper in wrappers:
+                token = issue_token()
+                payload = wrapper.format(cmd=template.format(dns_host=dns_host_for(token)))
+                if classify(payload, "cmdi").is_destructive:
+                    continue
+                out.append((payload, token))
     return out
 
 
@@ -105,6 +133,11 @@ _TIME_PROBE_TIMEOUT_S = 30.0
 _CONFIRM_SLEEP_DURATION = 2
 _CONFIRM_FLOOR_S = 1.2
 _SCALING_MARGIN_S = 1.0
+
+
+def _protocol_note(collaborator: "CollaboratorService", token: str) -> str:
+    protocols = collab_api.hit_protocols(collaborator, token)
+    return f" via {'/'.join(sorted(protocols))}" if protocols else ""
 
 
 class CmdiAgent(VulnAgent):
@@ -373,10 +406,18 @@ class CmdiAgent(VulnAgent):
         hit = the command ran."""
         import asyncio
 
+        def url_for(token: str) -> str:
+            return collab_api.callback_url(collaborator, token)
+
+        def dns_host_for(token: str) -> str:
+            return collab_api.callback_host(collaborator, token)
+
+        dns_capable = collab_api.supports(collaborator, "dns")
         sent: List[tuple] = []
         for param in params:
-            for payload, token in build_oob_payloads(collaborator.host, collaborator.port,
-                                                     collaborator.issue_token):
+            for payload, token in build_oob_payloads(
+                    collaborator.host, collaborator.port, collaborator.issue_token,
+                    url_for=url_for, dns_host_for=dns_host_for if dns_capable else None):
                 resp = await self._send_probe(target, client, param, payload)
                 sent.append((param, payload, token, resp))
                 if collaborator.was_hit(token):
@@ -386,7 +427,8 @@ class CmdiAgent(VulnAgent):
         if not sent:
             return None
         if not any(collaborator.was_hit(t) for _, _, t, _ in sent):
-            await asyncio.sleep(_OOB_SETTLE_S)
+            await asyncio.sleep(collab_api.settle_seconds(collaborator, _OOB_SETTLE_S))
+            await collab_api.sync(collaborator)
         for param, payload, token, resp in sent:
             if not collaborator.was_hit(token):
                 continue
@@ -403,8 +445,9 @@ class CmdiAgent(VulnAgent):
                 attack_type="cmdi",
                 evidence=(
                     f"Parameter '{param['name']}' with payload {payload!r} made the server "
-                    f"request the collaborator with token {token!r} — the injected command "
-                    f"executed (allowlisted callback only: one HTTP request, nothing written)."
+                    f"call back to the collaborator with token {token!r}"
+                    f"{_protocol_note(collaborator, token)} — the injected command executed "
+                    f"(allowlisted callback only: one HTTP request or DNS lookup, nothing written)."
                 ),
                 confirmed=True,
                 payload=payload,

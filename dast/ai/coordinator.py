@@ -856,8 +856,9 @@ async def _run_blind_canary_probe(
                     and probe_ms >= _BLIND_TIME_MIN_PROBE_MS)
 
         if attack_type in ("ssrf", "xxe") and collaborator is not None:
+            from dast.scanners import collaborator as collab_api
             token = collaborator.issue_token()
-            collab_url = f"http://{collaborator.host}:{collaborator.port}/{token}"
+            collab_url = collab_api.callback_url(collaborator, token)
             if attack_type == "ssrf":
                 payload = collab_url
             else:
@@ -869,7 +870,9 @@ async def _run_blind_canary_probe(
             if resp is None:
                 return False
             import asyncio as _asyncio_canary
-            await _asyncio_canary.sleep(_BLIND_OOB_SETTLE_SECONDS)
+            await _asyncio_canary.sleep(
+                collab_api.settle_seconds(collaborator, _BLIND_OOB_SETTLE_SECONDS))
+            await collab_api.sync(collaborator)
             return bool(collaborator.was_hit(token))
 
         return False

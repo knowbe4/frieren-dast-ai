@@ -226,13 +226,15 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         # is set so the UI can show a "configured" state without leaking secrets.
         from dast.config import settings as _settings
         safe = dict(_scan_config)
-        for key in ("anthropic_api_key", "openai_api_key", "glm_api_key"):
+        for key in ("anthropic_api_key", "openai_api_key", "glm_api_key", "interactsh_token"):
             if key in safe:
                 safe[f"{key}_set"] = bool(safe[key])
                 del safe[key]
         # Named model presets for the AI tab's dropdowns — sourced from
         # dast.config.settings so the UI never hardcodes model ARNs.
         safe["model_presets"] = _settings.model_presets
+        from dast.scanners import oob_backend as _oob
+        safe["oob_status"] = _oob.status()
         return safe
 
     @router.get("/api/scan-config")
@@ -288,6 +290,28 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                      "coordinator_replan"):
             if flag in body:
                 _scan_config[flag] = bool(body[flag])
+        if any(k in body for k in ("oob_backend", "interactsh_server_url", "interactsh_token")):
+            # Out-of-band collaborator backend (5c). interactsh is opt-in: it
+            # sends every OOB probe's callback domain to that server (a third
+            # party unless self-hosted). A token absent from the body keeps the
+            # current one; an empty string clears it.
+            from dast.scanners import oob_backend as _oob
+            backend = str(body.get("oob_backend", _scan_config.get("oob_backend", "local"))
+                          or "local").strip().lower()
+            if backend not in _oob.BACKENDS:
+                return JSONResponse({"error": f"oob_backend must be one of {list(_oob.BACKENDS)}"},
+                                    status_code=400)
+            server_url = str(body.get("interactsh_server_url",
+                                      _scan_config.get("interactsh_server_url", "")) or "").strip()
+            if server_url and not server_url.lower().startswith(("http://", "https://")):
+                return JSONResponse({"error": "interactsh_server_url must be an http(s) URL"},
+                                    status_code=400)
+            if "interactsh_token" in body:
+                _scan_config["interactsh_token"] = str(body["interactsh_token"] or "").strip()
+            _scan_config["oob_backend"] = backend
+            _scan_config["interactsh_server_url"] = server_url
+            _oob.configure(backend, server_url=server_url,
+                           auth_token=_scan_config.get("interactsh_token", ""))
         if "confidence_threshold" in body:
             _scan_config["confidence_threshold"] = max(0.0, min(1.0, float(body["confidence_threshold"])))
         if "passive_aggressive_rules" in body:

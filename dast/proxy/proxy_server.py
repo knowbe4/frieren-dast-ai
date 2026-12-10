@@ -433,6 +433,14 @@ class ProxyServer:
                     except Exception as _rw_exc:
                         logger.debug("recording rewritten_by failed",
                                      url=url, error=str(_rw_exc))
+            elif (hidden and not out_of_scope and dast_source is None
+                  and method == "GET" and resp_status == 200 and body_bytes
+                  and _path.lower().endswith((".js", ".mjs"))):
+                # .js is hidden from history by default, which used to starve
+                # the passive JS route extractor of every bundle.
+                self._store.observe_hidden_script(
+                    url, dict(headers), resp_status,
+                    resp.headers.get("content-type", ""), body_bytes)
 
             # Use multi_items() to preserve duplicate headers (e.g. Set-Cookie).
             # A plain dict comprehension would collapse them, dropping all but

@@ -107,6 +107,18 @@ class PluginManager:
             except Exception as e:
                 logger.warning("Plugin teardown error", name=p.name, error=str(e))
 
+    async def dispatch_hidden_script(self, entry: "ProxyEntry", store: "SessionStore") -> None:
+        """Run ONLY the JS route extractor on a script whose extension the
+        operator hides from history (``.js`` is hidden by default). The entry is
+        transient — never stored, so no other plugin may see or annotate it."""
+        for p in self._plugins:
+            if not p.enabled or p.name != "js-route-extractor":
+                continue
+            try:
+                await p.on_entry(entry, store)
+            except Exception as e:
+                logger.warning("Plugin on_entry error", name=p.name, error=str(e))
+
     async def dispatch(self, entry: "ProxyEntry", store: "SessionStore") -> None:
         """Run on_entry() on every enabled plugin and log the findings each one added.
 

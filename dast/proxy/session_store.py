@@ -507,6 +507,40 @@ class SessionStore:
         self._notify(entry)
         return entry_id
 
+    def observe_hidden_script(
+        self,
+        url: str,
+        request_headers: Dict[str, str],
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        """A JS bundle on a hidden extension never becomes a history entry, but
+        it is where an SPA's API routes live. Hand a transient (unstored) entry
+        to the JS route extractor only. Non-blocking: scheduled on the store loop."""
+        plugin_manager = getattr(self, "_plugin_manager", None)
+        loop = self._loop
+        if plugin_manager is None or loop is None or not body:
+            return
+        parsed = urlparse(url)
+        entry = ProxyEntry(
+            id=f"hidden-{uuid.uuid4().hex[:12]}",
+            method="GET",
+            url=url,
+            host=parsed.netloc,
+            path=parsed.path or "/",
+            request_headers=dict(request_headers),
+            request_body=None,
+            response_status=status,
+            response_body=body,
+            content_type=content_type,
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                plugin_manager.dispatch_hidden_script(entry, self), loop)
+        except Exception as exc:  # noqa: BLE001 — passive, never break the proxy
+            logger.debug("hidden script dispatch failed", url=url, error=str(exc))
+
     def set_plugin_manager(self, plugin_manager: "PluginManager") -> None:
         self._plugin_manager = plugin_manager
 

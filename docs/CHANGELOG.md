@@ -30,6 +30,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **live benchmark: `--deterministic` and `--json-out` flags (`tests/live/vuln_bench.py`)** —
   disables all scan-pipeline LLM toggles via `/api/scan-config`, tracks `held_for_review`
   (`REV`), scores false positives per endpoint, and writes machine-readable JSON reports.
+- **Makefile: portable core (`Makefile`, `scripts/doctor.sh`, `scripts/mkhelper.sh`)** — works
+  with GNU make 3.81 (macOS) and 4.x, on Linux/macOS, arm64/x86_64, POSIX sh recipes only.
+  Bare `make` now shows a help generated from the targets. New targets: `bootstrap` (installs
+  uv without sudo), `deps`, `browsers` (`WITH_DEPS=1` installs Chromium's Linux libraries on
+  apt systems), `env`, `hooks`, `imports`, `doctor` (OK/WARN/FAIL environment check, never
+  prints secrets), `update`, `ci` (what CI runs), `run`/`stop` aliases, `status`, `version`,
+  `clean`. `HOST_OS`/`HOST_ARCH` are detected for later packaging targets.
 - **AI settings: Test connection (`POST /api/ai/test`, `bedrock_client.check_connection`)** —
   a "Test connection" button next to Apply Provider sends one tiny completion to the applied
   provider and model (optional `tier`: active / fast / validation) through the scanners' own
@@ -49,6 +56,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cloud OpenAI key is no longer used for the local server.
 
 ### Changed
+- **Makefile: `install`/`setup` are built from the new `deps browsers env imports hooks`
+  steps** (same result). A new `.venv` is created with Python 3.12 like CI (`PY_VERSION`), so a
+  fresh machine no longer picks a Python too new for prebuilt wheels. `AUTH_URL`, `USERNAME`
+  and `PASSWORD` are only read from the make command line, never from the environment, and are
+  passed to the shell so the echoed command does not show them.
 - **mutator & SSRF performance (`mutator.py`, `ssrf_agent.py`)** — `next_payload()` now
   short-circuits immediately when `purpose_gate.is_enabled("mutator")` is `False` (zero
   prompt building, zero warning spam). `SsrfAgent` now gates mutator calls to real WAF blocks,
@@ -59,6 +71,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NON_SCAN_PURPOSES`, enforced by an AST drift test in `test_ai_feature_toggles.py`.
 
 ### Fixed
+- **Makefile `.env` reading** — `AWS_PROFILE` is read with a quote/CR/comment-safe parser
+  instead of `grep | cut` (which cut values at `=` and kept quotes); `.env` is never included.
+  `secrets-scan` passes file names NUL-separated (`xargs -0`).
+- **`make kill` no longer kills unrelated mitmproxy processes (`scripts/kill.py`)** — the
+  `mitmproxy`/`mitmdump` patterns were dropped; the proxy is built in and mitmproxy is not a
+  dependency.
 - **model tiers: `AI_FAST_MODEL` / `AI_VALIDATION_MODEL` honoured in proxy mode
   (`dast/proxy/api/context.py`)** — the dashboard context seeded the runtime tier override
   from the HAIKU / OPUS tier defaults, which shadowed the explicit variables. It now seeds

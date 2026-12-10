@@ -1405,6 +1405,7 @@ async def check_ssti(target: CheckTarget, client: httpx.AsyncClient) -> List[Act
 
 # ── Open redirect ──────────────────────────────────────────────────────────
 
+_REDIRECT_HOST = "evil.example.com"
 _REDIRECT_PAYLOADS = [
     "https://evil.example.com",
     "//evil.example.com",
@@ -1425,7 +1426,11 @@ async def check_open_redirect(target: CheckTarget, client: httpx.AsyncClient) ->
                 continue
             if resp and resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location", "")
-                if "evil.example.com" in loc:
+                # Compare where a browser would go, not the raw string: a target that
+                # only reflects the payload (Location: /login?next=https%3A%2F%2Fevil...)
+                # is not an open redirect.
+                from dast.ai.canaries import redirect_target_host
+                if redirect_target_host(loc, url) == _REDIRECT_HOST:
                     findings.append(ActiveFinding(
                         title="Open Redirect",
                         severity="medium",

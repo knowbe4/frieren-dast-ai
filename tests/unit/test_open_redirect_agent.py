@@ -137,3 +137,44 @@ def test_url_valued_param_is_probed():
     with patch.object(orr, "_send", new=AsyncMock(side_effect=fake_send)):
         _run(agent.run(target, MagicMock()))
         assert orr._send.call_count > 0, "URL-valued param must be probed"
+
+
+def _redirect_agent_findings(location_for, status=302, body=""):
+    """Run the agent with every probe answered by ``location_for(payload)``."""
+    agent = orr.OpenRedirectAgent()
+
+    async def fake_send(client, method, url, headers, body_, payload=None):
+        r = MagicMock()
+        r.status_code = status
+        r.text = body.format(payload=payload)
+        r.headers = {"location": location_for(payload)} if status != 200 else {}
+        r.url = url
+        r.request = MagicMock(method=method, url=url, headers={}, content=b"")
+        return r
+
+    target = _target([{"name": "next", "value": "/home", "location": "query"}])
+    with patch.object(orr, "_send", new=AsyncMock(side_effect=fake_send)):
+        return _run(agent.run(target, MagicMock()))
+
+
+def test_location_that_only_reflects_the_canary_is_not_a_redirect():
+    """A same-site Location carrying the canary in its query string (the target
+    bouncing to its own login page) never navigates off-site."""
+    from urllib.parse import quote
+
+    findings = _redirect_agent_findings(lambda p: f"/login?next={quote(p, safe='')}")
+    assert findings == []
+    findings = _redirect_agent_findings(lambda p: f"https://in.scope/login?next={p}")
+    assert findings == []
+
+
+def test_location_to_the_canary_host_is_a_redirect():
+    findings = _redirect_agent_findings(lambda p: "//dast-redirect-canary.invalid/probe")
+    assert findings and findings[0].attack_type == "open_redirect"
+
+
+def test_meta_refresh_that_only_reflects_the_canary_is_not_a_redirect():
+    page = '<meta http-equiv="refresh" content="0;url=/login?next={payload}">'
+    assert _redirect_agent_findings(lambda p: "", status=200, body=page) == []
+    off_site = '<meta http-equiv="refresh" content="0;url=https://dast-redirect-canary.invalid/x">'
+    assert _redirect_agent_findings(lambda p: "", status=200, body=off_site)

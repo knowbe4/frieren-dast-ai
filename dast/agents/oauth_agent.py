@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from dast.ai.agent_base import AgentFinding, VulnAgent
+from dast.ai.canaries import redirect_target_host
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send
 from dast.utils.logger import get_logger
@@ -39,6 +40,7 @@ logger = get_logger(__name__)
 
 _AUTHZ_PATH_RE = re.compile(r"/(authorize|oauth2?/|openid|auth)(?:[/?]|$)", re.IGNORECASE)
 _EVIL_REDIRECT = "https://evil-attacker.test/callback"
+_EVIL_REDIRECT_HOST = urlparse(_EVIL_REDIRECT).hostname
 
 
 def _is_authorize_target(target: "CheckTarget") -> bool:
@@ -123,8 +125,10 @@ class OAuthAgent(VulnAgent):
                     if k.lower() == "location":
                         location = v
                         break
+                # Hostname, not prefix: "https://evil-attacker.test.idp.example/" or
+                # "https://evil-attacker.test@idp.example/" stay on the IdP.
                 if resp.status_code in (301, 302, 303, 307) and \
-                        location.startswith("https://evil-attacker.test"):
+                        redirect_target_host(location, probe_url) == _EVIL_REDIRECT_HOST:
                     raw_req, raw_resp = _fmt_http_pair(resp)
                     log_event("agent", "finding",
                               f"OAuth redirect_uri takeover confirmed on {target.url}",

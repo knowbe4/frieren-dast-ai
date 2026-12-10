@@ -211,18 +211,59 @@ fi
 # ---- proxy CA ------------------------------------------------------------
 ca="${HOME:-}/.dast-ai/ca.crt"
 if [ -f "$ca" ]; then
-    ok "proxy CA" "$ca (trust it once to intercept HTTPS: make ca-trust, or the dashboard Setup tab)"
+    ok "proxy CA" "$ca (trust it once to intercept HTTPS: make ca-trust, or dashboard Settings > Scope & Rules > Setup)"
 else
     warn "proxy CA" "not created yet; the first 'make proxy' writes ~/.dast-ai/ca.crt" \
-        "make proxy, then install the CA from the dashboard Setup tab"
+        "make proxy, then install the CA from dashboard Settings > Scope & Rules > Setup"
 fi
 
 # ---- AI provider ---------------------------------------------------------
+# Mirrors dast/config.py: AI_API_KEY / AI_BASE_URL fill the configured
+# provider's own key / URL when that variable is unset or empty (anthropic,
+# openai, glm: both; gateway: URL only; ollama: its local server; bedrock:
+# ignored).
+
+# key_check PROVIDER_VAR: OK when PROVIDER_VAR or AI_API_KEY is set, else FAIL.
+key_check() {
+    if is_set "$1"; then
+        ok "ai creds" "$1 set"
+    elif is_set AI_API_KEY; then
+        ok "ai creds" "AI_API_KEY set (used because $1 is not set)"
+    else
+        fail "ai creds" "$1 not set (nor AI_API_KEY)" "set $1 in .env"
+    fi
+}
+
+# local_probe BASE_URL: reachability of a local OpenAI-compatible server. Only
+# loopback hosts are probed; anything else is reported as not probed.
+local_probe() {
+    lp_host=$(url_host "$1")
+    case $lp_host in
+        localhost | 127.* | ::1 | 0.0.0.0)
+            if have curl; then
+                if curl -s -o /dev/null -m 3 "${1%/}/models" 2>/dev/null; then
+                    ok "ai server" "local OpenAI-compatible server reachable at $lp_host"
+                else
+                    warn "ai server" "no answer from the local server at $1" \
+                        "start your local model server (see docs/AI.md)"
+                fi
+            else
+                warn "ai server" "curl not found, local server reachability not checked"
+            fi
+            ;;
+        *) ok "ai server" "remote endpoint $lp_host (not probed)" ;;
+    esac
+}
+
 provider=$(cfg AI_PROVIDER | tr '[:upper:]' '[:lower:]' | tr -d ' \t')
 [ -n "$provider" ] || provider=bedrock
 case $provider in
     bedrock)
         ok "ai provider" "bedrock"
+        if is_set AI_API_KEY || is_set AI_BASE_URL; then
+            warn "ai generic" "AI_API_KEY / AI_BASE_URL are set but bedrock ignores them" \
+                "remove them, or set AI_PROVIDER to the provider they belong to"
+        fi
         if is_set AWS_ACCESS_KEY_ID && is_set AWS_SECRET_ACCESS_KEY; then
             ok "ai creds" "static AWS keys set (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)"
         elif is_set AWS_PROFILE && [ "$(cfg AWS_PROFILE)" != your-sso-profile-name ]; then
@@ -246,80 +287,72 @@ case $provider in
         ;;
     anthropic)
         ok "ai provider" "anthropic"
-        if is_set ANTHROPIC_API_KEY; then
-            ok "ai creds" "ANTHROPIC_API_KEY set"
-        else
-            fail "ai creds" "ANTHROPIC_API_KEY not set" "set ANTHROPIC_API_KEY in .env"
-        fi
+        key_check ANTHROPIC_API_KEY
         ;;
     openai)
         ok "ai provider" "openai"
         base=$(cfg OPENAI_BASE_URL)
+        [ -n "$base" ] || base=$(cfg AI_BASE_URL)
         [ -n "$base" ] || base=https://api.openai.com/v1
         host=$(url_host "$base")
         case $host in
             api.openai.com | *.openai.com | z.ai | *.z.ai | bigmodel.cn | *.bigmodel.cn)
-                if is_set OPENAI_API_KEY; then
-                    ok "ai creds" "OPENAI_API_KEY set (managed cloud endpoint)"
-                else
-                    fail "ai creds" "OPENAI_API_KEY not set (required by the managed cloud endpoint)" \
-                        "set OPENAI_API_KEY in .env"
-                fi
+                key_check OPENAI_API_KEY
                 ;;
             localhost | 127.* | ::1 | 0.0.0.0)
                 ok "ai creds" "local server, API key optional"
-                if have curl; then
-                    if curl -s -o /dev/null -m 3 "${base%/}/models" 2>/dev/null; then
-                        ok "ai server" "local OpenAI-compatible server reachable at $host"
-                    else
-                        warn "ai server" "no answer from the local server at $host" \
-                            "start your local model server (see docs/LOCAL_MODELS.md)"
-                    fi
-                else
-                    warn "ai server" "curl not found, local server reachability not checked"
-                fi
+                local_probe "$base"
                 ;;
             *) ok "ai creds" "self-hosted OpenAI-compatible endpoint, API key optional (not probed)" ;;
         esac
         ;;
+    ollama)
+        # The openai provider pointed at a local server; OPENAI_API_KEY is never sent.
+        base=$(cfg OPENAI_BASE_URL)
+        [ -n "$base" ] || base=$(cfg AI_BASE_URL)
+        [ -n "$base" ] || base=http://localhost:11434/v1
+        ok "ai provider" "ollama (OpenAI-compatible local server)"
+        if is_set AI_API_KEY; then
+            ok "ai creds" "AI_API_KEY set (sent to the local server)"
+        else
+            ok "ai creds" "no key needed"
+        fi
+        local_probe "$base"
+        ;;
     glm)
         ok "ai provider" "glm"
-        if is_set GLM_API_KEY; then
-            ok "ai creds" "GLM_API_KEY set"
-        else
-            fail "ai creds" "GLM_API_KEY not set" "set GLM_API_KEY in .env"
-        fi
+        key_check GLM_API_KEY
         ;;
     gateway)
         ok "ai provider" "gateway"
         if is_set GATEWAY_BASE_URL; then
             ok "ai endpoint" "GATEWAY_BASE_URL set"
+        elif is_set AI_BASE_URL; then
+            ok "ai endpoint" "AI_BASE_URL set (used because GATEWAY_BASE_URL is not set)"
         else
             warn "ai endpoint" "GATEWAY_BASE_URL not set (falls back to the URL in the CLI session)" \
                 "set GATEWAY_BASE_URL in .env"
         fi
-        # gateway_auth reads GATEWAY_JWT / GATEWAY_KEYCHAIN_SERVICE from the
-        # process environment only, not from .env.
-        if [ -n "${GATEWAY_JWT:-}" ]; then
-            ok "ai creds" "GATEWAY_JWT set in the environment"
-        elif [ -n "$(sh "$HELPER" env GATEWAY_JWT .env)" ]; then
-            warn "ai creds" "GATEWAY_JWT is only in .env; the gateway reads it from the environment" \
-                "export GATEWAY_JWT before 'make proxy'"
+        # GATEWAY_JWT and GATEWAY_KEYCHAIN_SERVICE are read from the process
+        # environment; dast/config.py copies them there from .env when unset.
+        if is_set GATEWAY_JWT; then
+            ok "ai creds" "GATEWAY_JWT set"
         elif [ "$host_os" = macos ] && have security; then
-            service=${GATEWAY_KEYCHAIN_SERVICE:-"Claude Code-credentials"}
+            service=$(cfg GATEWAY_KEYCHAIN_SERVICE)
+            [ -n "$service" ] || service="Claude Code-credentials"
             if security find-generic-password -s "$service" >/dev/null 2>&1; then
                 ok "ai creds" "Claude Code CLI session found in the Keychain"
             else
                 fail "ai creds" "no Claude Code CLI session in the Keychain" "run 'claude' and '/login'"
             fi
         else
-            fail "ai creds" "no GATEWAY_JWT in the environment (no Keychain on $host_os)" \
-                "export GATEWAY_JWT before 'make proxy'"
+            fail "ai creds" "no GATEWAY_JWT (no Keychain on $host_os)" \
+                "set GATEWAY_JWT in .env or export it before 'make proxy'"
         fi
         ;;
     *)
         fail "ai provider" "unknown AI_PROVIDER '$provider'" \
-            "set AI_PROVIDER in .env to one of: bedrock, anthropic, openai, glm, gateway"
+            "set AI_PROVIDER in .env to one of: bedrock, anthropic, openai, glm, gateway, ollama"
         ;;
 esac
 

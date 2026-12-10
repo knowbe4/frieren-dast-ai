@@ -63,6 +63,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cloud OpenAI key is no longer used for the local server.
 
 ### Changed
+- **docs: rewritten and split** — `README.md` is now a short entry page; new
+  `docs/INSTALL.md`, `docs/AI.md`, `docs/USAGE.md`, `docs/CONFIG.md`,
+  `docs/TROUBLESHOOTING.md` and `docs/REFERENCE.md`. `docs/LOCAL_MODELS.md` moved into
+  `docs/AI.md`; `docs/ROADMAP.md` is a short list of planned work. `.env.example` lists only
+  variables the code reads (the unused scan, attack and output settings are gone) and sets
+  `BROWSER_HEADLESS=false`, the behaviour when it is unset. `make doctor` knows the
+  `ollama` provider and the generic `AI_BASE_URL` / `AI_API_KEY`, and accepts `GATEWAY_JWT`
+  from `.env`. `tests/unit/test_docs_consistency.py` checks links, make targets, variables,
+  CLI commands and the agent list against the code.
 - **Makefile: `install`/`setup` are built from the new `deps browsers env imports hooks`
   steps** (same result). A new `.venv` is created with Python 3.12 like CI (`PY_VERSION`), so a
   fresh machine no longer picks a Python too new for prebuilt wheels. `AUTH_URL`, `USERNAME`

@@ -20,7 +20,7 @@ flowchart TD
 
     store --> passive["Passive Scanner<br/>91 rules · no extra requests"]
     store --> coord["Coordinator<br/>LLM: plan → run → validate"]
-    coord --> agents["Vuln Agents<br/>38, parallel per endpoint"]
+    coord --> agents["Vuln Agents<br/>39, parallel per endpoint"]
 
     copilot["AI Copilot<br/>interactive / autonomous"] -.->|"replays through"| proxy
 
@@ -38,9 +38,9 @@ flowchart TD
 | **MITM Proxy** (:8080) | Terminates TLS per host; all browser/tool traffic flows through it | `dast/proxy/proxy_server.py` |
 | **Session Store** | In-memory requests/responses + cookie jar — the single source both engines read | `dast/proxy/session_store.py` |
 | **Passive Scanner** | 91 YAML rules fire on each response (headers, cookies, CORS, secrets, errors), no extra traffic | `dast/plugins/passive_scanner.py`, `dast/passive_rules/**` |
-| **Coordinator → Vuln Agents** | LLM selects which of the 38 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
+| **Coordinator → Vuln Agents** | LLM selects which of the 39 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
 | **AI Copilot** | Interactive/autonomous loop — reads app knowledge, plans with the LLM, drives a Playwright browser + tools to confirm issues by hand | `dast/ai/copilot/**` |
-| **Tool layer + AI Gateway** | 68 shared tools and a multi-provider LLM gateway, shared by the copilot, agents, and the MCP server | `dast/tools/**`, `dast/ai/providers.py`, `dast/mcp/server.py` |
+| **Tool layer + AI Gateway** | 72 shared tools and a multi-provider LLM gateway, shared by the copilot, agents, and the MCP server | `dast/tools/**`, `dast/ai/providers.py`, `dast/mcp/server.py` |
 | **Dashboard** (:8088) | FastAPI + WebSocket UI: live findings, history, copilot panel, runtime config | `dast/proxy/dashboard_server.py` |
 
 The rest of this document details each box below.
@@ -68,23 +68,24 @@ Browser (or automated crawler)
 [Dashboard]                   dast/proxy/dashboard_server.py
   FastAPI + uvicorn + WebSocket
   - Dashboard tab: overview metrics, findings by severity, agent status
-  - Proxy tab: HTTP history (resizable columns), Intercept, Site map, Issues,
-               Settings (scope rules, bypass domains, save/load, CA cert / Setup)
-  - Discovery tab: Manual Browse (headless browser), Crawl (SPA crawler),
-                    Content Discovery (forced browsing), Param Mining
-  - AI tab: Suggestions sub-tab (AI-surfaced findings/recon), Settings sub-tab
-            (provider, model tiers, scan engine config, app context, threat
-            model, activity log, service graph, payload inventory)
-  - Scan tab: live scan queue (pending/running/completed, pause/cancel, replay)
-  - Plugins tab: enable/disable plugins
-  - GraphQL tab: Schema Explorer + Query Builder, Fuzzer
+  - Findings tab: issues list, False Positives sub-tab (restorable)
+  - Copilot tab: interactive / autonomous AI pentester
+  - Proxy tab: HTTP history (resizable columns), Intercept, Site map, WebSockets
+  - Discovery tab: Manual Browse, Crawl (SPA crawler), Content Discovery
+                    (forced browsing), Logins
   - Repeater tab: manual request edit/resend, one tab per request
   - Intruder tab: payload-position fuzzing
-  - Logs tab: rolling system log (plugins, agents, browser, crawler)
-  - Extras tab: H1 Validator, Code, FedRAMP, Interactions, Decoder/Encoder, JWT editor
+  - Scan tab: live scan queue (pending/running/completed, pause/cancel, replay)
+  - GraphQL tab: Schema Explorer + Query Builder, Fuzzer
+  - Plugins tab: enable/disable plugins
+  - Logs tab: rolling system log (plugins, agents, browser, crawler, system)
+  - Settings tab: AI & Models (provider, model tiers, scan engine config, app
+            context, threat model, activity log, service graph), Scope & Rules
+            (scope, bypass, match and replace, Setup / CA cert)
+  - Extras tab: Code, FedRAMP, Interactions, Decoder/Encoder, JWT editor
     |
     v
-[Scan queue]                  dast/proxy/runner.py
+[Scan queue]                  dast/proxy/runner.py, dast/proxy/workers/scan_worker.py
   - In-scope entries queued automatically
   - Active scan worker: runs Coordinator per entry
     |
@@ -125,8 +126,8 @@ Browser (or automated crawler)
     v
 [VulnAgents]                  dast/agents/
   Each agent targets one vulnerability class.
-  All agents call get_filtered_payloads(attack_type, target) from
-  dast/agents/payload_filter.py — only tech-relevant payload groups are sent.
+  The xss, sqli, ssrf and file_read agents call get_filtered_payloads(attack_type,
+  target) from dast/agents/payload_filter.py: only tech-relevant payload groups are sent.
   Probe plumbing is shared (dast/agents/probe_common.py): the param-location
   injection dispatch, the sqlmap-style time differential (candidate vs
   zero-delay control + delay-scaling confirmation), and the token-scoped OOB
@@ -143,18 +144,17 @@ Browser (or automated crawler)
   - auth_agent           — auth header stripping + 9 header-based bypass combos
                            (real endpoint path, not /admin)
   - secrets_agent        — deterministic credential/token patterns
-  - discovery_agent      — SSTI (skipped on pure JSON APIs), open redirect,
-                           CRLF, HTTP method tampering
+  - discovery_agent      — CRLF injection, TRACE/TRACK method checks
   - llm_injection_agent  — prompt injection, jailbreak, system prompt leak
   - business_logic_agent — numeric boundary abuse, privilege escalation via param
                            injection, workflow bypass, mass assignment
   - csrf_agent           — token removal, swap, header bypass, cross-origin
-  - request_smuggling_agent — CL.TE/TE.CL desync confirmation via direct raw
+  - smuggling_agent (request_smuggling) — CL.TE/TE.CL desync confirmation via direct raw
                            sockets (response differential; dispatched by the
                            framing-ambiguity hints plugin)
   - jwt_agent            — alg:none, weak HMAC re-sign, claim escalation, kid
                            injection; probes proxy-routed via probe_common
-  - open_redirect_agent / prototype_pollution_agent / graphql_idor_agent /
+  - open_redirect_agent / prototype_pollution_agent / graphql_agent (graphql_idor) /
     cross_session_idor_agent / password_reset_agent / host_header_agent /
     cache_poisoning_agent / race_condition_agent / mfa_bypass_agent — see
     docs/ROADMAP.md rounds 2-C/2-D and the dispatch rules section
@@ -175,13 +175,12 @@ Browser (or automated crawler)
 
 | Class | Detection rule |
 |-------|---------------|
-| `token` | Long random string ≥ 24 chars |
-| `jwt` | Three Base64url segments separated by dots |
-| `numeric_id` | Pure digits ≤ 15 chars |
+| `token` | JWT-shaped or ≥ 32-char opaque value, or token-like name |
+| `numeric_id` | Pure digits (or id-like name) |
 | `uuid` | Standard UUID pattern |
-| `path` | Contains `/` or `..` |
-| `search` | Name matches: q, query, search, filter, keyword, term, text |
-| `boolean` | Value in {true, false, 1, 0, yes, no} |
+| `path` | Contains `.`, `/` or `\` (len > 3), or path-like name |
+| `search` | Name matches: q, query, search, filter, keyword, term, text, name |
+| `boolean` | Value in {true, false, 1, 0} |
 | `json` | Value starts with `{` or `[` |
 | `empty` | Empty string |
 | `string` | Everything else |
@@ -196,7 +195,7 @@ Browser (or automated crawler)
 | `search` | sqli, xss, ssrf, lfi, open_redirect |
 | `string` | sqli, xss, ssrf, lfi, ssti, cmdi, open_redirect |
 | `json` | sqli, nosql, business_logic, prototype_pollution |
-| `token` | *(skipped — the JWT VulnAgent that tests `?token=<jwt>` is roadmap 3-E)* |
+| `token` | jwt |
 | `boolean` | prototype_pollution (value flips) |
 | `empty` | sqli, xss |
 
@@ -223,7 +222,7 @@ Auth-token params (`_AUTH_TOKEN_PARAMS`: nonce, state, code, id_token, access_to
 | cmdi | `;id` | `uid=`, `gid=` |
 | xxe | `<!DOCTYPE>` | XML parse error |
 | nosql | `{"$gt":""}` | MongoDB operator error |
-| ssti | `{{7*7}}` | `49` isolated in response |
+| ssti | `{{8887*8893}}` | `79032091` isolated in response |
 
 ---
 
@@ -231,14 +230,14 @@ Auth-token params (`_AUTH_TOKEN_PARAMS`: nonce, state, code, id_token, access_to
 
 ### Overview
 
-`dast/agents/payload_filter.py` — central module used by all agents.
+`dast/agents/payload_filter.py`: used by the xss, sqli, ssrf and file_read agents.
 
 ```
 get_filtered_payloads(attack_type, target) -> List[str]
     |
     v
 _scan_target(target) — combine URL + request headers + discovery_context.tech_stack
-                       (framework, language, server, template_engine, cms, db_hints)
+                       (framework, language, server, template_engine, cms, database_hints)
                        + app_profile_hint
     |
     v
@@ -251,7 +250,7 @@ Selector function for attack_type:
   _xxe_groups      — EMPTY if not XML/SOAP body; basic + oob + cdata otherwise
   _ssti_groups     — EMPTY if no HTML/template/CMS evidence; detection + rce_probe if present
   _nosql_groups    — EMPTY without MongoDB/Elastic/Redis signal; db-specific groups otherwise
-  _jwt_groups      — EMPTY without Bearer token or JWT cookie; alg_none + kid_injection otherwise
+  _jwt_groups      — EMPTY without Bearer token or JWT cookie; alg_none + weak_secrets + kid_injection otherwise
   _prototype_pollution_groups — EMPTY for non-JS apps; detection + json_body/query_string
     |
     v
@@ -295,7 +294,7 @@ Per-entry fingerprint(entry):
   2. Manual regex rules (complement — fills gaps Wappalyzer misses):
        _FRAMEWORK_RULES  — Django, Flask, FastAPI, Rails, Spring, Laravel, NestJS,
                            ASP.NET, Gin, Fiber, Actix, Phoenix, Symfony, Nuxt,
-                           Remix, Quarkus, Micronaut (44 rules)
+                           Remix, Quarkus, Micronaut (39 rules)
        _TEMPLATE_RULES   — Jinja2/Nunjucks, Twig, Handlebars/Mustache, Thymeleaf,
                            FreeMarker, Velocity, Smarty, ERB, Razor, Pug, JSP
        _CMS_RULES        — WordPress, Drupal, Joomla, Shopify, TYPO3, Ghost,
@@ -309,10 +308,10 @@ Per-entry fingerprint(entry):
        _CDN_HINTS        — Cloudflare, Fastly, Akamai, CloudFront
 
   3. Merge: Wappalyzer fields take precedence; manual rules fill None fields
-     and extend list fields (db_hints, waf_hints, orm_hints)
+     and extend list fields (database_hints, waf_hints, orm_hints)
 
 Results merged into host-level TechStack by DiscoveryEngine.
-TechStack.to_agent_summary() injects context into agent prompts.
+DiscoveryContext.to_agent_summary() injects context into agent prompts.
 ```
 
 ### TechStack Fields
@@ -366,6 +365,9 @@ New deterministic check that needs blind confirmation: create an `OobCorrelator`
 
 ```
 dast/passive_rules/           YAML rule files — add a file to add a check, no code needed
+  auth_flow.yaml              Password reset/change endpoint detection
+  auth/
+    unauthenticated_endpoint.yaml  Endpoint reachable without authentication
   headers/
     security_headers.yaml     HSTS, CSP, Referrer-Policy, Permissions-Policy,
                               Cache-Control, CSP unsafe-inline/eval, HSTS short max-age
@@ -373,6 +375,7 @@ dast/passive_rules/           YAML rule files — add a file to add a check, no 
     cache_control.yaml        Cacheable authenticated responses
   cookies/
     cookie_flags.yaml         HttpOnly, Secure, SameSite; session cookie gets higher severity
+    cdn_signed_cookie_scope.yaml  CloudFront signed cookies (verify scope)
   cors/
     cors.yaml                 Wildcard+credentials (high), wildcard, reflected origin+credentials,
                               null origin
@@ -388,6 +391,12 @@ dast/passive_rules/           YAML rule files — add a file to add a check, no 
     directory_listing.yaml    Apache/nginx/IIS directory index
     open_redirect.yaml        Meta-refresh redirect, JS location.href redirect
     clickjacking.yaml         Missing X-Frame-Options AND missing CSP frame-ancestors
+  forms/
+    insecure_forms.yaml       Password form over HTTP, form posting to http://
+  frameworks/
+    blazor.yaml               Blazor detection, exposed boot manifest / appsettings.json
+  http2/
+    continuation_flood.yaml   HTTP/2 CONTINUATION flood candidates by server version
 ```
 
 ### Rule Schema (key fields)
@@ -452,7 +461,7 @@ Layer 1 — Service map (passive, zero scan impact)
   - Common parent domain (api.x.com + app.x.com → same group)
   - Shared correlation headers (X-Trace-ID, traceparent)
   - Shared session cookie name+value
-  Manual overrides (merge/split) available in AI tab
+  Manual overrides (merge/split) available in Settings > AI & Models
   API: POST /api/service-graph/merge, POST /api/service-graph/split
 
 Layer 2 — Context sharing (read-only, optional per agent)
@@ -501,13 +510,16 @@ Routing:
 
 Checks (in order):
   1. Rate limiting — submit 4 invalid OTPs rapidly; no 429 or lockout → HIGH finding
-  2. OTP parameter removal — omit the code field; 200 response → CRITICAL finding
-  3. Backup code brute-force — try 5 common backup codes; any accepted → CRITICAL finding
+  2. OTP reuse — re-submit the captured code twice; both accepted → finding
+  3. TOTP validity window — an expired-window code still accepted → finding
+  4. OTP parameter removal — omit the code field; 200 response → CRITICAL finding
+  5. Backup code brute-force — try 5 common backup codes; any accepted → CRITICAL finding
 
 Design:
   - Reads the OTP param name from the actual request body (regex on field names)
-  - Stops after rate-limit check if a finding is found (no point in further checks)
-  - All findings go through the Red-Team Validator (bypass_validation=False)
+  - Stops after the rate-limit, OTP reuse or TOTP window check if it finds something
+  - Findings go through the Red-Team Validator (bypass_validation=False), except
+    OTP reuse and TOTP window findings (bypass_validation=True)
   - Pure SSO/OIDC relay endpoints are still skipped by _is_auth_endpoint()
 ```
 
@@ -529,12 +541,12 @@ Detection signals:
 
 Throttling:
   - 30s cooldown between re-auth attempts (avoids thundering herd on concurrent 401s)
-  - Signal queue: extra signals during cooldown are silently discarded
+  - Signal queue: signals during the cooldown are coalesced into one deferred re-check
 
 Re-auth flow:
-  1. Borrows a browser context from ContextPool
-  2. Runs AuthAgent.login() against the saved auth_url + credentials
-  3. On success: applies refreshed storage_state to all pool contexts
+  1. Runs the profile flow replay (or AuthAgent.login()) against the saved credentials
+  2. On success: applies the refreshed auth state to the ContextPool and syncs it into
+     the shared proxy cookie jar (copilot send_request and the scan pool share it)
   4. Logs outcome to the proxy event log (visible in Logs tab)
 
 Modular: SessionRefreshWorker has no dependency on the scan pipeline.
@@ -555,9 +567,11 @@ Stage 2: _pattern_confidence()
   Estimates confidence from evidence strength per attack type
   e.g. time-based SQLi with confirmed delay → high confidence
 
-Stage 3: LLM exploit-proof prompt
-  Asks: "Given this evidence, describe a concrete exploitation scenario"
-  Returns: confirmed (bool), confidence (float 0-1), reasoning (str)
+Stage 3: LLM Closed-Question Judge
+  Asks six closed factual criteria (judge_answers: payload_reached_sink,
+  response_context_allows_impact, differs_from_clean_or_safe_behavior,
+  no_visible_mitigation, concrete_impact_evidenced, ambiguous_evidence)
+  Returns: judge_answers, confirmed (bool), confidence (float 0-1), reasoning (str)
   Model: validation_model (Opus by default — highest stakes)
   Structured output: forced via schema (RED_TEAM_SCHEMA) at temperature 0
   Untrusted target content (response snippet, code, hints) is XML-fenced via
@@ -565,11 +579,14 @@ Stage 3: LLM exploit-proof prompt
 
 Aggregation:
   final_confidence = max(pattern_conf, browser_conf, llm_confidence)
-  Confirmed only if llm_confirmed AND final_confidence >= confidence_threshold
+  Confirmed only if the five positive criteria are True, ambiguous_evidence is
+  False, llm_confirmed is True AND final_confidence >= confidence_threshold.
+  Ambiguous evidence or a 5/5 judge with confirmed=false → held for review.
 
-On LLM failure: falls back to pattern confidence alone
-confidence_threshold: configurable at runtime via AI tab slider; default 0.5
-AI-rejected findings: moved to False Positives sub-tab in Issues panel (restorable)
+On LLM failure or a disabled validator: never auto-confirm; the finding is held
+for review (needs_review) when pattern confidence >= threshold, else dropped
+confidence_threshold: configurable at runtime in Settings > AI & Models; default 0.5
+AI-rejected findings: moved to the False Positives sub-tab of the Findings tab (restorable)
 ```
 
 ---
@@ -578,14 +595,15 @@ AI-rejected findings: moved to False Positives sub-tab in Issues panel (restorab
 
 | Stage | Default model | Override field | Rationale |
 |-------|--------------|----------------|-----------|
-| Planning (agent selection) | active model | `fast_model_id` | Simple classification, many calls |
+| Planning (agent selection) | active model when `model_id` is set, else fast model | `fast_model_id` | Simple classification, many calls |
 | Baseline check | fast model | `fast_model_id` | Structural analysis, not exploit-level |
 | Adaptive mutation | active model | `model_id` | Creative, not high-stakes |
 | Red-team validation | validation model | `validation_model_id` | Highest stakes — exploit-proof |
 
-Defaults: Haiku (fast), Opus (validation).
-Configured in `DashboardContext._DEFAULT_FAST_MODEL` / `_DEFAULT_VALIDATION_MODEL`.
-Override at runtime in the AI tab or via `POST /api/scan-config`.
+Defaults: Haiku (fast), Opus (validation). In proxy mode `DashboardContext.__post_init__`
+seeds the fast tier from `AI_FAST_MODEL` (else `ANTHROPIC_DEFAULT_HAIKU_MODEL`) and the
+validation tier from `AI_VALIDATION_MODEL` (else `ANTHROPIC_DEFAULT_OPUS_MODEL`).
+Override at runtime in Settings > AI & Models or via `POST /api/scan-config`.
 
 ---
 
@@ -593,7 +611,7 @@ Override at runtime in the AI tab or via `POST /api/scan-config`.
 
 ```
 dast/
-├── agents/                   Vulnerability agents (one class per module)
+├── agents/                   Vulnerability agents (39 agent modules, one class each; main ones below)
 │   ├── __init__.py           Imports all agents → triggers Coordinator.register()
 │   ├── payload_filter.py     Tech-stack-aware payload group selector
 │   │                         get_filtered_payloads(attack_type, target) → List[str]
@@ -602,7 +620,7 @@ dast/
 │   ├── ssrf_agent.py
 │   ├── file_read_agent.py
 │   ├── auth_agent.py         9 bypass combos; real endpoint path
-│   ├── mfa_agent.py          MFA/OTP bypass: rate limit, param removal, backup codes
+│   ├── mfa_agent.py          MFA/OTP bypass: rate limit, OTP reuse, TOTP window, param removal, backup codes
 │   ├── secrets_agent.py
 │   ├── discovery_agent.py
 │   ├── llm_injection_agent.py
@@ -615,10 +633,10 @@ dast/
 │   ├── red_team.py           Red-Team Validator
 │   ├── fp_filter.py          Deterministic FP rules (9 rules, no LLM)
 │   ├── mutator.py            Adaptive payload mutator (LLM-controlled stop)
-│   ├── bedrock_client.py     Bedrock Claude wrapper (schema-forced output, temperature, prompt caching, tiered models)
+│   ├── bedrock_client.py     Multi-provider AI gateway (schema-forced output, temperature, prompt caching, tiered models, failover)
 │   ├── schemas.py            JSON Schemas for structured LLM output
 │   ├── prompt_safety.py      Structural prompt-injection defense (XML fencing of untrusted content)
-│   ├── providers.py          Multi-provider AI gateway (gateway default, bedrock/local fallback)
+│   ├── providers.py          Anthropic-shaped ↔ OpenAI-compatible request/response translators
 │   ├── payload_generator.py  Standalone scan mode
 │   ├── response_analyzer.py  Standalone scan mode (legacy)
 │   ├── chain_inventor.py     Composes attack chains from local findings (5-B-4)
@@ -631,7 +649,7 @@ dast/
 │       └── wrapup.py         Salvage + scratchpad persistence before a forced end
 │
 ├── tools/                    Shared tool registry — used by the copilot AND the MCP server
-│                             68 tools: send_request, browser_fetch, sqli_probe,
+│                             72 tools: send_request, browser_fetch, sqli_probe,
 │                             attack_finding (XBOW subagent), invent_chain, ...
 │
 ├── payloads/                 Seed payloads in YAML — edit without touching code
@@ -649,13 +667,18 @@ dast/
 │   └── prototype_pollution.yaml
 │
 ├── passive_rules/            YAML-driven passive scanner rules (91 rules across 17 files)
+│   ├── auth_flow.yaml
+│   ├── auth/                 unauthenticated_endpoint.yaml
 │   ├── headers/              security_headers.yaml, info_disclosure.yaml, cache_control.yaml
-│   ├── cookies/              cookie_flags.yaml
+│   ├── cookies/              cookie_flags.yaml, cdn_signed_cookie_scope.yaml
 │   ├── cors/                 cors.yaml
 │   ├── secrets/              sensitive_data.yaml
 │   ├── injection/            error_pages.yaml
 │   ├── ai/                   llm_endpoints.yaml
-│   └── discovery/            directory_listing.yaml, open_redirect.yaml, clickjacking.yaml
+│   ├── discovery/            directory_listing.yaml, open_redirect.yaml, clickjacking.yaml
+│   ├── forms/                insecure_forms.yaml
+│   ├── frameworks/           blazor.yaml
+│   └── http2/                continuation_flood.yaml
 │
 ├── proxy/
 │   ├── proxy_server.py       HTTPS MITM TCP server
@@ -663,8 +686,8 @@ dast/
 │   ├── session_store.py      In-memory entry store + cookie jar
 │   ├── service_graph.py      Multi-host service grouping (Layer 1+2)
 │   ├── runner.py             Orchestrates proxy + dashboard + scan worker
-│   ├── dashboard_server.py   FastAPI app + WebSocket + all API routes + HTML/JS
-│   │                         Includes /api/scan-config (GET/POST) for runtime config
+│   ├── dashboard_server.py   FastAPI app factory + WebSocket; routes in dast/proxy/api/*_routes.py,
+│   │                         UI in dast/proxy/ui/ (/api/scan-config GET/POST for runtime config)
 │   ├── proxy_settings.py     Scope rules, bypass, extension filters
 │   ├── plugin_base.py        ProxyPlugin ABC
 │   ├── plugin_manager.py     Plugin discovery and dispatch (rolling 500-event log)
@@ -694,7 +717,7 @@ dast/
 │   ├── openapi_probe.py      Auto-discovery of /openapi.json, /swagger.json
 │   └── models.py             TechStack + DiscoveryContext dataclasses
 │
-├── browser/                  Standalone scan mode (browser-based)
+├── browser/                  Playwright browser: context pool, login strategies, interceptor, manual sessions
 ├── session/
 │   ├── auth_agent.py         Playwright-based login automation
 │   ├── manager.py            Session checkpoint + rollback
@@ -719,7 +742,7 @@ dast/
   surface unlinked endpoints. Detection-only, no payloads. Reuses `active_checks._client()/
   _send()` and gates EVERY URL through `ProxySettings.is_in_scope()` BEFORE probing (hard
   safety guarantee). Soft-404 filtered via baseline probe. Driven by
-  `ProxyRunner._discovery_worker` off `discovery_queue`; `POST /api/discovery` re-checks scope.
+  `run_discovery_worker` (`dast/proxy/workers/recon_workers.py`) off `discovery_queue`; `POST /api/discovery` re-checks scope.
   Hits → `source="discovery"` sitemap + `source="content-discovery"` suggestions. Dir/file hits
   are neutral `recon` (never infer vuln from path); GraphQL hits → `graphql_injection`. Opt-in
   LLM refinement via `discovery_llm_classify` flag (default OFF). UI: Discovery tab → Content
@@ -734,8 +757,8 @@ dast/
   re-confirmed in isolation. Anti-FP: two baselines up front; unstable body length disables
   length detection (status-only). `_BATCH_SIZE=25`, `_LENGTH_NOISE_BYTES=32`. Scope-gates every
   URL; excludes existing params; `client=` reuses coordinator's client (never closes it).
-- AUTOMATIC, no UI tab. Two paths: (a) AI off — `ProxyRunner._attack_one` →
-  `_mine_params_for_entry` (inert probes only); hits → `source="param-discovery"` `recon`
+- AUTOMATIC, no UI tab. Two paths: (a) AI off — `scan_worker._attack_one` →
+  `mine_params_for_entry` (inert probes only); hits → `source="param-discovery"` `recon`
   suggestions. (b) AI on — planner's `mine_params` field (`PLANNER_SCHEMA`) →
   `Coordinator._run_param_mining_pass` folds names onto `target.params` + sets
   `target.param_mining_hint`. Miner failure leaves `target.params` intact.
@@ -810,7 +833,7 @@ dast/
 - Drop a `<slug>.json` under `dast/scope_presets/` (gitignored, see `example.json.example`
   for the schema) — auto-discovered at startup and written to `~/.dast-ai/projects/<slug>.json`
   on first run if absent. No code changes and nothing organization-specific committed.
-- Users can also create/edit scope rules directly from the Proxy > Settings sub-tab without a preset file.
+- Users can also create/edit scope rules directly from Settings > Scope & Rules without a preset file.
 
 ## GraphQL Subsystem
 
@@ -844,9 +867,8 @@ dast/
   emits `self.observe("waf_bypass", payload=...)`; the coordinator records it via
   `session_intelligence.record_scan_complete(bypass_payload=...)`. `HostIntel.to_mutator_hint()`
   then offers that proven payload to the mutator FIRST on later endpoints of the same host.
-- All six mutator-using agents are wired to the central detector + per-host memory:
-  `sqli_agent`, `xss_agent`, `file_read_agent`, `ssrf_agent`, `discovery_agent` (SSTI),
-  `llm_injection_agent`. Each builds `tech_context` via `build_mutator_context()`, records
+- All five mutator-using agents are wired to the central detector + per-host memory:
+  `sqli_agent`, `xss_agent`, `file_read_agent`, `ssrf_agent`, `llm_injection_agent`. Each builds `tech_context` via `build_mutator_context()`, records
   blocks with `detect_block()` → `observe("waf_block")`, and emits `observe("waf_bypass")`
   when a payload succeeds after a prior block.
 
@@ -1007,15 +1029,16 @@ dast/
 ### System Logs
 - Rolling 500-event buffer in `dast/proxy/plugin_manager._event_log`
 - Written by: `log_event(plugin, level, message, url, finding, source)` — call from anywhere
-- `source` values: `"plugin"`, `"agent"`, `"browser"`, `"crawler"`
+- `source` values: `"plugin"`, `"agent"`, `"browser"`, `"crawler"`, `"system"`
 - Visible in Logs tab — 6-column table matching HTTP History layout
 - API: `GET /api/logs`, `POST /api/logs/clear`
 
 ## Multi-Provider AI Gateway
 
 - All AI calls go through `dast.ai.bedrock_client`. The gateway dispatches to AWS Bedrock
-  (default), the Anthropic Messages API, an OpenAI-compatible endpoint, GLM (Zhipu AI), or the
-  internal Claude apps gateway based on the active provider. Every request is built
+  (default), the Anthropic Messages API, an OpenAI-compatible endpoint, GLM (Zhipu AI), the
+  internal Claude apps gateway, or a local server (`ollama`, an alias of the OpenAI path) based
+  on the active provider. Every request is built
   Anthropic-shaped and read Anthropic-shaped; `dast/ai/providers.py` translates to/from OpenAI so
   callers and the schema-forced tool-use path are provider-agnostic. Select at runtime via
   `bedrock_client.set_provider(provider, keys...)` or `POST /api/scan-config` (`ai_provider`,
@@ -1023,9 +1046,9 @@ dast/
   Defaults via `.env` (see `dast/config.py` for every setting and its default). For non-Bedrock providers
   `model_id` is a plain model name (e.g. `claude-opus-4-8`, `gpt-4o`, `glm-4.6`), not an ARN.
   API keys are never echoed back by `GET /api/scan-config` (only `*_set` booleans). Local models
-  (Qwen via Ollama/vLLM, LM Studio, `llama.cpp`) run through this same `openai` path — point
-  `openai_base_url` at the local server; see [LOCAL_MODELS.md](LOCAL_MODELS.md) for the
-  walkthrough and the forced-tool-call requirement.
+  (Qwen via Ollama/vLLM, LM Studio, `llama.cpp`) run through this same OpenAI path
+  (`AI_PROVIDER=ollama`, or `openai` with `openai_base_url` at the local server); see
+  [AI.md](AI.md#local-models) for the walkthrough.
 - GLM provider (`"glm"`): reuses the OpenAI translator with its own credentials
   (`glm_api_key`, `glm_base_url` — default `https://api.z.ai/api/paas/v4`, mainland China
   `https://open.bigmodel.cn/api/paas/v4`). `providers.is_managed_openai_cloud()` treats those
@@ -1041,9 +1064,9 @@ dast/
   `invoke_gateway` strips `temperature` and sends `thinking:{"type":"disabled"}`. The gateway
   hostname is INTERNAL and lives ONLY in `.env` (`GATEWAY_BASE_URL`) — never a code default
   (`config.py` ships an empty string); `scripts/check_no_internal_data.py` blocks
-  internal/corp/private/kmsat/phisher/eai `knowbe4.com` subdomains and any
-  `kb4od.run` on-demand host from tracked files.
-- The `/api/ai/status` badge probes the ACTIVE provider (STS for bedrock; API-key presence for
+  concrete internal corporate hostnames, on-demand demo-infra hosts and other internal
+  identifiers from tracked files.
+- The `GET /api/status` AI badge probes the ACTIVE provider (STS for bedrock; API-key presence for
   anthropic/openai/glm; `gateway_auth.credentials_available()` for gateway). The status is cached
   5 min; `POST /api/scan-config` clears that cache on a provider switch so the badge re-probes.
 - Provider failover (`_failover_chain` + `dast/ai/provider_health.py`): when a call fails at the
@@ -1058,15 +1081,15 @@ dast/
 
 ## Dashboard / UI Layout
 
-- Main tabs: Dashboard → Proxy → Discovery → AI → Scan → Plugins → GraphQL → Repeater → Intruder → Logs → Extras
-  - Proxy sub-tabs: HTTP history, Intercept, Site map, Issues, Settings (scope rules + Setup/CA cert)
-  - Discovery sub-tabs: Manual Browse, Crawl, Content Discovery
-  - AI sub-tabs: Suggestions, Settings (provider, model tiers, scan engine, activity log, service graph)
-  - Extras sub-tabs: H1 Validator, Code, FedRAMP, Interactions, Decoder, JWT
+- Main tabs: Dashboard → Findings → Copilot → Proxy → Discovery → Repeater → Intruder → Scan → GraphQL → Plugins → Logs → Settings → Extras
+  - Proxy sub-tabs: HTTP history, Intercept, Site map, WebSockets
+  - Discovery sub-tabs: Manual Browse, Crawl, Content Discovery, Logins
+  - Settings sub-tabs: AI & Models (provider, model tiers, scan engine, activity log, service graph), Scope & Rules (scope, bypass, match and replace, Setup/CA cert)
+  - Extras sub-tabs: Code, FedRAMP, Interactions, Decoder, JWT
 - Top-bar badges: proxy connection (`ws-dot`), AI status (`ai-dot`), MCP status (`mcp-dot`).
 - HTTP history table supports column resize by dragging the border handle on each `<th>`
 - Save notifications (sessions, project settings) show the full file path
-- Scan engine settings (model, workers, concurrency, confidence threshold) live in AI tab;
+- Scan engine settings (model, workers, concurrency, confidence threshold) live in Settings > AI & Models;
   applied at runtime via `POST /api/scan-config`; `GET /api/scan-config` returns current config
 - Overview dashboard auto-refreshes every 10 s; also refreshes on tab switch
 - Logs tab: filter by source, level, or text; red row tint for findings

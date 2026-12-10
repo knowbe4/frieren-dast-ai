@@ -84,4 +84,15 @@ target-version = "py312"
 #   E9  = syntax errors
 # Deliberately excludes E4 (import formatting) and E7 (semicolons / multi-statement
 # lines) which are part of this codebase's existing style, and E501 line-length.
-select = ["F", "E9"]
+select = ["F", "E9", "B", "SIM", "C901", "UP"]
+
+# Ratchet: the stricter rules (bugbear, simplify, complexity,
+# typing modernisation) apply only to the newer, small packages for now and
+# widen package by package — never as a big-bang over the hotspots
+# (copilot_service.py, copilot/session.py, coordinator.py).
+[tool.ruff.lint.per-file-ignores]
+"!dast/{report,coverage}/**" = ["B", "SIM", "C901", "UP"]
+
+[tool.ruff.lint.mccabe]
+# build_sarif sits at 23 today; the ceiling stops it (and anything new) growing.
+max-complexity = 23

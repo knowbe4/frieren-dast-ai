@@ -86,7 +86,7 @@ def scan(
     max_depth, max_pages, workers, delay_ms,
     iterations, confidence, output_dir, no_headless, attack_types,
 ):
-    """Fully automated scan: crawl then attack."""
+    """[legacy] Fully automated scan: crawl then attack. Prefer `dast-ai proxy`."""
     enabled = _parse_attack_types(attack_types)
 
     config = ScanConfig(
@@ -162,7 +162,7 @@ def browse(
     auth_url, username, password,
 ):
     """
-    Open a real browser for manual navigation.
+    [legacy] Open a real browser for manual navigation. Prefer `dast-ai proxy`.
 
     Browse the application normally — log in, click around, trigger API calls.
     Every request and response within scope is silently recorded.
@@ -283,7 +283,7 @@ def attack(
     confidence, output_dir, attack_types, auth_url, username, password,
 ):
     """
-    Attack endpoints from a previously saved browse session.
+    [legacy] Attack endpoints from a previously saved browse session. Prefer `dast-ai proxy`.
 
     Loads the session JSON file saved by 'browse', then runs the AI
     attack engine (payload generation + feedback loop) against every
@@ -601,7 +601,7 @@ def verify(
     status, workers, iterations, confidence, output_dir, dry_run,
 ):
     """
-    Dynamically verify findings from an orchestrator-ai report.
+    [legacy] Dynamically verify findings from an orchestrator-ai report.
 
     FINDINGS_FILE is a scanner-findings_*.json or security-report_*.md produced
     by the orchestrator-ai pipeline.

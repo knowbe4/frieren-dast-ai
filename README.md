@@ -235,11 +235,23 @@ by the LLM planner based on endpoint characteristics.
 | `race_condition_agent` | TOCTOU/double-spend races via concurrent replay + outcome diffing | — |
 | `prototype_pollution_agent` | Prototype pollution via `__proto__` / `constructor.prototype` | — |
 | `password_reset_agent` | Reset token validation bypass, email-token binding, parameter removal | — |
-| `request_smuggling_agent` | Active CL.TE/TE.CL desync confirmation via direct raw-socket probes (response differential; dispatched by framing-ambiguity hints) | — |
+| `smuggling_agent` | Active CL.TE/TE.CL desync confirmation via direct raw-socket probes (response differential; dispatched by framing-ambiguity hints) | — |
 | `jwt_agent` | JWT verification bypass: alg:none, weak HMAC secrets, claim escalation, kid injection | `jwt.yaml` |
+| `authz_ladder_agent` | Role-ladder sweep: every lower-privilege named session replayed against privileged URLs | — |
+| `bfla_agent` | Broken function-level authorization on admin surfaces (GET/HEAD only, never mutates state) | — |
+| `cache_deception_agent` | Web cache deception: authenticated content served from a cacheable path variant | — |
+| `cors_agent` | Active CORS validation: reflected arbitrary Origin with credentials, `Origin: null` | — |
+| `cswsh_agent` | Cross-site WebSocket hijacking via a raw `Upgrade` handshake with an attacker Origin | — |
+| `deserialization_agent` | Safe insecure-deserialization sink detection (never re-sends captured bodies, URLDNS OOB) | — |
+| `graphql_abuse_agent` | GraphQL introspection ladder, alias overload, batching, GET query surface | — |
+| `hpp_agent` | HTTP parameter pollution: duplicated security-relevant params with an escalated value | — |
+| `http2_agent` | HTTP/2 support detection and CL/DATA desync probing (direct h2 client) | — |
+| `oauth_agent` | OAuth/OIDC flow checks: redirect_uri takeover, missing state, PKCE, implicit flow | — |
+| `rate_limit_trust_agent` | Rate-limit trust confusion via XFF spoofing and path-normalization variants | — |
 
-27 agent modules are registered in `dast/agents/__init__.py`; the LLM planner
-selects which ones run for each endpoint.
+38 agent modules are registered in `dast/agents/__init__.py`; deterministic
+candidate selection plus the LLM planner (when enabled) decide which ones run
+for each endpoint.
 
 ## Passive scanner rules
 
@@ -464,6 +476,15 @@ make check
 # JS + Python lint
 make lint
 ```
+
+### Legacy standalone commands
+
+`dast-ai scan`, `browse`, `attack` and `verify` are the original standalone
+pipeline (`dast/attack/engine.py`, `dast/scanners/crawler.py`). They predate the
+proxy + Coordinator pipeline and are **not** kept in lockstep with it: the
+deterministic oracles, the Closed-Question Judge, the coverage ledger and the
+live bench all run through `dast-ai proxy`. Use the proxy for real work; the
+standalone commands are deprecated and kept only for backwards compatibility.
 
 ## Known issues
 

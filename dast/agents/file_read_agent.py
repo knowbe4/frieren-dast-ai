@@ -116,6 +116,7 @@ class FileReadAgent(VulnAgent):
     ) -> Optional[AgentFinding]:
         seed = get_filtered_payloads("lfi", target) or (
             get_payloads("lfi", "unix") + get_payloads("lfi", "null_byte")
+            + get_payloads("lfi", "canaries")
         )
         payloads_to_try = list(seed)
         tried: set = set()

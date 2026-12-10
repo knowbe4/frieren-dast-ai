@@ -256,6 +256,8 @@ class SessionStore:
     """
 
     def __init__(self) -> None:
+        # Durable archive — set by the runner; None = in-memory only.
+        self.traffic_store = None
         self._entries: Dict[str, ProxyEntry] = {}
         self._order: List[str] = []
         # Guards _entries, _order, _cookies and every mutation of ProxyEntry.findings.
@@ -530,6 +532,13 @@ class SessionStore:
 
         # Notify dashboard immediately — response is already stored
         self._notify(entry)
+
+        # Durable archive: enqueue only (never blocks the proxy thread).
+        if self.traffic_store is not None:
+            try:
+                self.traffic_store.archive(entry)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Traffic archive enqueue failed", error=str(exc))
 
         # Run all passive analysis in the background so the proxy thread is never blocked.
         # Captures everything needed by value; entry fields are set before we hand off.

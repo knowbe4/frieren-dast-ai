@@ -100,6 +100,9 @@ class ProxyRunner:
         self._ai_model_id = ai_model_id
 
         self._store = SessionStore()
+        # Durable searchable traffic archive across restarts.
+        from dast.proxy.traffic_store import open_default as _open_traffic_store
+        self._store.traffic_store = _open_traffic_store()
         # Reuse a previously captured authenticated browser session across restarts
         # so the operator does not have to log in again until it actually expires.
         from dast.proxy.auth_state_store import load_auth_state
@@ -429,6 +432,8 @@ class ProxyRunner:
                 await self._proxy_server.stop()
             await self._pool.stop()
             await self._plugin_manager.teardown_all()
+            if self._store.traffic_store is not None:
+                self._store.traffic_store.close()
 
     async def _browse_worker(self, browse_queue: asyncio.Queue) -> None:
         from dast.proxy.browse_session import BrowseSession, login_with_credentials

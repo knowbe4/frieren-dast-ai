@@ -196,6 +196,7 @@
         <div id="filterbar">
           <input id="filter" type="search" placeholder="Search history: URL, headers, bodies..." title="Searches method, URL, status, request/response headers and full bodies of every entry" oninput="onHistorySearchInput()" onkeydown="if(event.key==='Escape'){this.value='';onHistorySearchInput()}">
           <span id="filter-count" style="font-size:10px;color:var(--txt2);white-space:nowrap"></span>
+          <button class="tbtn" onclick="openArchiveSearch()" title="Search every past run in the durable traffic archive (~/.dast-ai/traffic.db)" style="padding:1px 6px;font-size:10px">Past runs</button>
           <span style="font-size:10px;color:var(--txt2);margin-left:2px">Show:</span>
           <label title="Manual browser traffic"><input type="checkbox" id="chk-src-proxy"   checked onchange="applyFilter()"> <span class="src-tag src-proxy"  >proxy</span></label>
           <label title="Headless browse session"><input type="checkbox" id="chk-src-browse"  checked onchange="applyFilter()"> <span class="src-tag src-browse" >browse</span></label>
@@ -406,6 +407,26 @@
   </div>
 
   <!-- ══ IMPORT FINDINGS MODAL ══ -->
+  <div id="archive-search-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);
+       z-index:1000;align-items:center;justify-content:center;">
+    <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
+                width:960px;max-width:96vw;height:80vh;display:flex;flex-direction:column;
+                box-shadow:0 8px 40px rgba(0,0,0,.6);">
+      <div style="display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--bdr);">
+        <span style="font-size:13px;font-weight:600">Traffic archive — all runs</span>
+        <input id="archive-q" type="search" placeholder="Search URL, headers, bodies across every run..."
+               style="flex:1" onkeydown="if(event.key==='Enter')runArchiveSearch()">
+        <button class="tbtn" onclick="runArchiveSearch()">Search</button>
+        <span id="archive-stats" style="font-size:10px;color:var(--txt2)"></span>
+        <button class="tbtn" onclick="closeArchiveSearch()" style="padding:2px 8px">✕</button>
+      </div>
+      <div style="display:flex;flex:1;min-height:0">
+        <div id="archive-results" style="flex:1;overflow-y:auto;font-size:11px;border-right:1px solid var(--bdr)"></div>
+        <pre id="archive-detail" style="flex:1;overflow:auto;margin:0;padding:10px;font-size:11px;white-space:pre-wrap"></pre>
+      </div>
+    </div>
+  </div>
+
   <div id="import-findings-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);
        z-index:1000;align-items:center;justify-content:center;">
     <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;

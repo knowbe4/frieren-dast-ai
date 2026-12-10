@@ -965,6 +965,55 @@ async function runHistorySearch() {
   applyFilter();
 }
 
+// ── durable archive search: every past run, not just this process ──
+function openArchiveSearch() {
+  const m = document.getElementById('archive-search-modal');
+  if (!m) return;
+  m.style.display = 'flex';
+  const q = document.getElementById('archive-q');
+  if (q && !q.value) q.value = document.getElementById('filter').value.trim();
+  runArchiveSearch();
+}
+
+function closeArchiveSearch() {
+  const m = document.getElementById('archive-search-modal');
+  if (m) m.style.display = 'none';
+}
+
+async function runArchiveSearch() {
+  const q = (document.getElementById('archive-q')?.value || '').trim();
+  const list = document.getElementById('archive-results');
+  const stats = document.getElementById('archive-stats');
+  if (!list) return;
+  list.innerHTML = '<div style="padding:8px;color:var(--txt2)">Searching…</div>';
+  try {
+    const r = await fetch('/api/history/archive/search?limit=300&q=' + encodeURIComponent(q));
+    const data = await r.json();
+    if (!r.ok) { list.innerHTML = `<div style="padding:8px;color:var(--txt2)">${esc(data.error || 'archive unavailable')}</div>`; return; }
+    const st = data.stats || {};
+    if (stats) stats.textContent = `${data.results.length} hit(s) · dropped ${st.dropped || 0}`;
+    list.innerHTML = data.results.map(h => `<div class="archive-hit" data-id="${h.archive_id}"
+        style="padding:3px 8px;cursor:pointer;border-bottom:1px solid var(--bdr);font-family:monospace"
+        onclick="showArchiveEntry(${Number(h.archive_id)})">
+        <span style="color:var(--txt3)">${esc(h.run_id)}</span>
+        <b>${esc(h.method)}</b> ${esc(h.status ?? '')} ${esc(h.url)}</div>`).join('')
+      || '<div style="padding:8px;color:var(--txt2)">No matches.</div>';
+  } catch (err) {
+    list.innerHTML = `<div style="padding:8px;color:var(--red)">${esc(String(err))}</div>`;
+  }
+}
+
+async function showArchiveEntry(id) {
+  const pre = document.getElementById('archive-detail');
+  if (!pre) return;
+  const r = await fetch('/api/history/archive/' + id);
+  const e = await r.json();
+  if (!r.ok) { pre.textContent = e.error || 'not found'; return; }
+  const hdrs = h => Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+  pre.textContent = `${e.method} ${e.url}\n${hdrs(e.request_headers)}\n\n${e.request_body || ''}`
+    + `\n\n──── ${e.status} (${e.run_id}) ────\n${hdrs(e.response_headers)}\n\n${e.response_body || ''}`;
+}
+
 function _matchesHistorySearch(e, q) {
   if (!q) return true;
   if (_historySearchIds && _historySearchIds.has(e.id)) return true;

@@ -303,6 +303,39 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         ids = await asyncio.to_thread(search_entries, store.all_entries(), q)
         return {"query": q, "ids": ids}
 
+    @router.get("/api/history/archive/search")
+    async def search_archive(q: str = "", host: str = "", run_id: str = "",
+                             status: Optional[int] = None, limit: int = 100):
+        """Full-text search across the durable archive — every run, not just
+        this process. Terms are matched literally (no FTS syntax)."""
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        settings = getattr(store, "_settings", None)
+        rows = await asyncio.to_thread(ts.search, q, host=host, run_id=run_id,
+                                       status=status, limit=limit)
+        if settings is not None:
+            rows = [r for r in rows if settings.is_in_scope(r["url"])]
+        return {"results": rows, "stats": ts.stats()}
+
+    @router.get("/api/history/archive/runs")
+    async def archive_runs():
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        return {"runs": await asyncio.to_thread(ts.runs), "stats": ts.stats()}
+
+    @router.get("/api/history/archive/{archive_id}")
+    async def archive_entry(archive_id: int):
+        ts = getattr(store, "traffic_store", None)
+        if ts is None:
+            return JSONResponse({"error": "traffic archive disabled"}, status_code=404)
+        rec = await asyncio.to_thread(ts.get, archive_id)
+        settings = getattr(store, "_settings", None)
+        if rec is None or (settings is not None and not settings.is_in_scope(rec["url"])):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return rec
+
     @router.post("/api/history/import/har")
     async def import_history_har(request: "Request"):
         """Import a HAR 1.2 file into the history (4-G): ≤256 MiB body,

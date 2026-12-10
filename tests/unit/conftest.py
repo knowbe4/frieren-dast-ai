@@ -17,6 +17,8 @@ built without the `.env` file.
 import os
 
 os.environ.setdefault("DAST_DISABLE_DOTENV", "1")
+# Unit tests never write the durable traffic archive in the real ~/.dast-ai.
+os.environ.setdefault("DAST_TRAFFIC_DB", "0")
 
 import ipaddress  # noqa: E402
 import socket  # noqa: E402

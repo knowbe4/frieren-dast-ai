@@ -287,6 +287,18 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         return {"ok": True, "name": session.name, "role": session.role,
                 "cookie_count": len(session.cookies), "auth_headers": sorted(session.auth_headers)}
 
+    @router.get("/api/named-sessions/diff")
+    async def diff_named_sessions(a: str, b: str):
+        """Structural diff of two named sessions: which cookies and
+        auth headers carry the identity, which JWT claims differ — names and
+        claim keys only, never values."""
+        from dast.session.session_diff import diff_sessions
+        by_name = {s.name: s for s in store.get_named_sessions()}
+        missing = [n for n in (a, b) if n not in by_name]
+        if missing:
+            return JSONResponse({"error": f"unknown session(s): {', '.join(missing)}"}, status_code=404)
+        return diff_sessions(by_name[a], by_name[b]).to_dict()
+
     @router.delete("/api/named-sessions/{name}")
     async def delete_named_session(name: str):
         ok = store.delete_named_session(name)

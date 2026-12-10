@@ -934,6 +934,18 @@ _PLANNER_PARAMS_TOTAL_CHARS = 2400
 _PLANNER_PARAM_VALUE_CHARS = 60
 
 
+def _sessions_distinct(sessions) -> bool:
+    """Two saved sessions that carry the same identity (one login
+    saved twice) make every cross-account replay a self-replay — skip the
+    cross-session agents instead of spending the endpoint budget on noise."""
+    try:
+        from dast.session.session_diff import any_distinct_pair
+        return any_distinct_pair(list(sessions))
+    except Exception as exc:  # noqa: BLE001 — never lose coverage to a diff bug
+        logger.debug("session diff failed; assuming distinct", error=str(exc))
+        return True
+
+
 def _planner_param_listing(params: List[dict]) -> str:
     parts: List[str] = []
     used = 0
@@ -1096,7 +1108,8 @@ def _select_attack_types_for_params(
     # Cross-session IDOR needs TWO named sessions to replay between — the agent
     # hard-gates on the same prerequisite; adding it when the prerequisite exists
     # lights up the cross-tenant coverage dimension deterministically.
-    if len(getattr(target, "named_sessions", None) or []) >= 2:
+    _sessions = getattr(target, "named_sessions", None) or []
+    if len(_sessions) >= 2 and _sessions_distinct(_sessions):
         candidate_types.add("cross_session_idor")
         # bfla (4-B): admin-looking surfaces replayed with the other session —
         # GET/HEAD only (the agent hard-gates; state-changing methods never sent).

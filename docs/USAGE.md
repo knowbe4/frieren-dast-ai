@@ -1,0 +1,171 @@
+# Usage
+
+## First run
+
+```bash
+make proxy                  # asks you to confirm authorization; AUTHORIZED=1 skips the prompt
+```
+
+1. The dashboard opens at `http://127.0.0.1:8088`.
+2. Set your browser's HTTP and HTTPS proxy to `127.0.0.1:8080`, or use Discovery >
+   Manual Browse, which opens a browser already routed through the proxy.
+3. Trust the CA once: [INSTALL](INSTALL.md#trust-the-proxy-ca).
+4. Browse the target. Requests appear in Proxy > HTTP history, findings in Findings.
+
+| Task | Command |
+|---|---|
+| Other ports | `make proxy PROXY_PORT=9090 DASHBOARD_PORT=9099` |
+| Log in before scanning | `make proxy AUTH_URL=https://app.example.com/login USERNAME=me PASSWORD=secret` |
+| Is it running | `make status` |
+| Stop | Ctrl+C, or `make stop` from another shell |
+
+A busy port makes the proxy take the next free one and print a WARNING; update your
+browser if that happens. `AUTH_URL`, `USERNAME` and `PASSWORD` are read from the make
+command line only, never from the environment. Logs: `~/.dast-ai/logs/`.
+
+## CLI tools through the proxy
+
+```bash
+eval "$(uv run dast-ai proxy-env)"
+```
+
+This sets `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the CA variables read by curl,
+Python, Node, git, pip and the AWS CLI. Options: `--proxy-port`, `--shell fish|powershell`.
+
+Run it in a separate shell, never in the one that starts Frieren. Frieren's own HTTP
+clients read `HTTPS_PROXY` too, so its LLM calls and its upstream requests would go back
+into its own proxy.
+
+## Desktop app
+
+```bash
+make desktop-install        # once, about 200 MB of Electron
+make desktop                # add AUTHORIZED=1 to skip the authorization dialog
+```
+
+The window runs `uv run dast-ai proxy` in the repo and shows the dashboard. Busy ports
+are replaced by free ones. Packaged builds (`make desktop-dist-mac`, `desktop-dist-linux`,
+`desktop-dist-win`) still need uv and this checkout. Developer notes:
+[desktop/README.md](../desktop/README.md).
+
+## Named sessions
+
+Multi-account agents (cross-session IDOR, the authorization ladder) need two or more
+named sessions with different roles. Create them in Discovery > Manual Browse >
+Multi-User Testing, or from cookies and headers you already have:
+
+```bash
+curl -s http://127.0.0.1:8088/api/named-sessions -H 'Content-Type: application/json' \
+  -d '{"name": "alice", "role": "user", "domain": "app.example.com", "cookies": {"session": "abc"}}'
+```
+
+`GET /api/named-sessions` lists them; `GET /api/named-sessions/diff?a=alice&b=bob` shows
+which cookies, headers and JWT claims differ. They live in memory: a restart drops
+them.
+
+## Scheduler
+
+Recurring autonomous copilot runs. A running `dast-ai proxy` fires them; the CLI only
+edits `~/.dast-ai/schedules.json`.
+
+```bash
+uv run dast-ai schedule add --name nightly --every 1440 \
+  --run-json '{"objective": "Map and test the app", "focus_hosts": ["app.example.com"]}'
+uv run dast-ai schedule list
+uv run dast-ai schedule enable nightly --off
+uv run dast-ai schedule remove nightly
+```
+
+`--run-json` takes the body of `POST /api/copilot/autonomous`. The minimum interval is 5
+minutes, and a schedule never overlaps itself. The same actions are on `/api/schedules`.
+`DAST_SCHEDULER=0` stops the proxy from firing schedules.
+
+## WebSockets
+
+The proxy relays WebSocket upgrades and captures the frames of in-scope connections.
+
+- Proxy > WebSockets lists connections and messages. Edit a message and replay it on a
+  fresh socket (`POST /api/websocket/replay`). Out-of-scope URLs are refused.
+- Scans of a captured handshake run `cswsh` (cross-site hijacking) and `ws_injection`
+  (SQLi and XSS payloads in JSON message fields).
+
+## Traffic archive
+
+Every completed request is also written to `~/.dast-ai/traffic.db` (SQLite, mode 600,
+oldest rows pruned past 200,000). Search past runs with Proxy > HTTP history > Past runs,
+or `GET /api/history/archive/search?q=...`. `DAST_TRAFFIC_DB=0` turns it off.
+
+## Out-of-band callbacks
+
+Blind checks (SSRF, XXE, command injection, deserialization) need a callback server.
+Choose it in Settings > AI & Models > Out-of-band Collaborator:
+
+| Backend | Use |
+|---|---|
+| `local` (default) | a listener on this machine; the target must be able to reach it |
+| `interactsh` | an interactsh server; empty URL means the public servers, a third party |
+
+`INTERACTSH_SERVER` and `INTERACTSH_TOKEN` prefill that setting but never enable it. The
+Extras > Interactions tab and the `oob_generate` tool always use interactsh:
+`INTERACTSH_SERVER` first, then the public servers.
+
+## Match and replace
+
+Settings > Scope & Rules > Match & Replace rewrites requests and responses. Rules are
+saved in `~/.dast-ai/proxy-settings.json`.
+
+| Field | Values |
+|---|---|
+| `type` | `header`, `body`, `url`, `hmac` |
+| `scope` | `request`, `response`, `both` |
+| matchers | `methods`, `host` (exact or `*.example.com`), `url_regex`, `status` (responses only) |
+
+An `hmac` rule re-signs a request after every other rule and your own edits, so apps that
+verify a body signature accept the tampered request. It applies to requests only.
+`match` is the signature header, `replace` the signed message (default `{body}`;
+placeholders `{method}`, `{path}`, `{query}`, `{body}`, `{header:NAME}`).
+
+```bash
+curl -s http://127.0.0.1:8088/api/settings/match-replace -H 'Content-Type: application/json' \
+  -d '{"type": "hmac", "scope": "request", "host": "api.example.com", "match": "X-Signature",
+       "replace": "{method}\n{path}\n{body}", "hmac_key": "secret", "hmac_alg": "sha256",
+       "hmac_encoding": "hex"}'
+```
+
+`hmac_alg`: `sha256`, `sha1`, `sha512`. `hmac_encoding`: `hex`, `base64`. `hmac_prefix`
+(up to 32 characters) goes before the digest. The key is never shown back.
+
+## MCP server
+
+`dast-ai mcp` serves Frieren's tools over stdio to an AI client. Start the proxy first,
+then register it in the client:
+
+```json
+{
+  "mcpServers": {
+    "frieren": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/frieren-dast-ai", "dast-ai", "mcp",
+               "--proxy-port", "8080", "--dashboard-port", "8088"]
+    }
+  }
+}
+```
+
+Out-of-scope requests wait for approval in the dashboard. Tool list:
+[REFERENCE](REFERENCE.md#mcp-tools).
+
+## Validate a report
+
+Replays the findings of a written report against a live target. No proxy needed.
+
+```bash
+make validate REPORT=report.md TARGET=https://app.example.com BROWSE=1
+```
+
+| Variable | Does |
+|---|---|
+| `BROWSE=1`, `COOKIE="name=value"`, `AUTH_URL=` + `USERNAME=` + `PASSWORD=` | how to authenticate |
+| `ONLY="idor xss"` | limit the attack types |
+| `SOURCE=` + `GITLAB_TOKEN=` | source code for context (path or GitLab URL) |
+| `OUTPUT=`, `CONFIDENCE=`, `LOGIN_TIMEOUT=` | JSON output file, validator threshold, login wait |

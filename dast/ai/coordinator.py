@@ -1121,9 +1121,17 @@ def _select_attack_types_for_params(
 
     # Filter by host intelligence
     result = []
-    for at in candidate_types:
+    _retest = getattr(host_intel, "allow_suppressed_retest", None) if host_intel else None
+    from urllib.parse import urlparse as _up
+    _path = _up(target.url).path or "/"
+    for at in sorted(candidate_types):
         if at in ineffective and at not in effective:
-            continue  # consistently failed, no new signal — skip
+            # Consistently failed, no new signal — skip, unless the periodic
+            # re-test is due (a suppressed type can never clear itself otherwise).
+            if callable(_retest) and _retest(at, _path):
+                logger.info("Re-testing suppressed attack type %s on %s", at, _path)
+                result.append(at)
+            continue
         if waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective:
             continue  # WAF blocks everything for this type — escalated in _run_inner
         result.append(at)

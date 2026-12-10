@@ -79,20 +79,36 @@ class ScheduleBook:
         data = _read_json(self.state_path, {})
         return data if isinstance(data, dict) else {}
 
-    def add(self, name: str, every_minutes: int, run: dict, enabled: bool = True) -> dict:
-        if not name.strip():
-            raise ValueError("name required")
-        if int(every_minutes) < MIN_INTERVAL_MINUTES:
-            raise ValueError(f"every_minutes must be >= {MIN_INTERVAL_MINUTES}")
+    def validate(self, name: str, every_minutes, run: dict) -> Optional[str]:
+        """The reason these params would be rejected (as a deliberate message),
+        or None. Same checks as :meth:`add`, in the same order with identical
+        messages, so a caller (the API) can surface a controlled error without
+        catching — and leaking — a raw exception string."""
+        name = name.strip()
+        if not name:
+            return "name required"
+        try:
+            every = int(every_minutes)
+        except (TypeError, ValueError):
+            return "every_minutes must be an integer"
+        if every < MIN_INTERVAL_MINUTES:
+            return f"every_minutes must be >= {MIN_INTERVAL_MINUTES}"
         error = validate_run(run)
         if error:
-            raise ValueError(f"invalid run: {error}")
-        defs = self.definitions()
-        if any(d.get("name") == name for d in defs):
-            raise ValueError(f"schedule {name!r} already exists")
-        sched = {"id": uuid.uuid4().hex[:10], "name": name.strip(),
+            return f"invalid run: {error}"
+        if any(d.get("name") == name for d in self.definitions()):
+            return f"schedule {name!r} already exists"
+        return None
+
+    def add(self, name: str, every_minutes: int, run: dict, enabled: bool = True) -> dict:
+        name = name.strip()  # the stored (and looked-up) form — dedupe on it too
+        problem = self.validate(name, every_minutes, run)
+        if problem:
+            raise ValueError(problem)
+        sched = {"id": uuid.uuid4().hex[:10], "name": name,
                  "every_minutes": int(every_minutes), "run": run, "enabled": bool(enabled),
                  "created_at": time.time()}
+        defs = self.definitions()
         defs.append(sched)
         _write_json(self.defs_path, defs)
         return sched
@@ -186,7 +202,11 @@ class RunScheduler:
     async def loop(self, interval_s: float = 30.0) -> None:
         while True:
             try:
-                await asyncio.to_thread(self.tick)
+                # On the event loop, NOT in a worker thread: launch() ends in
+                # CopilotService.run_autonomous, which spawns the driver task with
+                # get_running_loop() and mutates loop-owned store state. The file
+                # I/O here is two small JSON files.
+                self.tick()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Scheduler tick failed", error=str(exc))
             await asyncio.sleep(interval_s)

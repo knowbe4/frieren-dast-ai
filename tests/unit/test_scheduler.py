@@ -1,7 +1,9 @@
 """Recurring autonomous runs."""
 
 import asyncio
+import contextlib
 import json
+import threading
 
 import pytest
 from click.testing import CliRunner
@@ -63,6 +65,12 @@ class TestScheduleBook:
         book.defs_path.parent.mkdir(parents=True, exist_ok=True)
         book.defs_path.write_text("{not json")
         assert book.definitions() == []
+
+    def test_duplicate_name_check_ignores_surrounding_whitespace(self, book) -> None:
+        book.add("n", 60, _RUN)
+        with pytest.raises(ValueError, match="already exists"):
+            book.add("  n ", 60, _RUN)
+        assert len(book.definitions()) == 1
 
 
 class TestRunScheduler:
@@ -133,6 +141,28 @@ class TestRunScheduler:
         assert sched.tick() == [] and launched == []
         assert "invalid run" in book.listing()[0]["last_error"]
 
+    async def test_loop_launches_on_the_event_loop(self, book) -> None:
+        # The loop ticks ON the event loop (not in a worker thread) so launch()
+        # can spawn the driver task with get_running_loop().
+        launched = []
+
+        def launch(run):
+            asyncio.get_running_loop()  # raises if not on the loop
+            launched.append(threading.get_ident())
+            return "s0"
+
+        book.add("n", 10, _RUN)
+        sched = RunScheduler(book, launch, lambda sid: False, _Clock())
+        task = asyncio.create_task(sched.loop(3600))
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while not launched and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert launched == [threading.get_ident()]
+        assert book.listing()[0]["last_error"] is None
+
 
 def test_is_running_reads_session_and_autonomous_status() -> None:
     class _Svc:
@@ -177,3 +207,31 @@ def test_routes(tmp_path, monkeypatch) -> None:
         assert c.post("/api/schedules/n/enabled", json={"enabled": False}).json() == {"ok": True}
         assert c.delete("/api/schedules/n").json() == {"ok": True}
         assert c.delete("/api/schedules/n").status_code == 404
+
+
+def test_route_error_messages(tmp_path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from dast.proxy.dashboard_server import build_app
+    from dast.proxy.session_store import SessionStore
+
+    async def _noop(ctx):
+        return None
+
+    monkeypatch.setattr("dast.proxy.api.status_routes.prefetch_ai_status", _noop)
+    monkeypatch.setattr("dast.proxy.scheduler._dir", lambda: tmp_path)
+    app = build_app(store=SessionStore(), scan_queue=asyncio.Queue())
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        # Non-integer every_minutes: a controlled message, never a raw exception.
+        for bad in ("abc", [1]):
+            r = c.post("/api/schedules", json={"name": "x", "every_minutes": bad, "run": _RUN})
+            assert r.status_code == 400 and r.json()["error"] == "every_minutes must be an integer"
+        # The other deliberate messages are preserved.
+        assert ">=" in c.post("/api/schedules",
+                              json={"name": "x", "every_minutes": 1, "run": _RUN}).json()["error"]
+        assert "unexpected field" in c.post(
+            "/api/schedules",
+            json={"name": "x", "every_minutes": 30,
+                  "run": {"objective": "x", "profle": "a"}}).json()["error"]
+        assert c.post("/api/schedules", json={"name": "dup", "every_minutes": 30, "run": _RUN}).status_code == 200
+        assert "already exists" in c.post(
+            "/api/schedules", json={"name": "dup", "every_minutes": 30, "run": _RUN}).json()["error"]

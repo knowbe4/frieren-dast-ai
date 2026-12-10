@@ -14,6 +14,9 @@ from fastapi.responses import JSONResponse
 
 from dast.proxy.api.context import DashboardContext
 from dast.proxy.scheduler import ScheduleBook
+from dast.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 def make_router(ctx: DashboardContext, book: ScheduleBook | None = None) -> APIRouter:
@@ -34,11 +37,18 @@ def make_router(ctx: DashboardContext, book: ScheduleBook | None = None) -> APIR
         run = body.get("run")
         if not isinstance(run, dict):
             return JSONResponse({"error": "run must be an autonomous-run object"}, status_code=400)
+        name = str(body.get("name") or "")
+        every = body.get("every_minutes") or 0
+        # Deliberate, controlled validation messages (never a raw exception string,
+        # which could echo internal detail — CodeQL py/stack-trace-exposure).
+        problem = schedules.validate(name, every, run)
+        if problem:
+            return JSONResponse({"error": problem}, status_code=400)
         try:
-            sched = schedules.add(str(body.get("name") or ""), int(body.get("every_minutes") or 0),
-                                  run, enabled=bool(body.get("enabled", True)))
+            sched = schedules.add(name, int(every), run, enabled=bool(body.get("enabled", True)))
         except (TypeError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            logger.warning("schedule add failed", error=str(exc))
+            return JSONResponse({"error": "schedule could not be added"}, status_code=400)
         return {"schedule": sched}
 
     @router.delete("/api/schedules/{key}")

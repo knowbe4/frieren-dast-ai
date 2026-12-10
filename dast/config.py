@@ -14,6 +14,50 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # unit tests depend on that machine's config and hit the no-network guard.
 _ENV_FILE = None if os.environ.get("DAST_DISABLE_DOTENV") else ".env"
 
+# This project's variables that are read straight from os.environ (not Settings
+# fields), so a value set only in .env would otherwise be ignored. Only these
+# names are copied into the process environment; the rest of .env (API keys,
+# AWS credentials) stays private to Settings and is never exported to child
+# processes such as the browser.
+_DOTENV_SHELL_VARS = frozenset({
+    "BROWSER_HEADLESS",
+    "DAST_PROBE_DELAY_MS",
+    "DAST_PROFILES_KEY",
+    "DAST_SCHEDULER",
+    "DAST_SSO_DOMAINS",
+    "DAST_TEST_ACCOUNT_SUFFIXES",
+    "DAST_TRAFFIC_DB",
+    "GATEWAY_JWT",
+    "GATEWAY_KEYCHAIN_SERVICE",
+})
+
+
+def export_dotenv_shell_vars(env_file: Optional[str] = ".env") -> list[str]:
+    """Copy the allowlisted variables from ``env_file`` into os.environ.
+
+    The shell always wins (setdefault semantics); empty values are skipped;
+    DAST_DISABLE_DOTENV=1 or a missing file loads nothing. Returns the names
+    exported (never the values)."""
+    if not env_file or os.environ.get("DAST_DISABLE_DOTENV"):
+        return []
+    from dotenv import dotenv_values
+    try:
+        values = dotenv_values(env_file, encoding="utf-8")
+    except OSError:
+        return []
+    exported = []
+    for name in sorted(_DOTENV_SHELL_VARS):
+        value = values.get(name)
+        if value and name not in os.environ:
+            os.environ[name] = value
+            exported.append(name)
+    return exported
+
+
+# Runs before any reader: every entry point imports this module first, and
+# active_checks reads DAST_PROBE_DELAY_MS at import time.
+export_dotenv_shell_vars(_ENV_FILE)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(

@@ -353,6 +353,9 @@ class SessionStore:
         # Session-wide scan intelligence — accumulated across all endpoints/hosts.
         # The Coordinator reads and writes this on every scan.
         self.session_intelligence = SessionIntelligence()
+        # SAML/OIDC flows seen in traffic — in memory only, never persisted (tokens).
+        from dast.session.sso_tracker import SsoTracker
+        self.sso_tracker = SsoTracker()
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -579,6 +582,7 @@ class SessionStore:
         service_graph = self.service_graph
         discovery_engine = self.discovery_engine
         session_intelligence = self.session_intelligence
+        sso_tracker = getattr(self, "sso_tracker", None)
         loop = self._loop
         plugin_manager = getattr(self, "_plugin_manager", None)
         store_ref = self
@@ -597,6 +601,11 @@ class SessionStore:
                 discovery_engine.observe_entry(entry)
             except Exception as exc:
                 logger.warning("Background discovery analysis failed", host=entry.host, error=str(exc))
+            if sso_tracker is not None:
+                try:
+                    sso_tracker.observe(entry)
+                except Exception as exc:
+                    logger.warning("Background SSO flow analysis failed", host=entry.host, error=str(exc))
             # Feed every completed in-scope entry into session intelligence.
             # Extracts deterministic signals (auth headers, WAF, rate limits,
             # endpoint inventory) so the coordinator has context before the

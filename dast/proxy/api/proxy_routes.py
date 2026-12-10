@@ -164,6 +164,20 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             headers={"Content-Disposition": "attachment; filename=dast-ai-ca.crt"},
         )
 
+    @router.get("/api/proxy-env")
+    async def get_proxy_env(shell: str = "sh"):
+        """Env vars that route the operator's CLI tools through this proxy and
+        trust its CA (curl, requests/httpx, node, git, pip, aws)."""
+        from dast.proxy.proxy_env import proxy_env, render
+        if ctx.ca is None:
+            return JSONResponse({"error": "CA not available"}, status_code=404)
+        host = ctx.proxy_host if ctx.proxy_host not in ("0.0.0.0", "::") else "127.0.0.1"
+        try:
+            env = proxy_env(host, ctx.proxy_port, ca_cert_path=ctx.ca.ca_cert_path)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return {"env": env, "script": render(env, shell if shell in ("sh", "fish", "powershell") else "sh")}
+
     @router.post("/api/client-error")
     async def client_error(body: dict):
         from dast.utils.logger import get_logger

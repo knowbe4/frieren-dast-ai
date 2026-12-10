@@ -897,6 +897,26 @@ def schedule_enable(key, off):
     click.echo(f"{'Disabled' if off else 'Enabled'} {key}.")
 
 
+@main.command("proxy-env")
+@click.option("--proxy-port", default=8080, show_default=True, help="Port of the running Frieren proxy")
+@click.option("--proxy-host", default="127.0.0.1", show_default=True, help="Host of the running Frieren proxy")
+@click.option("--shell", "shell_name", type=click.Choice(["sh", "fish", "powershell"]), default="sh",
+              show_default=True, help="Output syntax")
+def proxy_env_cmd(proxy_port, proxy_host, shell_name):
+    """
+    Print env vars that route your CLI tools through Frieren and trust its CA.
+
+    Covers curl, Python requests/httpx, Node, git, pip and the AWS CLI in one go
+    (each reads a different CA variable). Usage: eval "$(dast-ai proxy-env)".
+    """
+    from dast.proxy.proxy_env import proxy_env, render
+    try:
+        env = proxy_env(proxy_host, proxy_port)
+    except FileNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(render(env, shell_name))
+
+
 @main.command()
 @click.option("--proxy-port", default=8080, show_default=True, help="Proxy port of the running Frieren instance")
 @click.option("--dashboard-port", default=8088, show_default=True, help="Dashboard port of the running Frieren instance")

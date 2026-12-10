@@ -70,6 +70,37 @@ _METADATA_TARGET_RE = re.compile(
 _SECRET_VALUE_RE = re.compile(r"([A-Za-z0-9+/=_.\-]{24,})")
 
 
+# Structural shapes of real cloud-metadata documents. A payload URL
+# echoed back, a docs page or an error never carries these key/line SETS, so a
+# match that is absent from the baseline proves the server fetched metadata.
+_META_JSON_SHAPES = (
+    ("aws_iam_credentials", ("AccessKeyId", "SecretAccessKey", "Token")),
+    ("aws_identity_document", ("accountId", "instanceId", "region")),
+    ("azure_instance_metadata", ("azEnvironment", "vmId", "subscriptionId")),
+)
+_META_INDEX_SHAPES = (
+    ("aws_metadata_index", {"ami-id", "instance-id", "instance-type", "local-ipv4",
+                            "hostname", "placement/", "security-groups", "iam/"}, 3),
+    ("gcp_metadata_index", {"instance/", "project/", "oslogin/"}, 2),
+    ("alibaba_metadata_index", {"instance-id", "region-id", "zone-id", "image-id",
+                                "vpc-id", "private-ipv4"}, 3),
+)
+
+
+def _metadata_structure(text: str) -> Optional[str]:
+    """Name of the cloud-metadata document shape in ``text``, or None."""
+    if not text:
+        return None
+    for label, keys in _META_JSON_SHAPES:
+        if all(re.search(rf'"{re.escape(k)}"\s*:', text) for k in keys):
+            return label
+    lines = {ln.strip() for ln in text.splitlines() if ln.strip()}
+    for label, names, need in _META_INDEX_SHAPES:
+        if len(lines & names) >= need:
+            return label
+    return None
+
+
 def _redact_secrets(text: str) -> str:
     """Redact credential-shaped values to a 6-char prefix + marker."""
     return _SECRET_VALUE_RE.sub(lambda m: m.group(1)[:6] + "…[redacted]", text)
@@ -224,6 +255,7 @@ class SsrfAgent(VulnAgent):
             return None
 
         sent_oob: List[tuple] = []
+        baseline_cache: dict = {}
         for payload, token in payloads_to_try:
             resp = await self._send_probe(target, client, param, payload)
             sent_oob.append((payload, token, resp))
@@ -247,22 +279,40 @@ class SsrfAgent(VulnAgent):
                 # no full secrets) so the finding demonstrates readable impact
                 # instead of mere detection.
                 extract_data = None
+                structural = None
                 if _METADATA_TARGET_RE.search(payload):
                     extract_data = {
                         "note": "cloud metadata readable via SSRF (GET read-only; capped + redacted)",
                         "metadata_body": _redact_secrets(resp.text)[:800],
                     }
+                    shape = _metadata_structure(resp.text)
+                    if shape:
+                        if "baseline" not in baseline_cache:
+                            base = await self._send_probe(target, client, param, param.get("value", ""))
+                            baseline_cache["baseline"] = base.text if base is not None else None
+                        base_text = baseline_cache["baseline"]
+                        # Proof only when the original request does NOT already
+                        # return that document (and we could fetch the baseline).
+                        if base_text is not None and _metadata_structure(base_text) != shape:
+                            structural = shape
+                            extract_data["structure"] = shape
                 return AgentFinding(
                     title="Server-Side Request Forgery (SSRF) — Internal Response Detected",
                     severity="critical",
                     cwe="CWE-918",
                     attack_type="ssrf",
-                    evidence=f"Internal service response pattern detected in body for payload {payload!r}",
+                    evidence=(
+                        f"Internal service response pattern detected in body for payload {payload!r}"
+                        + (f"; response has the structure of a real cloud metadata document "
+                           f"({structural}) absent from the baseline" if structural else "")
+                    ),
                     payload=payload,
                     parameter=param["name"],
                     url=target.url,
                     request_method=target.method,
-                    bypass_validation=False,
+                    # Structural metadata match absent from the baseline is a
+                    # deterministic proof; a bare signature match is not.
+                    bypass_validation=bool(structural),
                     raw_request=raw_request,
                     raw_response=raw_response,
                     extracted_data=extract_data,

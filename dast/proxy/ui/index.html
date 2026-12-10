@@ -1207,6 +1207,16 @@
         <div style="color:var(--txt2);font-size:11px">No coverage recorded yet — run a scan.</div>
       </div>
 
+      <!-- Validator audit trail (9b) -->
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+        <h3 style="margin:0">Validator verdicts</h3>
+        <span style="font-size:10px;color:var(--txt2)">candidates the validator did not confirm — audit only, never findings</span>
+        <button class="tbtn" onclick="clearValidatorVerdicts()" style="margin-left:auto">Clear</button>
+      </div>
+      <div id="ai-validator-verdicts" style="margin-bottom:20px">
+        <div style="color:var(--txt2);font-size:11px">No rejected or held candidates yet.</div>
+      </div>
+
     </div>
     </div><!-- end ai-sub-settings -->
 

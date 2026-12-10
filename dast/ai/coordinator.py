@@ -901,6 +901,25 @@ def _waf_suppressed_attack_types(host_intel: Optional[object]) -> List[str]:
     )
 
 
+def _audit_verdict(finding: "AgentFinding", target: "CheckTarget", confidence: float,
+                   verdict: str, reason: str) -> None:
+    """Structured record of a candidate the validator did not confirm (9b).
+    Audit only — never changes the verdict; best-effort, never fails a scan."""
+    try:
+        from dast.ai.validator_audit import audit
+        audit.record(
+            url=getattr(finding, "url", "") or getattr(target, "url", ""),
+            method=getattr(target, "method", ""),
+            attack_type=getattr(finding, "attack_type", ""),
+            title=getattr(finding, "title", ""),
+            confidence=confidence or 0.0,
+            verdict=verdict,
+            reason=reason,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("validator audit record failed", error=str(exc))
+
+
 # Planner prompt budget for the parameter listing. The planner used to see only
 # the first 10 params, so with an LLM in the loop the 11th onward could never be
 # picked out as interesting. Budget by characters instead of item count: names
@@ -1984,6 +2003,8 @@ class Coordinator:
                         if isinstance(result, BaseException):
                             logger.warning("Validation error — finding NOT confirmed",
                                            title=finding.title, error=str(result))
+                            _audit_verdict(finding, target, 0.0, "error",
+                                           f"Validation error: {result}")
                             continue
                         if result:
                             confirmed.append(finding)
@@ -2253,6 +2274,8 @@ class Coordinator:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Replan validation error — not confirmed",
                                    title=finding.title, error=str(exc))
+                    _audit_verdict(finding, target, 0.0, "error",
+                                   f"Validation error: {exc}")
                     continue
                 if ok and finding.title not in confirmed_titles:
                     confirmed.append(finding)
@@ -2784,4 +2807,9 @@ class Coordinator:
             logger.warning("Finding rejected by validator", title=finding.title,
                            attack_type=finding.attack_type, confidence=confidence,
                            reason=(reasoning or "")[:300])
+            _audit_verdict(
+                finding, target, confidence,
+                "held_for_review" if getattr(finding, "needs_review", False) else "rejected",
+                reasoning or "",
+            )
         return confirmed

@@ -209,6 +209,14 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 except Exception as exc:
                     logger.warning("Active plugins failed", url=entry.url, error=str(exc))
 
+            # SSO keep-alive: refresh an OIDC access token that is about to
+            # expire before the adapter builds the target (the adapter swaps it in).
+            try:
+                from dast.session.sso_keepalive import ensure_fresh_sso_bearer
+                await ensure_fresh_sso_bearer(runner._store, entry)
+            except Exception as exc:
+                logger.warning("SSO keep-alive failed", url=entry.url, error=str(exc))
+
             # Read the live listener port at build time: a runtime rebind can
             # move it after the worker started.
             target = _entry_to_check_target(entry, store=runner._store,

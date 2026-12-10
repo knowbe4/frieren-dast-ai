@@ -486,12 +486,23 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         try:
             from dast.session.auth_provider import bearer_needs_swap, collect_host_bearer, rec_is_fresh
             _auth_key = next((k for k in target_headers if k.lower() == "authorization"), None)
+            _swapped = False
             if _auth_key and bearer_needs_swap(target_headers[_auth_key]):
                 from urllib.parse import urlparse as _urlparse_bearer
                 _rec = collect_host_bearer(store, _urlparse_bearer(entry.url).hostname or "")
                 if rec_is_fresh(_rec) and f"Bearer {_rec['token']}" != target_headers[_auth_key]:
                     target_headers[_auth_key] = f"Bearer {_rec['token']}"
+                    _swapped = True
                     logger.info("Scan target Bearer refreshed before expiry", url=entry.url)
+            # Nothing fresher in history — use the token the OIDC refresh grant
+            # obtained for the flow that issued this Bearer (the scan worker ran the grant
+            # just before building the target; this lookup sends nothing).
+            if _auth_key and not _swapped:
+                from dast.session.sso_keepalive import replacement_bearer
+                _fresh = replacement_bearer(store, target_headers[_auth_key])
+                if _fresh:
+                    target_headers[_auth_key] = f"Bearer {_fresh}"
+                    logger.info("Scan target Bearer replaced by OIDC refresh", url=entry.url)
         except Exception as exc:
             logger.debug("Bearer refresh for scan target failed", url=entry.url, error=str(exc))
 

@@ -167,7 +167,19 @@ async def test_escaping_echo_server_yields_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_baseline_that_always_errors_is_not_reported() -> None:
+async def test_baseline_that_always_errors_is_not_reported(monkeypatch) -> None:
+    # The verdict compares the baseline, each probe and its quote-escaped twin.
+    # With the fixture's short idle window, an answer that lands late on a
+    # loaded runner reads as "no error" and fakes a differential. Every message
+    # here gets exactly one answer: wait for it (bounded) instead.
+    from dast.agents import ws_injection_agent
+    from dast.proxy import ws_replay
+
+    async def _until_answered(*args, **kwargs):
+        kwargs.update(idle_s=5.0, timeout=10.0, max_responses=1)
+        return await ws_replay.replay_messages(*args, **kwargs)
+
+    monkeypatch.setattr(ws_injection_agent, "replay_messages", _until_answered)
     handler, _ = _server(lambda raw: "You have an error in your SQL syntax (always)")
     findings = await _run(handler, ['{"q":"hello"}'])
     assert [f for f in findings if f.attack_type == "sqli"] == []

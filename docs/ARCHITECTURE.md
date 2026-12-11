@@ -56,7 +56,15 @@ Browser (or automated crawler)
 [HTTPS MITM Proxy]            dast/proxy/proxy_server.py
   - Intercepts all HTTP/HTTPS
   - TLS termination via per-host CA-signed certificate
-  - Strips internal headers before forwarding
+  - Strips internal headers before forwarding. The internal tags
+    (x-dast-source / x-dast-crawler / x-dast-payload) are honoured only when
+    the request proves it is Frieren's (dast/proxy/internal_auth.py): HTTP
+    clients send a per-run secret as proxy credentials (Proxy-Authorization
+    on the request or CONNECT, never forwarded or stored; the MCP server
+    reads it from a 0600 file under ~/.dast-ai/run/), and Frieren's own
+    browsers connect to a second loopback-only browser listener. Tags without
+    proof (e.g. set by page JavaScript) are removed, so intercept and match &
+    replace apply and history records the request as "proxy"
   - Clients not on loopback (listener bound to 0.0.0.0 / a LAN IP) are never
     relayed to this machine: loopback and 0.0.0.0 on any port, and this host's
     own addresses on Frieren's ports, get a 403

@@ -33,6 +33,7 @@ import asyncio
 import json
 from typing import Any, Dict, List, Tuple
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -199,7 +200,7 @@ async def _probe_operation(
             req_headers["x-dast-source"] = str(_source)
 
             async with httpx.AsyncClient(
-                proxy=ctx.proxy_url, verify=False, follow_redirects=False,
+                proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=False,
                 timeout=_REQUEST_TIMEOUT,
             ) as client:
                 resp = await client.post(

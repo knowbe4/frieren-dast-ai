@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Callable, List, Optional
 
+from dast.proxy.internal_auth import browser_proxy_server
 from dast.proxy.session_store import SessionStore
 from dast.utils import read_only as read_only_policy
 from dast.utils.logger import get_logger
@@ -128,7 +129,9 @@ async def proxied_browser_context(
             except Exception as exc:  # noqa: BLE001 — logging must never break a crawl
                 logger.debug("browser_session: log_cb failed", error=str(exc))
 
-    proxy_url = f"http://127.0.0.1:{proxy_port}"
+    # The proxy's browser listener: connections there prove the crawler tag is
+    # Frieren's (dast/proxy/internal_auth.py).
+    proxy_url = browser_proxy_server(proxy_port)
     request_count: List[int] = [0]
 
     # When a copilot run has an active login-profile (named) session, that session

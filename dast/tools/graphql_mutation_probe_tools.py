@@ -28,6 +28,7 @@ import json
 from typing import Any, Dict
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.graphql.query_builder import build_operation
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
@@ -153,7 +154,7 @@ async def _graphql_mutation_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dic
     import httpx
     pace_token = await noise_governor.acquire(urlparse(url).hostname or url)
     try:
-        async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False, timeout=30.0) as client:
+        async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False, timeout=30.0) as client:
             resp = await client.request(method, url, headers=headers,
                                         content=json.dumps(body).encode("utf-8"))
         text = resp.text

@@ -19,6 +19,7 @@ import json
 import re
 from typing import Any, Dict, List, Tuple
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -133,7 +134,7 @@ async def _graphql_fuzz(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
     source_label = getattr(ctx, "source_label", None) or "agent"
 
     async with httpx.AsyncClient(
-        proxy=ctx.proxy_url, follow_redirects=False,
+        proxy=with_proxy_auth(ctx.proxy_url), follow_redirects=False,
         timeout=httpx.Timeout(20.0), verify=False,
     ) as client:
         for op_key, body, headers in batch:

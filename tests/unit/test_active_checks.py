@@ -6,6 +6,7 @@ Network calls are mocked via respx — no real HTTP traffic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pytest
 import httpx
@@ -16,11 +17,14 @@ from dast.scanners.active_checks import (
     CheckTarget,
     _HostConcurrencyLimiter,
     _HostScanGate,
+    _REDIRECT_PAYLOADS,
+    _fmt_http_pair,
     _inject_body,
     _inject_cookie,
     _inject_header,
     _inject_path,
     _inject_query,
+    _send,
     check_xss,
     check_sqli,
     check_open_redirect,
@@ -627,8 +631,8 @@ class TestCheckOpenRedirect:
         "https://evil.example.com./",
         "https:///evil.example.com",
         # Tab-prefixed, "http:host" and "https:host" Locations make httpx itself
-        # raise InvalidURL, so they never reach this check; test_canaries covers
-        # them on the helper.
+        # raise: TestOpenRedirectUnparseableLocation covers them through the
+        # real client.
     ])
     async def test_redirect_to_payload_host_is_reported(self, location):
         findings = await self._run_with_location(location)
@@ -643,6 +647,98 @@ class TestCheckOpenRedirect:
     ])
     async def test_reflection_without_leaving_the_site_is_not_reported(self, location):
         assert await self._run_with_location(location) == []
+
+
+@pytest.mark.asyncio
+class TestOpenRedirectUnparseableLocation:
+    """Locations httpx refuses to parse (it builds the follow-up request even
+    when not following) must still reach the check, through the real client."""
+
+    @staticmethod
+    async def _run(base: str, location: str):
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(302, headers={"location": location}, text="moved")
+
+        target = CheckTarget(
+            method="GET", url=f"{base}/login", headers={}, body=None,
+            params=[{"name": "next", "location": "query", "value": "/home"}],
+        )
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+            findings = await asyncio.wait_for(check_open_redirect(target, client), 10)
+        return findings, seen
+
+    @pytest.mark.parametrize("base,location", [
+        ("http://target.test", "https:evil.example.com"),
+        ("https://target.test", "http:evil.example.com"),
+        ("https://target.test", "\tHTTPS://evil.example.com"),
+        ("https://target.test", "https:///evil.example.com"),
+    ])
+    async def test_browser_quirk_location_is_reported(self, base, location):
+        findings, seen = await self._run(base, location)
+        assert [f.attack_type for f in findings] == ["open_redirect"]
+        assert len(seen) == 1  # sent once, stopped at the first hit
+
+    @pytest.mark.parametrize("base,location", [
+        ("https://target.test", "http://[::1"),
+        ("https://target.test", "https:evil.example.com"),  # same scheme: relative path
+    ])
+    async def test_unparseable_location_off_canary_is_not_reported(self, base, location):
+        findings, seen = await self._run(base, location)
+        assert findings == []
+        assert len(seen) == len(_REDIRECT_PAYLOADS)
+
+    async def test_send_returns_the_read_response(self):
+        async def body():
+            yield b"mov"
+            yield b"ed"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            # A streamed body, as from a real connection: it must be read before
+            # httpx closes the response on the Location error.
+            return httpx.Response(302, headers={"location": "http:evil.example.com"}, content=body())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await _send(client, "GET", "https://target.test/a", {}, None)
+        assert resp is not None and resp.status_code == 302
+        assert resp.headers["location"] == "http:evil.example.com"
+        assert resp.text == "moved"
+        assert str(resp.request.url) == "https://target.test/a"
+        assert resp.elapsed.total_seconds() >= 0
+        req_text, resp_text = _fmt_http_pair(resp)
+        assert req_text.startswith("GET https://target.test/a")
+        assert "location: http:evil.example.com" in resp_text and resp_text.endswith("moved")
+
+    async def test_parseable_redirect_is_unchanged(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"location": "/next"}, text="moved")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await _send(client, "GET", "https://target.test/a", {}, None)
+        assert resp.status_code == 302 and resp.text == "moved"
+        assert str(resp.next_request.url) == "https://target.test/next"
+
+    async def test_followed_redirects_still_follow(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/a":
+                return httpx.Response(302, headers={"location": "/b"})
+            return httpx.Response(200, text="landed")
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+            resp = await _send(client, "GET", "https://target.test/a", {}, None)
+        assert resp.status_code == 200 and resp.text == "landed"
+        assert [r.status_code for r in resp.history] == [302]
+
+    async def test_other_protocol_errors_still_drop_the_probe(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.RemoteProtocolError("peer closed", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            assert await _send(client, "GET", "https://target.test/a", {}, None) is None
 
 
 # ── taint marker seeding ────────────────────────────────────────────────────

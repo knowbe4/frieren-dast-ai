@@ -571,6 +571,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 {"error": "request body too large to replay (8 MiB cap)"}, status_code=413)
 
         from dast.proxy.api.http_utils import strip_recomputed_headers
+        from dast.proxy.internal_auth import with_proxy_auth
 
         headers = strip_recomputed_headers(dict(entry.request_headers or {}))
         for _internal in ("x-dast-source", "x-dast-crawler", "x-dast-payload"):
@@ -595,7 +596,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         started = _time.monotonic()
         try:
             async with httpx.AsyncClient(
-                proxy=proxy_url, verify=False,
+                # The credential proves the "replay" tag is Frieren's (internal_auth).
+                proxy=with_proxy_auth(proxy_url), verify=False,
                 follow_redirects=bool(opts.get("follow_redirects", False)),
                 timeout=60.0,
             ) as client:

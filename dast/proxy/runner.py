@@ -345,9 +345,11 @@ class ProxyRunner:
         if persisted_port:
             self._proxy_port = persisted_port
         requested_proxy_port = self._proxy_port
-        proxy = ProxyServer(self._store, self._ca, self._settings, host=self._proxy_host, port=self._proxy_port, intercept_store=self._intercept_store)
+        proxy = ProxyServer(self._store, self._ca, self._settings, host=self._proxy_host, port=self._proxy_port, intercept_store=self._intercept_store, publish_credential=True)
         await proxy.start()
         self._proxy_server = proxy
+        # The browser listener is a Frieren port too: probes must never target it.
+        _ac.register_local_reserved_ports(proxy._browser_listen_port() or None)
         self._proxy_host = proxy._host
         self._proxy_port = proxy._port
         if self._proxy_port != requested_proxy_port:
@@ -700,6 +702,7 @@ class ProxyRunner:
         new_server = ProxyServer(
             self._store, self._ca, self._settings,
             host=host, port=new_port, intercept_store=self._intercept_store,
+            publish_credential=True,
         )
         try:
             # Bind the exact requested port only (no free-port fallback here): a
@@ -711,6 +714,7 @@ class ProxyRunner:
             restored = ProxyServer(
                 self._store, self._ca, self._settings,
                 host=old_host, port=old_port, intercept_store=self._intercept_store,
+                publish_credential=True,
             )
             await restored.start()
             self._proxy_server = restored

@@ -19,6 +19,7 @@ import json
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.graphql.query_builder import (
     build_argument_value,
     build_selection_set,
@@ -363,7 +364,7 @@ async def _graphql_scope_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[s
     proxy_url = ctx.proxy_url
 
     async with httpx.AsyncClient(
-        proxy=proxy_url, verify=False, timeout=30.0,
+        proxy=with_proxy_auth(proxy_url), verify=False, timeout=30.0,
     ) as client:
         for enum_arg in targets:
             arg_name = enum_arg["name"]

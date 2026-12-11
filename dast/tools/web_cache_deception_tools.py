@@ -26,6 +26,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse, urlunparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.session.auth_provider import attach as _attach
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
@@ -251,7 +252,7 @@ async def _web_cache_deception_probe(ctx: ToolContext, args: Dict[str, Any]) -> 
     winning: Optional[Dict[str, Any]] = None
 
     try:
-        async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False,
+        async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                      follow_redirects=False, timeout=30) as client:
             authed_h = _authed_headers()
 

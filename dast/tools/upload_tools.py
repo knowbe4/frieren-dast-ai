@@ -46,6 +46,7 @@ import json
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -316,7 +317,7 @@ async def _upload_to_presigned_url(ctx: ToolContext, args: Dict[str, Any]) -> Di
         timeout = httpx.Timeout(connect=10.0, read=_UPLOAD_TIMEOUT_SECONDS,
                                 write=_UPLOAD_TIMEOUT_SECONDS, pool=10.0)
         async with httpx.AsyncClient(
-            proxy=getattr(ctx, "proxy_url", None), verify=False,
+            proxy=with_proxy_auth(getattr(ctx, "proxy_url", None)), verify=False,
             follow_redirects=False, timeout=timeout,
         ) as client:
             resp = await client.request("PUT", url, headers=headers or None, content=raw)

@@ -18,6 +18,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **session import rejected files Frieren itself exported (`dast/proxy/dashboard_server.py`,
+  `session_routes.py`)** — 1.0.0 checks every imported entry, but against fixed lists of methods and
+  sources that lacked values Frieren records (`source: "discovery"`, `param-mining`, `probe-diff`,
+  `TRACE`/`TRACK` probes), and one such entry failed the whole file with 400. Method, source and
+  origin are now checked by shape, the type checks are unchanged, and an invalid entry is skipped
+  and reported (`skipped`, `errors`) while the rest import. A file with no valid entry answers 400
+  and leaves the current history untouched. Loading a saved session uses the same filter. Entry ids
+  must be plain tokens and URLs may be up to 64 KiB.
+- **imported entries lost their `origin` (`dast/proxy/session_store.py`)** — `ProxyEntry.from_dict`
+  dropped it, so out-of-scope entries lost the tool that sent them.
+- **history source filter hid entries from tools without a checkbox
+  (`dast/proxy/ui/js/10-state-core.js`)** — `discovery`, `param-mining`, `probe-diff` and `replay`
+  rows were never shown. They follow the Scan or Proxy checkbox, and the first three have their own
+  tag.
 - **open-redirect probes lost responses with a `Location` httpx cannot parse
   (`dast/scanners/active_checks.py`)** — httpx builds the follow-up request for every 3xx and raises
   on values such as `https:host` or a tab-prefixed URL, which browsers do navigate; `_send` returned

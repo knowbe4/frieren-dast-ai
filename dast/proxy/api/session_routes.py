@@ -83,6 +83,25 @@ def _restore_extra(store, data: dict, ctx: "DashboardContext") -> None:
                     logger.debug("failed to restore threat model from session", host=host, error=str(exc))
 
 
+def _filter_session_entries(entries: list, kind: str) -> tuple[list, dict, list, JSONResponse | None]:
+    """Drop invalid entries before the store is touched (loading clears it first).
+
+    Returns (valid entries, report, distinct reasons, error response). ``report``
+    is ``{"skipped": n, "errors": [...]}`` for the route's answer. The error
+    response is set when the file had entries and none is valid: loading it would
+    only wipe the current history, so nothing is replaced (logged here, one line)."""
+    from dast.proxy.dashboard_server import _partition_session_entries, _rejected_entry_errors
+
+    valid, rejected = _partition_session_entries(entries)
+    report = {"skipped": len(rejected), "errors": _rejected_entry_errors(rejected)}
+    reasons = sorted({reason for _, reason in rejected})
+    if entries and not valid:
+        logger.warning(f"Session {kind} rejected: no valid entries", total=len(entries), reasons=reasons)
+        message = f"No valid entries: all {len(rejected)} entries were rejected ({report['errors'][0]})"
+        return valid, report, reasons, JSONResponse({"error": message, **report}, status_code=400)
+    return valid, report, reasons, None
+
+
 def make_router(ctx: DashboardContext) -> APIRouter:
     router = APIRouter()
     store = ctx.store
@@ -145,7 +164,15 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if data is None:
             logger.warning("Session load failed: not found", session_id=session_id)
             return JSONResponse({"error": "session not found"}, status_code=404)
-        entry_count = store.load_from_session_data(data.get("entries", []), data.get("cookies", {}), settings=settings)
+        # A saved file is Frieren's own output but can be copied in from elsewhere,
+        # so its entries pass the same per-entry filter as an import.
+        raw_entries = data.get("entries") or []
+        if not isinstance(raw_entries, list):
+            return JSONResponse({"error": "entries must be a list"}, status_code=400)
+        valid, report, reasons, rejection = _filter_session_entries(raw_entries, "load")
+        if rejection is not None:
+            return rejection
+        entry_count = store.load_from_session_data(valid, data.get("cookies", {}), settings=settings)
         si_data = data.get("session_intelligence")
         if si_data:
             store.load_session_intelligence(si_data)
@@ -153,8 +180,9 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if settings and data.get("settings"):
             _apply_settings_data(settings, data["settings"])
         await _broadcast_all()
-        logger.info("Session loaded", session_id=session_id, name=data.get("name"), entry_count=entry_count)
-        return {"id": data.get("id"), "name": data.get("name", ""), "entry_count": entry_count}
+        logger.info("Session loaded", session_id=session_id, name=data.get("name"), entry_count=entry_count,
+                    skipped=report["skipped"], reasons=reasons)
+        return {"id": data.get("id"), "name": data.get("name", ""), "entry_count": entry_count, **report}
 
     @router.delete("/api/sessions/{session_id}")
     async def delete_session_api(session_id: str):
@@ -178,7 +206,10 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         error = _validate_session_import(body)
         if error:
             return JSONResponse({"error": error}, status_code=400)
-        entry_count = store.load_from_session_data(body.get("entries", []), body.get("cookies", {}))
+        valid, report, reasons, rejection = _filter_session_entries(body.get("entries") or [], "import")
+        if rejection is not None:
+            return rejection
+        entry_count = store.load_from_session_data(valid, body.get("cookies", {}))
         si_data = body.get("session_intelligence")
         if si_data:
             store.load_session_intelligence(si_data)
@@ -186,6 +217,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if settings and body.get("settings"):
             _apply_settings_data(settings, body["settings"])
         await _broadcast_all()
-        return {"id": body.get("id", ""), "name": body.get("name", "Imported session"), "entry_count": entry_count}
+        logger.info("Session imported", entry_count=entry_count, skipped=report["skipped"], reasons=reasons)
+        return {"id": body.get("id", ""), "name": body.get("name", "Imported session"), "entry_count": entry_count,
+                **report}
 
     return router

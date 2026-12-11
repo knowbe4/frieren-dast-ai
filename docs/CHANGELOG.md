@@ -5,6 +5,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- **proxy: internal headers are honoured only with proof (`dast/proxy/internal_auth.py`,
+  `proxy_server.py`)** — a request carrying `x-dast-source` or `x-dast-crawler` skipped intercept
+  and match & replace and was labelled by its tag, and page JavaScript on a target could set those
+  headers on its own requests. The proxy now honours `x-dast-source`, `x-dast-crawler` and
+  `x-dast-payload` only from Frieren itself: HTTP clients (scanner, agents, copilot tools, replay,
+  the MCP server) send a per-run secret as proxy credentials, and the browsers Frieren launches
+  connect to a second, loopback-only listener. Any other request has the headers removed and is
+  handled as ordinary browser traffic. The secret is never forwarded, stored in history or logged;
+  separate Frieren processes read it from a 0600 file under `~/.dast-ai/run/`, removed when the
+  proxy stops.
+
+### Fixed
+- **open-redirect probes lost responses with a `Location` httpx cannot parse
+  (`dast/scanners/active_checks.py`)** — httpx builds the follow-up request for every 3xx and raises
+  on values such as `https:host` or a tab-prefixed URL, which browsers do navigate; `_send` returned
+  nothing and the redirect could not be reported. The redirect response is kept and returned.
+- **open-redirect agent stopped on a probe without a response
+  (`dast/agents/open_redirect_agent.py`)** — a blocked request, dead host or timeout raised and
+  ended the run; the probe is skipped.
+- **onboarding dialog always showed proxy port 8080 (`dast/proxy/ui/js/98-onboarding.js`)** — it
+  read an element that does not exist. The address comes from `/api/status`, as in the Settings tab.
+
 ## [1.0.0] - 2026-12-10
 
 Versions 0.8.2 and 0.9.0 were development versions and were never released.

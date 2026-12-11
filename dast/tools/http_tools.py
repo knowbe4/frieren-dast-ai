@@ -15,6 +15,7 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils import read_only
@@ -356,7 +357,7 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
         pace_token = await noise_governor.acquire(urlparse(url).hostname or url)
         try:
             async with httpx.AsyncClient(
-                proxy=ctx.proxy_url, verify=False, follow_redirects=follow, timeout=15,
+                proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=follow, timeout=15,
             ) as client:
                 resp = await client.request(
                     method, url, headers=headers or None,
@@ -460,7 +461,7 @@ async def _test_unauth(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]
         from dast.scanners import noise_governor  # noqa: PLC0415 — local import
         pace_token = await noise_governor.acquire(urlparse(url).hostname or url)
         try:
-            async with httpx.AsyncClient(proxy=getattr(ctx, "proxy_url", None),
+            async with httpx.AsyncClient(proxy=with_proxy_auth(getattr(ctx, "proxy_url", None)),
                                          verify=False, follow_redirects=False, timeout=15) as client:
                 resp = await client.request(
                     method, url, headers=headers or None,

@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 import httpx
 
+from dast.proxy.internal_auth import with_proxy_auth as _with_proxy_auth
 from dast.scanners import noise_governor
 from dast.utils.logger import get_logger
 
@@ -369,7 +370,8 @@ def _client(proxy_url: Optional[str] = None, timeout: float = 10.0) -> httpx.Asy
         follow_redirects=False,
         timeout=httpx.Timeout(timeout),
         verify=False,
-        proxy=proxy_url or None,
+        # Proxy credentials prove the tagged probes are Frieren's (internal_auth).
+        proxy=_with_proxy_auth(proxy_url) or None,
         event_hooks={"request": [_guard_self_targeting_request]},
     )
 

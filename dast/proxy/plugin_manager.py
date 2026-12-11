@@ -171,6 +171,8 @@ class PluginManager:
         if not active_plugins:
             return
         import httpx
+
+        from dast.proxy.internal_auth import with_proxy_auth
         timeout = httpx.Timeout(15.0)
         # httpx >= 0.28 takes a single `proxy` (the old `proxies=` mapping was
         # removed); routing through Frieren's proxy records the probes in history.
@@ -178,7 +180,8 @@ class PluginManager:
             verify=False,
             timeout=timeout,
             follow_redirects=True,
-            **({"proxy": proxy_url} if proxy_url else {}),
+            # Proxy credentials prove the tagged probes are Frieren's (internal_auth).
+            **({"proxy": with_proxy_auth(proxy_url)} if proxy_url else {}),
         ) as client:
             for p in active_plugins:
                 try:

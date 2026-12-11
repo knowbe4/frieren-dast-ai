@@ -23,6 +23,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.agents.sqli_exploit import _ERROR_PARSERS, extract_db_facts
 from dast.graphql.variable_fuzzer import _has_graphql_errors, _inject
 from dast.payloads.loader import get_payloads, get_signatures, get_value
@@ -531,7 +532,7 @@ async def _sqli_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
     evidence_snippet = ""
 
     try:
-        async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False,
+        async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                      follow_redirects=False, timeout=30) as client:
             # Baseline (benign value) — to tell a NEW sql error / graphql error from a pre-existing one.
             base = await _send_value(client, "sqli_probe_baseline")
@@ -1123,7 +1124,7 @@ async def _run_mode(mode: str, ctx: ToolContext, args: Dict[str, Any], send_valu
         return {"ok": False, "error": f"mode must be one of {_MODES} or '' for the default probe"}
     import httpx
     try:
-        async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False,
+        async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                      follow_redirects=False, timeout=60) as client:
             async def send(value: str) -> Optional["httpx.Response"]:
                 return await send_value(client, value)

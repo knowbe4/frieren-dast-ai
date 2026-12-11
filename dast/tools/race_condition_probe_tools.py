@@ -26,6 +26,7 @@ import time
 from typing import Any, Dict
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -135,7 +136,7 @@ async def _race_condition_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[
 
     proxy_url = ctx.proxy_url
     # No noise_governor here on purpose: the point is to fire simultaneously, not pace out.
-    async with httpx.AsyncClient(proxy=proxy_url, verify=False, timeout=30.0,
+    async with httpx.AsyncClient(proxy=with_proxy_auth(proxy_url), verify=False, timeout=30.0,
                                  follow_redirects=False) as client:
         results = await asyncio.gather(*[_one(client, i) for i in range(count)])
 

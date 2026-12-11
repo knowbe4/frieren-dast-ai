@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from dast.browser.login_strategies.base import LOGIN_PATHS as _SHARED_LOGIN_PATHS
 from dast.browser.sso_domains import sso_domains as _sso_domains
+from dast.proxy.internal_auth import browser_proxy_server
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -30,6 +31,7 @@ logger = get_logger(__name__)
 # denotes external/manual browsing. The proxy reads this x-dast-source request header to set
 # the entry source and strips it before forwarding upstream (dast/proxy/proxy_server.py);
 # this is the same mechanism send_request / browser_fetch already use to tag their traffic.
+# The proxy honours the tag only because the browser connects to its browser listener.
 _SOURCE_HEADER = "x-dast-source"
 _SOURCE_LABEL = "copilot"
 
@@ -236,7 +238,9 @@ class AgentBrowser:
             pw = await self._pw_ctx.__aenter__()
             self._browser = await pw.chromium.launch(
                 headless=self._headless,
-                proxy={"server": f"http://127.0.0.1:{self._proxy_port}"},
+                # The proxy's browser listener: connections there prove the
+                # x-dast-source tag below is Frieren's (dast/proxy/internal_auth.py).
+                proxy={"server": browser_proxy_server(self._proxy_port)},
                 args=["--ignore-certificate-errors"],
             )
             if not self._headless:

@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.session import subapp_map
 from dast.session.auth_provider import scan_history_bearer
 from dast.tools.base import Tool, register
@@ -126,7 +127,7 @@ async def _get_app_token(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
     if not token:
         cookie = _cookie_header(ctx, host)
         try:
-            async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False,
+            async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                          follow_redirects=True, timeout=15) as client:
                 resp = await client.get(session_url, headers={
                     "Cookie": cookie, "X-Requested-With": "XMLHttpRequest",
@@ -150,7 +151,7 @@ async def _get_app_token(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
     probe_status: Optional[int] = None
     if probe_path:
         try:
-            async with httpx.AsyncClient(proxy=ctx.proxy_url, verify=False,
+            async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                          follow_redirects=False, timeout=15) as client:
                 pr = await client.post(f"https://{host}{probe_path}", headers={
                     "Authorization": f"Bearer {token}", "X-Requested-With": "XMLHttpRequest",

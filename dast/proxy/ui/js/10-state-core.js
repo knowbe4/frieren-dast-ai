@@ -829,7 +829,18 @@ const _SRC_TAG = Object.assign(Object.create(null), {
   copilot:        '<span class="src-tag src-copilot"  title="Autonomous copilot request">copilot</span>',
   imported:       '<span class="src-tag src-imported" title="Imported finding replay">import</span>',
   replay:         '<span class="src-tag src-proxy"    title="Operator replay through the proxy (mini-Repeater)">replay</span>',
+  discovery:      '<span class="src-tag src-scan"     title="Content discovery (forced browsing)">disc</span>',
+  'param-mining': '<span class="src-tag src-scan"     title="Hidden parameter mining">params</span>',
+  'probe-diff':   '<span class="src-tag src-scan"     title="Probe-diff pair (break vs repaired input)">diff</span>',
   'out-of-scope': '<span class="src-tag src-oos"      title="Outside configured scope">oos</span>',
+});
+
+// History source filter: labels without a checkbox of their own follow the
+// closest one, and any other label follows "proxy" (as its tag does), so an
+// entry is never hidden just because its tool has no checkbox.
+const _SRC_FILTER_GROUP = Object.assign(Object.create(null), {
+  imported: 'proxy', replay: 'proxy',
+  discovery: 'scan', 'param-mining': 'scan', 'probe-diff': 'scan',
 });
 
 // Entry fields can come from an imported session file (untrusted JSON), so the
@@ -1051,14 +1062,14 @@ function applyFilterRow(tr, e) {
   const showCopilot = document.getElementById('chk-src-copilot')?.checked ?? true;
   const showOos     = document.getElementById('chk-src-oos').checked;
   const src = e.source || 'proxy';
-  const srcOk = (src === 'proxy'          && showProxy)
-             || (src === 'browse'         && showBrowse)
-             || (src === 'crawler'        && showCrawler)
-             || (src === 'agent'          && showAgent)
-             || (src === 'scan'           && showScan)
-             || (src === 'copilot'        && showCopilot)
-             || (src === 'imported'       && showProxy)
-             || (src === 'out-of-scope'   && showOos);
+  const group = _SRC_FILTER_GROUP[src] || src;
+  const srcOk = group === 'browse'       ? showBrowse
+              : group === 'crawler'      ? showCrawler
+              : group === 'agent'        ? showAgent
+              : group === 'scan'         ? showScan
+              : group === 'copilot'      ? showCopilot
+              : group === 'out-of-scope' ? showOos
+              : showProxy;
   const show = srcOk
              && _matchesHistorySearch(e, q)
              && (selHost === null || e.host === selHost)

@@ -34,11 +34,14 @@ class _Server:
     """Echo server that records handshake headers and supports a setup
     message: until the client sends "40" it answers "not-joined"."""
 
-    def __init__(self) -> None:
+    def __init__(self, greeting: "str | None" = None) -> None:
         self.handshakes: list[dict] = []
+        self.greeting = greeting
 
     async def handler(self, ws) -> None:
         self.handshakes.append({k.lower(): v for k, v in ws.request.headers.raw_items()})
+        if self.greeting is not None:
+            await ws.send(self.greeting)
         joined = False
         try:
             async for message in ws:
@@ -66,8 +69,15 @@ def test_build_replay_handshake_splits_headers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_replay_sends_tampered_message_with_captured_headers() -> None:
-    origin_server = _Server()
+async def test_replay_sends_tampered_message_with_captured_headers(monkeypatch) -> None:
+    # Each step gets exactly one server message (greeting, "40ok", the echo), so
+    # collect one per step and stop on arrival: a fixed silence window let a
+    # late "40ok" on a loaded runner spill into the tampered message's answers.
+    # The long windows only bound a broken run.
+    from dast.proxy import ws_replay
+
+    monkeypatch.setattr(ws_replay, "PREAMBLE_IDLE_S", 5.0)
+    origin_server = _Server(greeting="0{}")
 
     def select_subprotocol(connection, offered):
         return "chat" if "chat" in offered else None
@@ -82,10 +92,10 @@ async def test_replay_sends_tampered_message_with_captured_headers() -> None:
              "sec-websocket-protocol": "chat", "sec-websocket-key": "stale",
              "x-custom": "1"},
             ["40", '{"msg":"<tampered>"}'],
-            settings=_Scope(), capture=capture, idle_s=0.3,
+            settings=_Scope(), capture=capture, idle_s=5.0, timeout=10.0, max_responses=1,
         )
     assert result.ok, result.error
-    assert result.preamble_responses[-1]["data"] == "40ok"
+    assert [r["data"] for r in result.preamble_responses] == ["0{}", "40ok"]
     assert result.response_texts() == ['echo:{"msg":"<tampered>"}']
     [handshake] = origin_server.handshakes
     assert handshake["cookie"] == "session=abc"

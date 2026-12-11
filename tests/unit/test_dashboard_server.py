@@ -241,3 +241,22 @@ def test_build_app_returns_fastapi_app_and_serves_ui(tmp_path, monkeypatch):
 
 async def _noop_prefetch(ctx):
     return None
+
+
+def test_status_reports_the_real_proxy_listener(monkeypatch):
+    """The onboarding dialog and the Settings tab read the proxy address from
+    /api/status; it must be the listener's, not the 8080 default."""
+    from fastapi.testclient import TestClient
+    from dast.ai import bedrock_client
+    from dast.proxy.dashboard_server import build_app
+    from dast.proxy.session_store import SessionStore
+    import asyncio
+
+    monkeypatch.setattr("dast.proxy.api.status_routes.prefetch_ai_status", _noop_prefetch)
+    monkeypatch.setattr(bedrock_client, "get_active_provider", lambda: "anthropic")
+    app = build_app(store=SessionStore(), scan_queue=asyncio.Queue(),
+                    proxy_port=18555, proxy_host="127.0.0.2")
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        status = client.get("/api/status").json()
+    assert (status["proxy_host"], status["proxy_port"]) == ("127.0.0.2", 18555)

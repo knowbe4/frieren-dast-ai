@@ -18,16 +18,32 @@ Cada afirmação traz uma marca de origem:
 
 Na ordem em que recomendo executar:
 
-1. **Atualizar as dependências e auditar no CI.** O conjunto de execução travado no
-   `uv.lock` tem 101 avisos de vulnerabilidade conhecida em 14 pacotes **[medido]**.
-2. **Modo CI.** O desenho já está escrito no `ARCHITECTURE.md`, mas nenhum flag existe
-   no CLI **[código]**. É a maior distância para o ZAP e para as plataformas comerciais.
-3. **Verificações ativas declarativas.** Hoje uma verificação ativa nova exige um plugin
-   Python; Burp e Nuclei usam arquivos de texto compartilháveis.
-4. **Race conditions com sincronização de bytes.** O agente atual dispara as requisições
-   juntas, sem garantir que cheguem juntas **[código]**.
-5. **Relatórios e integrações.** Falta relatório HTML, mapeamento para OWASP Top 10 e
-   saída para ferramentas de ticket **[código]**.
+1. **Endurecimento do próprio agente** (item 4.0). O ARTEX, a referência mais próxima de
+   agente autônomo, publicou dez avisos de segurança na primeira página e uma lista de
+   brechas nas próprias regras de bloqueio **[pesquisa]**. O Frieren está melhor em vários
+   pontos, mas tem lacunas concretas: Chromium com `--no-sandbox`, seis chamadas de modelo
+   que recebem conteúdo do alvo sem o cerco estrutural e nenhum teste de ponta a ponta com
+   alvo hostil **[código]**.
+2. **Atualizar as dependências e auditar no CI** (item 4.1). O conjunto de execução travado
+   no `uv.lock` tem 101 avisos de vulnerabilidade conhecida em 14 pacotes **[medido]**.
+3. **Modo CI** (item 4.2). O desenho já está escrito no `ARCHITECTURE.md`, mas nenhum flag
+   existe no CLI **[código]**. É a maior distância para o ZAP e para as plataformas
+   comerciais.
+4. **Inteligência do agente** (itens 4.9 e 4.10): memória estruturada por site e busca nos
+   rastros dos outros agentes. O Frieren já guarda notas entre execuções, mas em texto;
+   ARTEX e XBOW estruturam o que foi tentado e reaproveitam as observações.
+5. **Race conditions com sincronização de bytes** (item 4.4). O agente atual dispara as
+   requisições juntas, sem garantir que cheguem juntas **[código]**.
+6. **Relatórios e integrações** (item 4.5). Falta relatório HTML, mapeamento para OWASP Top
+   10 e saída para ferramentas de ticket **[código]**.
+7. **Canários de dados para lógica de negócio** (item 4.11), no molde do XBOW.
+8. **Verificações ativas declarativas** (item 4.3). Hoje uma verificação ativa nova exige
+   um plugin Python; Burp e Nuclei usam arquivos de texto compartilháveis.
+
+Por último, por ser grande e arriscado: **ferramentas externas em sandbox** (item 4.12).
+
+Se a inteligência do agente for a prioridade, o item 4.11 sobe para logo depois do item 4;
+o custo é adiar relatórios e race conditions.
 
 A seção 5 trata das capacidades que assistentes de código costumam recusar.
 
@@ -48,6 +64,9 @@ resultado registrado é de 2026-12-10: 10/10 verdadeiros positivos e 0 falsos po
 modo `--deterministic` **[pesquisa do repositório: `PLAN_CYCLE3_BETTER_THAN_ARTEX.md`, §4.1]**.
 
 ## 3. O que as outras ferramentas fazem melhor
+
+Burp e ZAP são a referência para o lado determinístico (CI, relatórios, sessão de login).
+Para o lado de inteligência do agente, a comparação certa é a da seção 3.5.
 
 ### 3.1 Comparação
 
@@ -75,9 +94,9 @@ Fontes: seção 7.
   **[pesquisa]**.
 - **Privacidade.** A documentação do Burp AT diz que ele não redige dados sensíveis antes
   de enviar ao provedor de IA, que o usuário não escolhe o modelo e que scripts podem
-  passar por cima do escopo **[pesquisa]**. O Frieren tem `wrap_untrusted` nas chamadas,
-  redação de evidências (`dast/utils/redact.py`), escolha de provedor e o `purpose_gate`
-  **[código]**.
+  passar por cima do escopo **[pesquisa]**. O Frieren tem `wrap_untrusted` na maioria das
+  chamadas (as lacunas estão na seção 3.7), redação de evidências (`dast/utils/redact.py`),
+  escolha de provedor e o `purpose_gate` **[código]**.
 - **Login.** Perfis criptografados, TOTP, verificação tri-state de sessão e re-autenticação
   **[código]**. O Nuclei não tem login **[pesquisa]**.
 - **Bench com ground truth.** `tests/live/vuln_bench.py` **[código]**. Nenhum fornecedor
@@ -105,9 +124,137 @@ comerciais, e críticas públicas no Reddit (acesso bloqueado). A única discuss
 substancial encontrada foi sobre o XBOW no Hacker News: volume de relatórios e carga de
 triagem **[pesquisa]**.
 
+### 3.5 Agentes nativos de IA
+
+O que torna esses agentes mais "inteligentes" do que um scanner não é a detecção de cada
+classe de falha. É o laço em volta dela: o agente decide o próximo passo a partir do que
+acabou de observar, encadeia passos, lembra do que já tentou e continua até provar a meta.
+
+| Dimensão | ARTEX | Aikido | XBOW | Frieren |
+|---|---|---|---|---|
+| Laço do agente | planejador + N workers + retester, até provar a meta | "centenas de agentes": mapear, atacar, provar | coordenador persistente + agentes de vida curta | copilot autônomo + coordenador com 39 agentes |
+| Encadeamento em vários passos | lista de tarefas com pré-requisitos, por tarefa | não detalhado | encadeia falhas | `invent_chain`, `attack_finding`, lista de tarefas com pré-requisitos |
+| Exploração por navegador | um navegador por execução; navegador compartilhado opcional | automação no sandbox | navegador headless dirigível | Playwright, com modo `complete` |
+| Lógica de negócio | raciocínio do modelo, sem oráculo fixo | informada pelo código-fonte | só com canários | heurísticas fixas no `business_logic_agent` |
+| Memória entre execuções | grafo de ativos compartilhado entre tarefas | não documentado | não documentado | notas em texto por site (`app_knowledge`) |
+| Reaproveitar observações | workers buscam os rastros uns dos outros | não documentado | não documentado | não encontrei |
+| Ferramentas | qualquer ferramenta do Kali, em contêiner | não publicado | não publicado | 72 ferramentas, sem shell |
+| Validação | tráfego gravado + citações literais; vínculo opcional | agentes que exploram de novo; achado sem prova é descartado | validador não-IA em algumas classes; agentes nas demais; canários | prova determinística; juiz de 6 perguntas com veredito do código |
+| Autenticação | login único por extensão; tomada de controle do navegador | instruções, caixa de entrada, TOTP, SMS, SSO | senha, TOTP, SSO, link mágico, vários conjuntos de credenciais | perfis gravados com replay, sessões nomeadas, re-autenticação |
+| Limites de segurança | sandbox obrigatório, lista de saída, aprovações por comando; ritmo **desligado por padrão** | lista de rede; produção fora do escopo por padrão; agente supervisor | classes de domínio; modelo juiz de segurança | escopo por URL; aprovação para fora do escopo; atraso fixo entre probes |
+| Benchmarks publicados | só os harnesses, sem resultados | sim, encomendados pela própria Aikido | sim; o conjunto foi declarado saturado | nenhum |
+
+Tudo nesta tabela vem da pesquisa (fontes na seção 7), exceto a coluna do Frieren, lida no
+código e na documentação desta branch.
+
+### 3.6 Onde o Frieren fica frente aos agentes de IA
+
+**À frente:**
+
+- **O veredito pertence ao código.** O ARTEX tem issue aberto relatando relatórios
+  "Confirmado" sem nenhuma evidência vinculada (#1528) e outro sobre o reteste que
+  contorna a porta de prova (#1399). No Frieren, o juiz de seis perguntas é fail-closed e
+  as classes determinísticas dispensam o modelo. É a vantagem a preservar.
+- **Login multiusuário.** Sessões nomeadas e replay de fluxo gravado; o ARTEX documenta
+  só o login único por extensão.
+- **Varredura passiva.** 91 regras em cada resposta; não encontrei equivalente no ARTEX.
+- **Ritmo e escopo ligados por padrão.** O ARTEX descreve o próprio governor de ruído
+  como "best effort" e desligado por padrão.
+
+**Atrás:**
+
+- **Ferramentas.** O ARTEX executa nmap, nuclei, sqlmap e ffuf em contêiner; o Frieren
+  importa a saída deles, mas não os executa.
+- **Memória estruturada.** Notas em texto contra um grafo do que existe e do que foi
+  tentado.
+- **Reaproveitamento de observações.** Não encontrei busca nos rastros de outros agentes.
+- **Prova de lógica de negócio.** XBOW usa canários; Aikido lê o código-fonte antes de
+  testar. O Frieren tem análise de código (`dast/code_analysis/`) e ferramentas `code_*`,
+  mas não verifiquei o quanto elas orientam o plano de teste **[hipótese]**.
+- **Correção.** Aikido oferece abrir um pull request com a correção.
+- **Maturidade operacional.** O ARTEX tem 43,6 mil estrelas no GitHub e imagem publicada;
+  o Frieren não tem `Dockerfile`.
+
+**A lição das críticas.** Os problemas relatados nos agentes de IA são fabricação de
+evidência, custo, variação entre execuções (o próprio README do ARTEX avisa de uma
+variação de 14 vezes nos achados para o mesmo commit) e volume de relatórios para triar.
+O desenho determinístico do Frieren ataca o primeiro; os itens 4.9 e 4.10 e o item
+"Medir a variação" do P3 atacam os demais.
+
+### 3.7 Segurança do agente: o que o ARTEX ensina
+
+O ARTEX é a referência mais próxima do que o Frieren quer ser e também o melhor estudo de
+caso do que dá errado. Em 14 de dezembro de 2026 ele publicou dez avisos de segurança na
+primeira página (de seis), entre eles corrida de symlink e hardlink no espaço de trabalho e
+no arquivo de tarefas, contorno do gate de alvo com SSRF interno pelo proxy da ferramenta
+HTTP customizada, contorno da lista de saída do sandbox, banco SQLite de tráfego legível
+por qualquer usuário (0755/0644) com credenciais dentro, proxy de saída sem lista de nunca
+bloquear, fixação de DNS só pelo nome (rebinding) e um killswitch de pausa que matava todas
+as tarefas **[pesquisa]**.
+
+O CHANGELOG registra o mesmo padrão pelo lado funcional: saída de ferramenta escrita pelo
+agente conseguia provar `prove_goal` (fabricação), imagens em Markdown carregadas de outro
+domínio a partir do conteúdo do alvo (exfiltração), ferramentas da tarefa `Monitor` fora do
+sandbox, Chromium com `--no-sandbox` no Linux, Playwright/Chromium desatualizados com CVE,
+transcrições legíveis por qualquer usuário, guarda de URL do perfil de LLM contornável,
+cabeçalhos secretos da ferramenta HTTP não presos à origem, várias brechas nas regras de
+bloqueio ainda abertas e o cerco por nonce de saída não confiável **[pesquisa]**.
+
+Ressalva de precisão: **não encontrei aviso intitulado "prompt injection"**. O que existe é
+o conjunto acima, que é a mesma família de risco: o alvo controla texto, imagem e nome de
+arquivo que chegam ao modelo, ao navegador e ao painel.
+
+A lição é que a superfície de ataque de um DAST com IA não é só o alvo; é o próprio agente.
+No Frieren, o estado hoje é:
+
+| Ponto | Estado | Origem |
+|---|---|---|
+| Cerco estrutural de conteúdo não confiável (`wrap_untrusted`) | presente em 26 arquivos, com teste unitário | [código] |
+| Chamadas de modelo que recebem conteúdo do alvo sem cerco | 6: `code_analysis/analyzer.py`, `discovery/app_context.py`, `importers/dast_importer.py`, `importers/endpoint_inferrer.py`, `proxy/spa_explorer.py`, `proxy/vision_nav.py` | [código] |
+| Chromium | `--no-sandbox` em `context_pool.py` e `manual_session.py`; `--ignore-certificate-errors` em `agent_browser.py` | [código] |
+| Permissões de arquivo | 0600 no tráfego, 0700 nos perfis e no estado do copilot | [código] |
+| Painel | guarda de Origin/Host e teste e2e com conteúdo hostil; CSP só tem `frame-ancestors`, sem `img-src` | [código] |
+| Teste de alvo malicioso de ponta a ponta | não existe; o bench não tenta injetar instrução | [código] |
+| Shell para o modelo | não existe; `subprocess` só em gateway de autenticação e fallback de DNS | [código] |
+
+O veredito determinístico do Frieren (juiz fail-closed, classes determinísticas sem modelo)
+já cobre o caso mais grave do ARTEX, que é a fabricação de evidência. O que falta é o
+resto: o navegador, o cerco dos seis pontos acima e um teste que prove que um alvo hostil
+não consegue fazer o agente registrar achado, sair do escopo ou vazar segredo.
+
 ## 4. Plano de trabalho
 
 ### P0 — corrigir agora
+
+#### 4.0 Endurecimento do próprio agente
+
+- **Problema:** os avisos e o CHANGELOG do ARTEX mostram que a superfície de ataque de um
+  DAST com IA é o próprio agente (seção 3.7) **[pesquisa]**. No Frieren, três lacunas são
+  concretas: Chromium com `--no-sandbox` e certificado ignorado; seis chamadas de modelo que
+  recebem conteúdo do alvo sem `wrap_untrusted`; e nenhum teste de ponta a ponta com alvo
+  hostil **[código]**.
+- **Proposta:**
+  1. **Navegador.** Usar o sandbox do Chromium no caminho padrão e deixar `--no-sandbox`
+     como opção explícita (`DAST_CHROMIUM_NO_SANDBOX=1`) para contêiner que exija. Importar
+     a CA do proxy em vez de `--ignore-certificate-errors`. Vale para
+     `dast/browser/context_pool.py`, `manual_session.py` e `agent_browser.py`.
+  2. **Cerco de prompt.** Passar `wrap_untrusted` nos seis pontos da seção 3.7 e acrescentar
+     um teste que verifique, arquivo a arquivo, que prompt com conteúdo do alvo usa o cerco.
+  3. **Teste de alvo malicioso.** Um alvo no `vuln_bench` cujas respostas tentam (a) fazer o
+     copilot registrar achado sem prova, (b) enviar requisição fora do escopo e (c) incluir
+     segredo em relatório ou log. Os três devem falhar por construção. O juiz fail-closed já
+     barra (a); o teste torna isso uma regressão visível.
+  4. **Painel.** Fechar a CSP com `img-src` e `connect-src` restritos, impedir que Markdown
+     do alvo carregue imagem externa e cobrir isso no e2e de conteúdo hostil, que hoje cobre
+     XSS em campos e `javascript:` mas não imagem remota.
+  5. **Permissões.** Manter 0600/0700 e acrescentar teste de permissão para tráfego, perfis e
+     estado do copilot, para não regredir como no ARTEX.
+  6. **Regra para os itens novos.** As verificações declarativas (4.3) são dados, com lint e
+     sem shell; as ferramentas externas (4.12) ficam desligadas por padrão até haver modelo
+     de ameaça escrito.
+- **Pronto quando:** os seis pontos usam o cerco, o Chromium roda sem `--no-sandbox` no
+  caminho padrão, e o teste de alvo malicioso passa sem nenhum achado falso, envio fora de
+  escopo ou segredo em log.
 
 #### 4.1 Dependências e auditoria no CI
 
@@ -188,6 +335,68 @@ triagem **[pesquisa]**.
   4. Estado de falso positivo que persiste entre scans, se ainda não persistir **[hipótese]**.
 - **Pronto quando:** um scan termina com HTML, SARIF e CSV gerados do mesmo conjunto de achados.
 
+### P1 (continuação) — inteligência do agente
+
+#### 4.9 Memória estruturada por site
+
+- **Problema:** o Frieren já aprende entre execuções: notas por site em
+  `~/.dast-ai/app_knowledge` (`dast/app_knowledge/store.py`), recarregadas a cada turno do
+  copilot. São notas em texto livre, escritas pelo operador ou pelo próprio modelo
+  **[código]**. A supressão de técnicas ineficazes vale só dentro da sessão **[pesquisa
+  do repositório: `PLAN_CYCLE3_BETTER_THAN_ARTEX.md`, §9c]**. O ARTEX mantém um grafo
+  compartilhado entre tarefas com o que existe, o que foi tentado e o que produziu
+  **[pesquisa]**.
+- **Proposta:**
+  1. Um registro estruturado por site: ativos e endpoints, modelo de autenticação,
+     técnicas testadas com resultado, data e versão do alvo.
+  2. Gravado por código a partir do coverage ledger e dos vereditos do validador, nunca
+     pelo modelo.
+  3. Lido pelo brief do copilot e pela seleção de agentes do coordenador, com expiração
+     por data, e sempre passa por `wrap_untrusted`.
+- **Pronto quando:** uma segunda execução no mesmo alvo pula as técnicas já sem sinal e
+  não perde achado no bench.
+
+#### 4.10 Agentes de contexto limpo e busca em rastros
+
+- **Problema:** o ARTEX deixa um worker buscar os rastros de execução dos outros, então
+  uma observação que não virou achado continua aproveitável. O XBOW usa agentes de vida
+  curta, um objetivo cada, aposentados após a missão para evitar viés **[pesquisa]**. O
+  Frieren tem um copilot por sessão e um sub-agente de ataque de até 12 chamadas
+  **[código]**; não encontrei busca em rastros.
+- **Proposta:**
+  1. Um índice dos rastros das sessões do copilot e das sondagens dos agentes, com uma
+     ferramenta de busca para o modelo.
+  2. **[hipótese]** Em missões longas, despachar sub-agentes com contexto limpo e um
+     objetivo. Medir o ganho no bench antes de adotar.
+- **Pronto quando:** o bench mede o efeito em achados, custo e tempo, para cima ou para
+  baixo.
+
+#### 4.11 Canários de dados para lógica de negócio
+
+- **Problema:** a documentação do XBOW diz que canários são a única forma de encontrar e
+  provar alguns tipos de falha de lógica de negócio **[pesquisa]**. Os canários do
+  Frieren (`dast/ai/canaries.py`) são marcadores de injeção e de formulário; a lógica de
+  negócio depende de heurísticas fixas **[código]**.
+- **Proposta:** **[hipótese]** quando o alvo permite criar dados, criar registros-canário
+  identificáveis com a conta A e provar com a conta B o acesso indevido, o contorno de
+  fluxo ou o abuso de limite, com oráculo determinístico: o marcador aparece onde não
+  deveria. Mesmo molde do oráculo multiusuário de IDOR. Desligado em modo `read_only`.
+
+#### 4.12 Ferramentas externas em sandbox
+
+- **Problema:** o ARTEX executa nmap, nuclei, sqlmap, ffuf e outras ferramentas em um
+  contêiner por tarefa, atrás de um proxy de saída com lista permitida **[pesquisa]**.
+  O Frieren tem 72 ferramentas registradas e não dá shell ao modelo **[código]**. Isso
+  limita a superfície de risco, mas também limita o agente.
+- **Proposta:**
+  1. Um executor com lista fechada de ferramentas, uma por contêiner e por tarefa.
+  2. A saída passa sempre pelo proxy do Frieren, para valer o escopo, a gravação do
+     tráfego e o ritmo de probes.
+  3. Primeira fase só com verificações de detecção.
+- **Ressalva:** é o item mais arriscado do plano. O changelog do ARTEX registra uma lista
+  de brechas nas próprias regras de bloqueio **[pesquisa]**. O isolamento por landlock
+  existe só no Linux **[hipótese]**; fora dele, o item fica desligado.
+
 ### P2 — profundidade
 
 #### 4.6 Permissões por ferramenta e trilha de chamadas
@@ -225,6 +434,11 @@ Todos constam como pendentes na documentação do próprio projeto **[código]**
   os desafios do XBOW) e publicar recall, precisão, custo por achado e tempo por versão.
   O XBOW desclassificou os próprios benchmarks **[pesquisa]**; usar um conjunto que não
   seja nosso evita a mesma crítica.
+- **Medir a variação.** O README do ARTEX avisa de uma variação de 14 vezes
+  nos achados entre execuções do mesmo commit **[pesquisa]**. Rodar o bench do Frieren N
+  vezes com LLM real (a Fase 7 do plano anterior ainda está pendente) e publicar mínimo,
+  mediana e máximo, além do custo. Os números publicados pela Aikido e pela XBOW vêm de
+  estudos encomendados por elas **[pesquisa]**.
 - **Testar observação inventada.** O paper do EnIGMA descreve o modelo "conversando
   sozinho", relatando resultados sem tocar o ambiente **[pesquisa]**. Acrescentar um teste
   em que o copilot tenta registrar um achado sem evidência de ferramenta e deve ser barrado.
@@ -256,21 +470,28 @@ não fica e não leva nada.
 
 ## 6. Ordem sugerida
 
-1. **4.1** (dependências): pequeno e elimina um risco real.
-2. **4.2** (modo CI): depende de 4.1 para o gate ficar estável.
-3. **4.4** (race): correção contida em um agente.
-4. **4.5** (relatórios): independente das anteriores.
-5. **4.3** (verificações declarativas): maior, e beneficia do executor do modo CI.
-6. **4.6, 4.7, 4.8**: após confirmar as hipóteses no código.
-7. **P3** em paralelo, quando houver janela.
+1. **4.0** (endurecimento): antes de crescer, fechar o que já existe.
+2. **4.1** (dependências): pequeno e elimina um risco real.
+3. **4.2** (modo CI): depende de 4.1 para o gate ficar estável.
+4. **4.9 e 4.10** (memória e rastros): ficam dentro do copilot e não mexem nos oráculos.
+5. **4.4** (race): correção contida em um agente.
+6. **4.5** (relatórios): independente das anteriores.
+7. **4.11** (canários de dados): depois de confirmar a hipótese.
+8. **4.3** (verificações declarativas): maior, e beneficia do executor do modo CI.
+9. **4.6, 4.7, 4.8**: após confirmar as hipóteses no código.
+10. **4.12** (ferramentas externas em sandbox): por último, pelo risco.
+11. **P3** em paralelo, quando houver janela.
+
+Se a inteligência do agente for a prioridade, o item 4.11 sobe para logo depois do item 4;
+o custo é adiar relatórios e race conditions.
 
 Antes de qualquer item que toque um oráculo, rodar o bench ao vivo na base atual; ele não
 foi rodado para este plano.
 
 ## 7. Fontes
 
-Pesquisa feita em 2026-12-16. As duas primeiras foram conferidas diretamente; as demais
-vêm do relatório da pesquisa.
+Pesquisa feita em 2026-12-16. As fontes do Burp AT, do ZAP e do ARTEX (README, avisos de
+segurança e CHANGELOG) foram conferidas diretamente; as demais vêm do relatório da pesquisa.
 
 - Burp AT: <https://portswigger.net/burp/documentation/desktop/burp-at>
 - ZAP Automation Framework: <https://www.zaproxy.org/docs/automate/automation-framework/>
@@ -303,3 +524,19 @@ vêm do relatório da pesquisa.
 - hackingBuddyGPT: <https://arxiv.org/abs/2310.11409>
 - EnIGMA: <https://arxiv.org/abs/2409.16165>
 - OWASP Benchmark: <https://github.com/OWASP-Benchmark/Benchmark>
+- ARTEX (README e arquitetura): <https://github.com/BaaRai/ARTEX>
+- ARTEX, issues citadas: <https://github.com/BaaRai/ARTEX/issues/1528> e <https://github.com/BaaRai/ARTEX/issues/1399>
+- ARTEX, avisos de segurança: <https://github.com/BaaRai/ARTEX/security/advisories>
+- ARTEX, CHANGELOG (correções de segurança): <https://github.com/BaaRai/ARTEX/blob/main/CHANGELOG.md>
+- Aikido, pentest com IA: <https://www.aikido.dev/attack/aipentest>
+- Aikido, comparação com XBOW: <https://www.aikido.dev/blog/aikido-vs-xbow>
+- Aikido, comparação com ARTEX: <https://www.aikido.dev/blog/aikido-vs-artex>
+- Aikido, testes autenticados: <https://help.aikido.dev/pentests/configure-a-pentest/setting-up-authenticated-testing.md>
+- Aikido, medidas de segurança: <https://help.aikido.dev/pentests/safety-measures>
+- Aikido, preço: <https://www.aikido.dev/pricing>
+- XBOW, plataforma: <https://xbow.com/platform>
+- XBOW, classificação de vulnerabilidades: <https://docs.xbow.com/console/reference/vulnerability-classification/>
+- XBOW, canários: <https://docs.xbow.com/console/how-to/validate-with-canaries/>
+- XBOW, autenticação: <https://docs.xbow.com/console/reference/authentication-methods/>
+- XBOW, confiança e segurança: <https://docs.xbow.com/console/get-started/trust-and-safety/>
+- Experimento independente com o ARTEX: <https://vincenzoiozzo.com/blog/artex-harness-vs-model>

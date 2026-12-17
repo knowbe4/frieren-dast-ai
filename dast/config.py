@@ -21,6 +21,7 @@ _ENV_FILE = None if os.environ.get("DAST_DISABLE_DOTENV") else ".env"
 # processes such as the browser.
 _DOTENV_SHELL_VARS = frozenset({
     "BROWSER_HEADLESS",
+    "DAST_CHROMIUM_NO_SANDBOX",
     "DAST_PROBE_DELAY_MS",
     "DAST_PROFILES_KEY",
     "DAST_SCHEDULER",

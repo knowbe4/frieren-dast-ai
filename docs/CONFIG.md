@@ -36,6 +36,7 @@ only, **make** = the make command line or the shell. Provider setup: [AI](AI.md)
 | `GATEWAY_JWT` | empty | gateway token when there is no Keychain | env |
 | `GATEWAY_KEYCHAIN_SERVICE` | `Claude Code-credentials` | Keychain entry of the CLI login | env |
 | `BROWSER_HEADLESS` | unset (visible) | copilot browser headless when `true` | env |
+| `DAST_CHROMIUM_NO_SANDBOX` | unset (sandbox on) | `1`: launch Chromium without its sandbox; only for containers that cannot run a sandboxed browser | env |
 | `INTERACTSH_SERVER` | empty (public servers) | interactsh server URL | env |
 | `INTERACTSH_TOKEN` | empty | interactsh auth token | env |
 | `NOISE_PROFILE` | `off` | ignored by `dast-ai proxy`; use the dashboard | env |

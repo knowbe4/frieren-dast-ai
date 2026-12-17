@@ -12,6 +12,7 @@ from typing import AsyncGenerator, Dict, List, Optional
 
 from playwright.async_api import Browser, BrowserContext, Playwright, async_playwright
 
+from dast.browser.launch import launch_chromium
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -37,10 +38,10 @@ class ContextPool:
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(
+        self._browser = await launch_chromium(
+            self._playwright.chromium,
             headless=self._headless,
             args=[
-                "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",

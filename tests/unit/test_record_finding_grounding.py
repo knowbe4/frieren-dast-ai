@@ -52,9 +52,16 @@ def test_record_finding_warns_when_ungrounded():
         "url": "https://never-proxied.example.com/api", "evidence": "oob callback received",
     }))
     assert result["ok"] is True
-    # No real traffic matched -> synthetic last resort, surfaced as a non-fatal warning.
+    # No real traffic matched -> synthetic last resort, surfaced as a non-fatal warning
+    # AND the finding is NOT confirmed (a model cannot fabricate a confirmed finding).
     assert "warning" in result
-    assert store.get_entry(result["entry_id"]).findings[0].get("evidence_synthetic") is True
+    assert result["confirmed"] is False
+    assert result["recorded_as"] == "unverified"
+    stored = store.get_entry(result["entry_id"]).findings[0]
+    assert stored.get("evidence_synthetic") is True
+    assert stored["confirmed"] is False
+    assert stored["confidence"] < 1.0
+    assert stored["validated_by"] == []
 
 
 def test_record_finding_fallback_prefers_real_post_over_empty_get():
@@ -155,16 +162,99 @@ def test_record_finding_mirrors_confirmed_vuln_into_intel():
     copilot PROVED, the same ground truth the deterministic agents feed."""
     store = SessionStore()
     assert store.session_intelligence.peek("shop.example.net") is None
+    e1 = store.new_entry("GET", "https://shop.example.net/api/users/42",
+                         {"host": "shop.example.net"}, None)
+    store.complete_entry(e1, 200, {"content-type": "application/json"},
+                         b'{"id":42,"tenant":"other"}', 5.0)
+    result = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
+        "title": "IDOR on user object", "severity": "high",
+        "url": "https://shop.example.net/api/users/42", "evidence": "foreign object returned",
+        "attack_type": "idor", "parameter": "user_id",
+        "evidence_entry_ids": [e1],
+    }))
+    assert result["ok"] is True
+    assert result["confirmed"] is True
+    assert result["recorded_as"] == "confirmed"
+    intel = store.session_intelligence.peek("shop.example.net")
+    assert intel is not None
+    assert "idor" in intel.effective_attack_types
+    assert intel.confirmed_vulns.get(("/api/users/42", "user_id")) == ["idor"]
+
+
+def test_record_finding_ungrounded_does_not_mirror_into_intel():
+    """An ungrounded (unverified) model finding must not teach the coordinator that a
+    vulnerability was proven."""
+    store = SessionStore()
     result = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
         "title": "IDOR on user object", "severity": "high",
         "url": "https://shop.example.net/api/users/42", "evidence": "foreign object returned",
         "attack_type": "idor", "parameter": "user_id",
     }))
     assert result["ok"] is True
-    intel = store.session_intelligence.peek("shop.example.net")
-    assert intel is not None
-    assert "idor" in intel.effective_attack_types
-    assert intel.confirmed_vulns.get(("/api/users/42", "user_id")) == ["idor"]
+    assert result["confirmed"] is False
+    assert store.session_intelligence.peek("shop.example.net") is None
+
+
+def test_record_finding_rejects_out_of_scope_url():
+    """Handler-level scope gate: even if the session gate is bypassed, a finding for an
+    out-of-scope host is refused (and nothing is recorded)."""
+    store = SessionStore()
+    ctx = ToolContext(store=store)
+    ctx.is_in_scope = lambda url: "in.scope" in url  # type: ignore[method-assign]
+    result = asyncio.run(record_finding_tools._record_finding(ctx, {
+        "title": "SSRF", "severity": "high",
+        "url": "https://evil.example.net/collect", "evidence": "callback received",
+    }))
+    assert result["ok"] is False
+    assert "out of scope" in result["error"]
+    assert store.all_entries() == []
+
+
+def test_record_finding_scrubs_known_host_secrets():
+    """A model echoing a session cookie/token into the finding prose must not persist
+    the secret in the stored finding."""
+    store = SessionStore()
+    secret = "".join(["sess", "_9f8e7d6c", "5b4a3210"])
+    e1 = store.new_entry("GET", "https://example.com/account",
+                         {"Host": "example.com", "Cookie": f"session={secret}"}, None)
+    store.complete_entry(e1, 200, {"content-type": "text/html"},
+                         b"<html>ok</html>", 5.0)
+    # Seed the cookie jar too (Set-Cookie on completion is enough).
+    result = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
+        "title": f"Leak of {secret}", "severity": "high",
+        "url": "https://example.com/account",
+        "evidence": f"response echoed cookie {secret}",
+        "reasoning": f"the token {secret} grants admin",
+        "steps": [{"label": "account", "url": "https://example.com/account",
+                   "note": f"sent cookie {secret}", "entry_id": e1}],
+        "evidence_entry_ids": [e1],
+    }))
+    assert result["ok"] is True
+    finding = store.get_entry(e1).findings[0]
+    for field in ("title", "evidence", "reasoning"):
+        assert secret not in finding[field], field
+        assert "[redacted]" in finding[field]
+    assert secret not in finding["steps"][0]["note"]
+    assert "[redacted]" in finding["steps"][0]["note"]
+    assert secret not in result["title"]
+
+
+def test_captured_placeholder_does_not_ground_a_finding():
+    """An ungrounded finding creates a synthetic placeholder; a later finding citing
+    that placeholder id must still be treated as ungrounded."""
+    store = SessionStore()
+    first = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
+        "title": "fabricated one", "severity": "high",
+        "url": "https://never.example.com/a", "evidence": "trust me",
+    }))
+    assert first["confirmed"] is False
+    second = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
+        "title": "fabricated two", "severity": "high",
+        "url": "https://never.example.com/a", "evidence": "still trust me",
+        "evidence_entry_ids": [first["entry_id"]],
+    }))
+    assert second["confirmed"] is False
+    assert second["recorded_as"] == "unverified"
 
 
 def test_record_finding_without_attack_type_skips_intel_mirror():

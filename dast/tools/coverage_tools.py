@@ -53,6 +53,16 @@ async def _record_coverage(ctx: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     url = str(args.get("url", "")).strip()
     if not url:
         return {"ok": False, "error": "url is required"}
+    # Handler-level scope gate (defense in depth behind the copilot session gate): a
+    # model-supplied url outside scope must not pollute the coverage ledger.
+    is_in_scope = getattr(ctx, "is_in_scope", None)
+    if callable(is_in_scope):
+        try:
+            allowed = bool(is_in_scope(url))
+        except Exception:
+            allowed = False
+        if not allowed:
+            return {"ok": False, "error": "report target is out of scope", "url": url}
     parsed = _up(url)
     host = parsed.hostname or ""
     path = parsed.path or "/"

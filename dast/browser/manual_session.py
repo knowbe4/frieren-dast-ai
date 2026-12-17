@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from dast.browser.interceptor import NetworkInterceptor
+from dast.browser.launch import launch_chromium
 from dast.models import Endpoint, Interaction
 from dast.scanners.crawler import _interaction_to_endpoint, _merge_parameters
 from dast.utils.logger import get_logger
@@ -74,10 +75,10 @@ class ManualBrowseSession:
         self._start_time = time.time()
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
+            browser = await launch_chromium(
+                pw.chromium,
                 headless=False,
                 args=[
-                    "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--window-size=1400,900",
                 ],

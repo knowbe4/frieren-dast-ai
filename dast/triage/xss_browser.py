@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import unquote, urlparse
 
+from dast.browser.launch import launch_chromium
 from dast.triage.auth_wall import looks_like_auth_wall
 from dast.utils.logger import get_logger
 
@@ -350,10 +351,7 @@ def _browser_launch_kwargs(proxy_port: Optional[int]) -> Dict[str, Any]:
     Chromium launch options. Route through the MITM proxy in normal operation;
     skip it when proxy_port is None (test harness drives a local target directly).
     """
-    launch_kwargs: Dict[str, Any] = {
-        "headless": True,
-        "args": ["--ignore-certificate-errors"],
-    }
+    launch_kwargs: Dict[str, Any] = {"headless": True}
     if proxy_port is not None:
         launch_kwargs["proxy"] = {"server": f"http://127.0.0.1:{proxy_port}"}
     return launch_kwargs
@@ -437,7 +435,8 @@ async def run_xss_in_browser(
     from playwright.async_api import async_playwright
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_browser_launch_kwargs(proxy_port))
+        browser = await launch_chromium(
+            playwright.chromium, **_browser_launch_kwargs(proxy_port))
         context = await browser.new_context(
             ignore_https_errors=True,
             viewport={"width": 1280, "height": 800},

@@ -20,6 +20,7 @@ from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.mutator import build_mutator_context, next_payload
 from dast.agents.block_detector import detect_block
 from dast.agents.payload_filter import get_filtered_payloads
+from dast.browser.launch import launch_chromium
 from dast.payloads.loader import get_payloads
 from dast.scanners.active_checks import _fmt_http_pair, _send, prepend_import_payloads
 from dast.utils.logger import get_logger
@@ -87,7 +88,8 @@ async def _browser_confirm_once(url: str, proxy_port: int, cookie_header: str = 
     try:
         from playwright.async_api import async_playwright, TimeoutError as PwTimeout
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
+            browser = await launch_chromium(
+                pw.chromium,
                 headless=True,
                 proxy={"server": f"http://127.0.0.1:{proxy_port}"},
             )

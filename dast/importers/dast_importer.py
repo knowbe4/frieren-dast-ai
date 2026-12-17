@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from dast.ai import bedrock_client
+from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import DAST_IMPORT_SCHEMA
 from dast.utils.logger import get_logger
 
@@ -90,7 +91,7 @@ Skip non-vulnerability items (recommendations, statistics, scanner config, triag
 
 Respond with ONLY valid JSON: {"findings": [...]}
 No markdown fence, no explanation outside the JSON.
-"""
+""" + UNTRUSTED_CONTENT_DIRECTIVE
 
 _MAX_CONTENT_CHARS = 40_000  # ~10k tokens — enough for large reports
 _MAX_SCHEMA_CHARS  = 6_000   # total schema block cap — schemas can be huge
@@ -131,13 +132,18 @@ def parse_findings(
     if graphql_schemas:
         schema_block = _format_schemas_for_prompt(graphql_schemas)
 
+    # The report was written about the target and the schemas were read from it:
+    # either can carry text aimed at the model, so both are fenced as data.
     if schema_block:
         prompt = (
-            f"GraphQL schemas discovered in this session:\n{schema_block}\n\n"
-            f"Report content:\n{processed[:_MAX_CONTENT_CHARS]}"
+            "GraphQL schemas discovered in this session:\n"
+            + wrap_untrusted(schema_block, "graphql_schema")
+            + "\n\nReport content:\n"
+            + wrap_untrusted(processed[:_MAX_CONTENT_CHARS], "imported_report")
         )
     else:
-        prompt = f"Report content:\n{processed[:_MAX_CONTENT_CHARS]}"
+        prompt = "Report content:\n" + wrap_untrusted(
+            processed[:_MAX_CONTENT_CHARS], "imported_report")
 
     logger.debug(
         "import parse",

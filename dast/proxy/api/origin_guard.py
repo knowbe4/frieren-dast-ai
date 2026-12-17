@@ -23,10 +23,18 @@ Requests without an Origin header (curl, the desktop launcher's health checks,
 same-origin GETs) are allowed — browsers always send Origin on cross-origin
 POSTs and on WebSocket handshakes, which is exactly the traffic we must reject.
 
-Every HTTP response (including this guard's own 403s) also carries
-``X-Frame-Options: DENY`` and ``Content-Security-Policy: frame-ancestors 'none'``:
-a framed dashboard's own clicks would pass the Origin check (clickjacking).
-Nothing frames the dashboard; the desktop app loads it as a top-level window.
+Every HTTP response (including this guard's own 403s) also carries a
+Content-Security-Policy. Its ``frame-ancestors 'none'`` (with
+``X-Frame-Options: DENY``) stops clickjacking: a framed dashboard's own clicks
+would pass the Origin check. The other directives limit what a script injection
+in the dashboard could do next — ``object-src`` and ``base-uri`` close the plugin
+and base-tag paths, ``form-action`` and ``connect-src`` keep data on this origin
+(the UI's WebSockets are same-origin), and ``img-src`` stops a remote image URL
+from leaking captured traffic to a third party. ``script-src`` is deliberately
+absent: ``index.html`` relies on inline ``<script>`` blocks and ``onclick=``
+handlers, so a ``script-src`` without ``'unsafe-inline'`` would break the
+dashboard and one with it would protect nothing. The existing unit tests for
+hostile content cover the script-injection case instead.
 
 The loopback trust above assumes loopback traffic is local. The proxy keeps that
 true when it is bound off-loopback by refusing to relay non-loopback clients to
@@ -44,6 +52,17 @@ logger = get_logger(__name__)
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _FRAME_ANCESTORS = b"frame-ancestors 'none'"
+# The policy sent on responses that carry no CSP of their own. See the module docstring.
+_CSP = b"; ".join((
+    _FRAME_ANCESTORS,
+    b"object-src 'none'",
+    b"base-uri 'self'",
+    b"form-action 'self'",
+    b"img-src 'self'",
+    b"connect-src 'self'",
+    # Inline style attributes throughout index.html need this; styles cannot exfiltrate.
+    b"style-src 'self' 'unsafe-inline'",
+))
 
 Scope = dict
 Receive = Callable[[], Awaitable[dict]]
@@ -81,9 +100,10 @@ def is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool
 
 
 def with_frame_headers(headers: Iterable) -> list:
-    """Response headers plus anti-framing headers. An existing X-Frame-Options is
-    kept; an existing CSP gets ``frame-ancestors 'none'`` appended unless it
-    already sets frame-ancestors."""
+    """Response headers plus the anti-framing and Content-Security-Policy headers.
+    An existing X-Frame-Options is kept. A response that already sets a CSP keeps
+    it (only ``frame-ancestors 'none'`` is added if missing); every other response
+    gets the dashboard's full policy."""
     out = list(headers)
     names = {key.lower() for key, _ in out}
     if b"x-frame-options" not in names:
@@ -94,7 +114,7 @@ def with_frame_headers(headers: Iterable) -> list:
                 out[i] = (key, value.rstrip(b"; ") + b"; " + _FRAME_ANCESTORS)
             break
     else:
-        out.append((b"content-security-policy", _FRAME_ANCESTORS))
+        out.append((b"content-security-policy", _CSP))
     return out
 
 

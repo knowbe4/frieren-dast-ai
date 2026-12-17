@@ -14,6 +14,7 @@ from __future__ import annotations
 import uuid
 from typing import Callable, Dict, List, Optional
 
+from dast.browser.launch import launch_chromium
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -54,11 +55,11 @@ class BrowseSession:
 
         proxy_url = f"http://127.0.0.1:{self._proxy_port}"
 
-        self._browser = await pw.chromium.launch(
+        self._browser = await launch_chromium(
+            pw.chromium,
             headless=headless,
             proxy={"server": proxy_url},
             args=[
-                "--ignore-certificate-errors",
                 "--window-size=1440,900",
                 "--start-maximized",
             ],
@@ -244,10 +245,8 @@ async def login_with_credentials(
     proxy_url = f"http://127.0.0.1:{proxy_port}"
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=True,
-            proxy={"server": proxy_url},
-            args=["--ignore-certificate-errors"],
+        browser = await launch_chromium(
+            pw.chromium, headless=True, proxy={"server": proxy_url},
         )
         context = await browser.new_context(ignore_https_errors=True)
         page = await context.new_page()

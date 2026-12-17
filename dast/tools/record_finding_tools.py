@@ -227,7 +227,203 @@ _RECORD_FINDING_SCHEMA: Dict[str, Any] = {
 }
 
 
-def _build_finding(args: Dict[str, Any]) -> Dict[str, Any]:
+def _assess_grounding(store: Any, args: Dict[str, Any], url: str) -> bool:
+    """Whether a model-supplied finding is anchored to real captured traffic.
+
+    A finding is grounded when it cites an existing captured entry on the target host
+    (``evidence_entry_ids`` or a step's ``entry_id``), when a step's url has a captured
+    request, or when the finding's own url has captured traffic. Synthetic placeholders
+    (imports, hypotheses, earlier ungrounded findings) never ground anything. With no
+    store (the MCP process) grounding cannot be verified here: the caller returns False
+    and the dashboard endpoint re-assesses against the live store."""
+    if store is None:
+        return False
+    try:
+        target_host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not target_host:
+        return False
+
+    def _entry_grounds(entry_id: str) -> bool:
+        entry_id = str(entry_id or "").strip()
+        if not entry_id:
+            return False
+        try:
+            entry = store.get_entry(entry_id)
+        except Exception:
+            return False
+        if entry is None:
+            return False
+        checker = getattr(store, "is_captured_entry", None)
+        try:
+            captured = bool(checker(entry)) if callable(checker) else bool(
+                getattr(entry, "request_headers", None)
+                or getattr(entry, "request_body", None) is not None
+                or getattr(entry, "response_status", None) is not None
+                or getattr(entry, "response_body", None) is not None
+            )
+        except Exception:
+            captured = False
+        if not captured:
+            return False
+        try:
+            host = (urlparse(getattr(entry, "url", "") or "").hostname or "").lower()
+        except Exception:
+            host = (getattr(entry, "host", "") or "").lower()
+        return host == target_host
+
+    raw_ids = args.get("evidence_entry_ids")
+    if isinstance(raw_ids, list):
+        for raw in raw_ids:
+            if _entry_grounds(str(raw or "")):
+                return True
+
+    steps_raw = args.get("steps")
+    if isinstance(steps_raw, list):
+        for step in steps_raw:
+            if not isinstance(step, dict):
+                continue
+            if _entry_grounds(str(step.get("entry_id", "") or "")):
+                return True
+            step_url = str(step.get("url", "") or "").strip()
+            if not step_url:
+                continue
+            try:
+                if (urlparse(step_url).hostname or "").lower() != target_host:
+                    continue
+                if store.has_captured_request(step_url):
+                    return True
+            except Exception:
+                continue
+
+    try:
+        return bool(store.has_captured_request(url))
+    except Exception:
+        return False
+
+
+def _apply_grounding(finding: Dict[str, Any], grounded: bool) -> None:
+    """Stamp the verifiability of a model-supplied finding. A finding that is not
+    anchored to captured traffic must not claim to be confirmed."""
+    finding["confirmed"] = bool(grounded)
+    finding["confidence"] = 1.0 if grounded else 0.3
+    finding["validated_by"] = ["copilot"] if grounded else []
+
+
+# Known credentials are scrubbed from the model-written prose before it is stored, so a
+# hijacked model (or a careless one echoing a session cookie) cannot persist secrets into
+# the finding, report or SARIF export. Only values that actually appear in this host's
+# cookie jar or recent traffic headers are replaced, so ordinary evidence stays intact.
+_MIN_SECRET_LEN = 6
+_SECRET_HEADER_NAMES = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+})
+
+
+def _header_secret_values(name: str, value: str) -> list:
+    out: list = []
+    if not value:
+        return out
+    low = name.lower()
+    if low in ("cookie", "set-cookie"):
+        raw = value.split(";", 1)[0] if low == "set-cookie" else value
+        for part in raw.split(";"):
+            _, sep, val = part.partition("=")
+            val = val.strip().strip('"')
+            if sep and len(val) >= _MIN_SECRET_LEN:
+                out.append(val)
+    elif low in ("authorization", "proxy-authorization"):
+        parts = value.split(None, 1)
+        token = parts[1].strip() if len(parts) == 2 else ""
+        if len(token) >= _MIN_SECRET_LEN:
+            out.append(token)
+        if len(value) >= _MIN_SECRET_LEN:
+            out.append(value)
+    else:
+        if len(value) >= _MIN_SECRET_LEN:
+            out.append(value)
+    return out
+
+
+def _known_secret_values(store: Any, url: str) -> list:
+    if store is None:
+        return []
+    try:
+        parsed_url = urlparse(url)
+        host = (parsed_url.hostname or "").lower()
+        netloc = (parsed_url.netloc or "").lower()
+    except Exception:
+        return []
+    if not host:
+        return []
+    secrets: set = set()
+    # The jar is keyed by netloc (host:port when the target is non-standard), so query
+    # both the bare hostname and the full netloc.
+    for jar_key in {host, netloc}:
+        if not jar_key:
+            continue
+        try:
+            for cookie in store.get_cookies_for_host(jar_key) or []:
+                if isinstance(cookie, dict):
+                    val = str(cookie.get("value", "") or "").strip()
+                    if len(val) >= _MIN_SECRET_LEN:
+                        secrets.add(val)
+        except Exception:
+            continue
+    try:
+        entries = list(store.all_entries())
+    except Exception:
+        entries = []
+    checked = 0
+    for entry in reversed(entries):
+        try:
+            if (urlparse(getattr(entry, "url", "") or "").hostname or "").lower() != host:
+                continue
+        except Exception:
+            continue
+        checked += 1
+        if checked > 20:
+            break
+        for headers in (getattr(entry, "request_headers", None),
+                        getattr(entry, "response_headers", None)):
+            if not isinstance(headers, dict):
+                continue
+            for name, value in headers.items():
+                if str(name).lower() in _SECRET_HEADER_NAMES:
+                    secrets.update(_header_secret_values(str(name), str(value)))
+    return sorted(secrets, key=len, reverse=True)
+
+
+def _scrub_text(text: str, secrets: list) -> str:
+    if not text or not secrets:
+        return text
+    out = text
+    for secret in secrets:
+        if secret and secret in out:
+            out = out.replace(secret, "[redacted]")
+    return out
+
+
+def _scrub_finding_secrets_with_store(store: Any, finding: Dict[str, Any], url: str) -> None:
+    secrets = _known_secret_values(store, url)
+    if not secrets:
+        return
+    for field in ("title", "evidence", "reasoning"):
+        if isinstance(finding.get(field), str):
+            finding[field] = _scrub_text(finding[field], secrets)
+    steps = finding.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and isinstance(step.get("note"), str):
+                step["note"] = _scrub_text(step["note"], secrets)
+
+
+def _scrub_finding_secrets(ctx: ToolContext, finding: Dict[str, Any], url: str) -> None:
+    _scrub_finding_secrets_with_store(getattr(ctx, "store", None), finding, url)
+
+
+def _build_finding(args: Dict[str, Any], *, grounded: bool = True) -> Dict[str, Any]:
     severity = str(args.get("severity", "")).strip().lower()
     if severity not in _VALID_SEVERITIES:
         severity = "medium"
@@ -264,11 +460,9 @@ def _build_finding(args: Dict[str, Any]) -> Dict[str, Any]:
         "cwe": str(args.get("cwe", "")).strip(),
         "parameter": str(args.get("parameter", "")).strip(),
         "reasoning": str(args.get("reasoning", "")).strip(),
-        "confirmed": True,
-        "confidence": 1.0,
-        "validated_by": ["copilot"],
         "source": "copilot",
     }
+    _apply_grounding(finding, grounded)
     if evidence_entry_ids:
         finding["evidence_entry_ids"] = evidence_entry_ids
     return finding
@@ -319,6 +513,17 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
     if not evidence:
         return {"ok": False, "error": "evidence is required"}
 
+    # Handler-level scope gate (defense in depth behind the copilot session gate): a
+    # model-supplied url outside scope is refused even if the caller bypassed the session.
+    is_in_scope = getattr(ctx, "is_in_scope", None)
+    if callable(is_in_scope):
+        try:
+            allowed = bool(is_in_scope(url))
+        except Exception:
+            allowed = False
+        if not allowed:
+            return {"ok": False, "error": "url is out of scope", "url": url}
+
     # Deterministic FP guard: refuse a finding that contradicts its own evidence
     # (infra error, or a 401/403 rejection claimed as an acceptance/bypass).
     _reject = _reject_reason(title, evidence, str(args.get("reasoning", "")))
@@ -328,7 +533,10 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
         return {"ok": False, "error": _reject}
 
     method = str(args.get("method", "GET")).strip().upper() or "GET"
-    finding = _build_finding(args)
+    grounded = _assess_grounding(getattr(ctx, "store", None), args, url)
+    finding = _build_finding(args, grounded=grounded)
+    _scrub_finding_secrets(ctx, finding, url)
+    title = finding["title"]
 
     # In-process path: write the live store directly.
     if ctx.store is not None:
@@ -336,29 +544,37 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
             entry_id = ctx.store.record_manual_finding(finding, url, method)
             if not entry_id:
                 return {"ok": False, "error": "could not record finding (missing url)"}
-            # 5-A write-back: the coordinator learns what the copilot proved.
-            try:
-                _mirror_finding_intel(ctx, url, finding)
-            except Exception as exc:
-                logger.debug("record_finding: intel write-back skipped",
-                             error=str(exc)[:120])
+            # 5-A write-back: the coordinator learns what the copilot PROVED. An
+            # ungrounded finding is only a model claim and must not steer the planner.
+            if finding.get("confirmed"):
+                try:
+                    _mirror_finding_intel(ctx, url, finding)
+                except Exception as exc:
+                    logger.debug("record_finding: intel write-back skipped",
+                                 error=str(exc)[:120])
             linked_ids = finding.get("evidence_entry_ids") or [entry_id]
             synthetic = bool(finding.get("evidence_synthetic"))
             logger.info("record_finding: recorded", entry_id=entry_id,
                         title=title, severity=finding["severity"],
                         evidence_entry_ids=linked_ids, grounded=not synthetic)
-            result: Dict[str, Any] = {"ok": True, "entry_id": entry_id, "title": title,
-                                      "severity": finding["severity"],
-                                      "evidence_entry_ids": linked_ids}
+            result: Dict[str, Any] = {
+                "ok": True, "entry_id": entry_id, "title": title,
+                "severity": finding["severity"],
+                "evidence_entry_ids": linked_ids,
+                "confirmed": bool(finding.get("confirmed")),
+                "recorded_as": "confirmed" if finding.get("confirmed") else "unverified",
+            }
             # C2 guard: surface (non-fatal) when the finding could not be grounded to a
             # real captured request, so an empty-stub evidence is visible, not silent.
-            if synthetic:
+            if synthetic or not finding.get("confirmed"):
                 result["warning"] = (
-                    "this finding is NOT grounded in a real captured request — a placeholder "
-                    "entry was created, so 'Go to request' would open an empty stub. Re-run the "
-                    "proof through send_request/browser_fetch and pass their 'entry_id' values as "
-                    "evidence_entry_ids so the finding cites the real request/response.")
-                logger.warning("record_finding: ungrounded finding (synthetic evidence)",
+                    "this finding is NOT grounded in a real captured request and was "
+                    "recorded as UNVERIFIED (not confirmed) — if no captured request "
+                    "matched, a placeholder entry was created so 'Go to request' opens "
+                    "an empty stub. Re-run the proof through send_request/browser_fetch "
+                    "and pass their 'entry_id' values as evidence_entry_ids so the "
+                    "finding cites the real request/response.")
+                logger.warning("record_finding: ungrounded finding (unverified)",
                                title=title, url=url)
             reclass = _reclassification_hint(title, finding.get("attack_type", ""), evidence,
                                              str(args.get("reasoning", "")))
@@ -382,7 +598,17 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
             )
             resp.raise_for_status()
             data = resp.json()
-        return {"ok": True, **(data if isinstance(data, dict) else {})}
+        result = {"ok": True, **(data if isinstance(data, dict) else {})}
+        if result.get("confirmed") is False:
+            result.setdefault("recorded_as", "unverified")
+            result.setdefault(
+                "warning",
+                "this finding is NOT grounded in a real captured request and was "
+                "recorded as UNVERIFIED (not confirmed). Re-run the proof through "
+                "send_request/browser_fetch and pass their 'entry_id' values as "
+                "evidence_entry_ids so the finding cites the real request/response.",
+            )
+        return result
     except Exception as exc:
         return {"ok": False, "error": f"dashboard post failed: {str(exc)[:200]}"}
 

@@ -30,10 +30,10 @@ Two ways to point the tool at the URL:
   * **Explicit url (back-compat)** — pass ``url`` with the presigned URL verbatim.
     The SSRF guard here is host+path: the URL's host+path must have been observed
     as a value in some in-scope response body, else the PUT is refused. The target
-    host is intentionally out of scope (a storage host, not the app); the
-    session-level scope gate exempts ONLY this tool (see
-    ``CopilotSession._scope_gate``) precisely because these checks are the real
-    authority.
+    host is intentionally out of scope (a storage host, not the app), so the
+    session scope gate pauses for operator approval; once approved, the host is
+    added to the managed tool context's ``approved_hosts`` and the handler accepts
+    it. Without approval the handler refuses the out-of-scope destination.
 
 Exactly one of ``url`` / ``source_entry_id`` must be supplied.
 """
@@ -44,7 +44,7 @@ import base64
 import binascii
 import json
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
@@ -119,6 +119,29 @@ def _observed_host_path(ctx: ToolContext, url: str) -> bool:
         if not text:
             continue
         if needle in text or needle in text.replace("\\/", "/"):
+            return True
+    return False
+
+
+_PRESIGNED_SIGNATURE_PARAMS = frozenset({
+    "x-amz-signature",     # AWS SigV4 (S3, MinIO, R2)
+    "x-goog-signature",    # Google Cloud Storage V4
+    "sig",                 # Azure SAS
+    "signature",           # AWS SigV2 / generic presigned URLs
+})
+
+
+def _has_presigned_signature(url: str) -> bool:
+    """A legitimate upload destination is a *presigned* URL: it carries a non-empty
+    signature query parameter. A hostile target can embed any plain URL in its response
+    body and have it pass the observed-URL check; requiring the signature stops the
+    model from being steered into PUT-ing data to an arbitrary collection endpoint."""
+    try:
+        params = parse_qs(urlparse(url).query, keep_blank_values=False)
+    except Exception:
+        return False
+    for name, values in params.items():
+        if name.lower() in _PRESIGNED_SIGNATURE_PARAMS and any(v.strip() for v in values):
             return True
     return False
 
@@ -293,6 +316,41 @@ async def _upload_to_presigned_url(ctx: ToolContext, args: Dict[str, Any]) -> Di
             "createPersonaAsset.uploadUrl) — do not edit or invent an upload host. Prefer "
             "passing source_entry_id so the tool reads the URL from the stored response "
             "itself.")}
+
+    if not _has_presigned_signature(url):
+        logger.warning("upload_to_presigned_url refused non-presigned URL",
+                       host=urlparse(url).hostname)
+        return {"ok": False, "error": (
+            "refused: the URL is not a presigned upload URL (no signature query parameter "
+            "such as X-Amz-Signature / X-Goog-Signature / sig). A plain URL appearing in a "
+            "response body is not an upload destination — it could be a hostile target "
+            "steering data to a third party.")}
+
+    # A presigned URL can still point at an attacker-controlled bucket the hostile target
+    # embedded in its response. Sending bytes off-scope therefore requires the storage host
+    # to be in scope or explicitly approved by the operator (the session gate pauses and
+    # adds an approved host to ctx.approved_hosts; the MCP caller asks via the approval
+    # endpoint just like send_request).
+    is_in_scope = getattr(ctx, "is_in_scope", None)
+    allowed = False
+    if callable(is_in_scope):
+        try:
+            allowed = bool(is_in_scope(url))
+        except Exception:
+            allowed = False
+    if not allowed and getattr(ctx, "store", None) is None:
+        try:
+            from dast.tools import approval
+            allowed = await approval.request_approval(ctx, url, "PUT")
+        except Exception:
+            allowed = False
+    if not allowed:
+        logger.warning("upload_to_presigned_url refused out-of-scope destination",
+                       host=urlparse(url).hostname, path=urlparse(url).path)
+        return {"ok": False, "error": (
+            "refused: the upload destination is out of scope and has not been approved by "
+            "the operator. A presigned URL in a response body is not enough — the storage "
+            "host must be in scope or approved before bytes leave the machine.")}
 
     # Build ONLY the headers the presigned signature expects. No attach(): the raw-bytes
     # body and the (optional) signed Content-Type are all that goes to the storage host.

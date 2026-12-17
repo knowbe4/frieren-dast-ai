@@ -16,7 +16,8 @@ Memory budget:
   - Entry sample: _SAMPLE_SIZE (20) entries per LLM call
   - Re-analysis triggered every _DELTA_ENTRIES new entries, starting at _FIRST_THRESHOLD
 
-All values from external sources pass through _sanitize() before reaching the LLM.
+Values from the target pass through _sanitize() and are then fenced as untrusted data
+(prompt_safety.wrap_untrusted) before reaching the LLM.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Optional
 
-from dast.ai.prompt_safety import describe_auth_header
+from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, describe_auth_header, wrap_untrusted
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -205,7 +206,7 @@ Must NOT generate hypotheses for:
 - Static asset paths (.js, .css, .png, .woff, /static/, /assets/, /_next/)
 - Health-check or metrics endpoints (/health, /ping, /metrics, /ready)
 - Any endpoint that returned a redirect to a login page (server is already enforcing auth)
-"""
+""" + UNTRUSTED_CONTENT_DIRECTIVE
 
 
 # ── AppContextWorker ───────────────────────────────────────────────────────
@@ -321,16 +322,22 @@ class AppContextWorker:
         existing_profile = self._profiles.get(host)
         existing_hint = ""
         if existing_profile and existing_profile.vuln_hypotheses:
-            existing_hint = "\nExisting hypotheses (avoid duplicates, add new ones):\n" + "\n".join(
-                f"  {h.attack_type} {h.endpoint}" for h in existing_profile.vuln_hypotheses
+            existing_hint = (
+                "\nExisting hypotheses (avoid duplicates, add new ones):\n"
+                + wrap_untrusted("\n".join(
+                    f"  {h.attack_type} {h.endpoint}" for h in existing_profile.vuln_hypotheses),
+                    "app_intelligence")
             )
 
         user = (
             f"Host: {host}\n"
             f"Total requests observed: {len(entries)}\n"
-            + (f"Tech stack:\n{tech_summary}\n" if tech_summary else "")
+            # The traffic and the tech-stack summary are read off the target's own
+            # responses, so both are target-controlled and fenced as data.
+            + (f"\nTech stack:\n{wrap_untrusted(tech_summary, 'discovery_context')}"
+               if tech_summary else "")
             + f"\nTraffic sample ({len(sample)} requests):\n"
-            + "\n".join(traffic_lines)
+            + wrap_untrusted("\n".join(traffic_lines), "target_traffic")
             + existing_hint
         )
 

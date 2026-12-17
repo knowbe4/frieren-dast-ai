@@ -751,6 +751,8 @@ async def test_record_finding_writes_store():
         def record_manual_finding(self, finding, url, method="GET"):
             self.calls.append((finding, url, method))
             return "e-42"
+        def has_captured_request(self, url, method=None):
+            return url == "https://acme-corp.com/graphql"
 
     store = _Store()
     ctx = ToolContext(settings=_Scope(True), store=store)

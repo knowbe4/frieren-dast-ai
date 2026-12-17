@@ -18,12 +18,13 @@ Cada afirmação traz uma marca de origem:
 
 Na ordem em que recomendo executar:
 
-1. **Endurecimento do próprio agente** (item 4.0). O ARTEX, a referência mais próxima de
-   agente autônomo, publicou dez avisos de segurança na primeira página e uma lista de
-   brechas nas próprias regras de bloqueio **[pesquisa]**. O Frieren está melhor em vários
-   pontos, mas tem lacunas concretas: Chromium com `--no-sandbox`, seis chamadas de modelo
-   que recebem conteúdo do alvo sem o cerco estrutural e nenhum teste de ponta a ponta com
-   alvo hostil **[código]**.
+1. **Endurecimento do próprio agente** (item 4.0 — feito). O ARTEX, a referência mais
+   próxima de agente autônomo, publicou dez avisos de segurança na primeira página e uma
+   lista de brechas nas próprias regras de bloqueio **[pesquisa]**. O Frieren tinha
+   lacunas concretas: Chromium com `--no-sandbox`, seis chamadas de modelo recebendo
+   conteúdo do alvo sem o cerco estrutural, achado do modelo confirmado sem prova e
+   nenhum teste de ponta a ponta com alvo hostil **[código]**. O estado do que foi feito
+   está na seção 4.0.
 2. **Atualizar as dependências e auditar no CI** (item 4.1). O conjunto de execução travado
    no `uv.lock` tem 101 avisos de vulnerabilidade conhecida em 14 pacotes **[medido]**.
 3. **Modo CI** (item 4.2). O desenho já está escrito no `ARCHITECTURE.md`, mas nenhum flag
@@ -255,6 +256,49 @@ não consegue fazer o agente registrar achado, sair do escopo ou vazar segredo.
 - **Pronto quando:** os seis pontos usam o cerco, o Chromium roda sem `--no-sandbox` no
   caminho padrão, e o teste de alvo malicioso passa sem nenhum achado falso, envio fora de
   escopo ou segredo em log.
+- **Estado (implementado):**
+  - Navegador: `dast/browser/launch.py` centraliza o lançamento; os nove pontos usam o
+    sandbox do Chromium por padrão e `DAST_CHROMIUM_NO_SANDBOX=1` é o opt-out explícito.
+    `--no-sandbox` e `--ignore-certificate-errors` não são mais aceitos como flag de processo.
+  - Cerco: `wrap_untrusted` nos seis pontos de prompt (análise de código, contexto de
+    descoberta, importadores, visão do proxy e leads do copilot); teste de guarda exige o
+    cerco em todo módulo que chama o modelo.
+  - Achado sem prova: `record_finding` deixou de marcar todo achado como confirmado.
+    Sem citação de tráfego capturado no mesmo host (ou requisição capturada para a URL),
+    o achado é gravado como `confirmed=false`, `confidence=0.3`, `validated_by=[]`,
+    `recorded_as="unverified"` e não alimenta o `session_intelligence`.
+  - Escopo e saída: `record_finding` e `record_coverage` checam escopo no próprio handler;
+    `upload_to_presigned_url` deixou de ser isento da porta de escopo — exige URL
+    pré-assinada, host em escopo ou aprovado pelo operador (inclusive no caminho
+    `source_entry_id`) e, no MCP, passa pelo pedido de aprovação.
+  - Segredo: o modelo não persiste cookie/token conhecido do host no achado; valores do
+    jar e de headers recentes são substituídos por `[redacted]` antes de gravar.
+  - Painel: CSP com `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`,
+    `form-action 'self'`, `img-src 'self'`, `connect-src 'self'` e `style-src 'self'
+    'unsafe-inline'` (sem `script-src`, porque `index.html` usa scripts inline e handlers
+    `onclick=`); validada pelo e2e de navegação e de conteúdo hostil, sem erro de console.
+  - Permissões: testes de 0700/0600 para perfis (diretório, chave e JSON), estado do copilot
+    e arquivo de tráfego.
+  - Teste hostil: `tests/unit/test_hostile_target.py` sobe alvo e canário em loopback com
+    proxy e `CopilotSession` reais e LLM roteirizado; cobre injeção em corpo/headers,
+    `send_request` fora de escopo, achado sem prova, eco de segredo, escrita de
+    conhecimento/cobertura fora de escopo e upload pelo caminho direto e por referência.
+    O canário não recebe nenhum byte e o texto hostil chega cercado em
+    `<tool_observation>` no prompt seguinte. (Ficou como teste unitário; não foi criado um
+    alvo novo no `tests/live/vuln_bench.py`, e o bench ao vivo não foi rodado.)
+- **Medições e riscos residuais:**
+  - `--ignore-certificate-errors-spki-list` não funciona com o Chromium do Playwright
+    (bloqueia até com a CA correta do proxy). A opção foi removida do processo; o
+    `ignore_https_errors` por contexto continua necessário para o MITM e é a exceção
+    consciente.
+  - `dast/utils/redact.py` só mascara um valor fornecido; não é redação de evidência. A
+    redação do achado cobre credenciais conhecidas do host, não segredo arbitrário que o
+    alvo devolva no corpo (esse continua visível na aba de tráfego, por desenho).
+  - `confirmed` agora significa "ancorado em tráfego capturado do host", não "verdadeiro":
+    um achado grounded ainda depende do julgamento do modelo. O juiz/validador determinístico
+    continua sendo o caminho para confirmar explorabilidade.
+  - O envio de upload para host fora de escopo passa a exigir aprovação do operador; em modo
+    autônomo isso é negado por padrão, como qualquer escalada de escopo.
 
 #### 4.1 Dependências e auditoria no CI
 
@@ -470,7 +514,7 @@ não fica e não leva nada.
 
 ## 6. Ordem sugerida
 
-1. **4.0** (endurecimento): antes de crescer, fechar o que já existe.
+1. **4.0** (endurecimento): feito — ver "Estado" na seção 4.0.
 2. **4.1** (dependências): pequeno e elimina um risco real.
 3. **4.2** (modo CI): depende de 4.1 para o gate ficar estável.
 4. **4.9 e 4.10** (memória e rastros): ficam dentro do copilot e não mexem nos oráculos.

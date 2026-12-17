@@ -115,7 +115,32 @@ class TestFrameHeaders:
     @staticmethod
     def _assert_no_framing(resp) -> None:
         assert resp.headers["x-frame-options"] == "DENY"
-        assert resp.headers["content-security-policy"] == "frame-ancestors 'none'"
+        directives = dict(
+            part.strip().split(" ", 1) if " " in part.strip() else (part.strip(), "")
+            for part in resp.headers["content-security-policy"].split(";")
+        )
+        assert directives["frame-ancestors"] == "'none'"
+
+    def test_dashboard_csp_limits_what_an_injected_script_can_do(self, framed_client):
+        resp = framed_client.get("/")
+        policy = resp.headers["content-security-policy"]
+        directives = dict(
+            part.strip().split(" ", 1) for part in policy.split(";") if part.strip()
+        )
+
+        # No plugin content, no <base> redirect, no form or request leaving this origin,
+        # and no remote image: each would carry captured traffic to a third party.
+        assert directives["object-src"] == "'none'"
+        assert directives["base-uri"] == "'self'"
+        assert directives["form-action"] == "'self'"
+        assert directives["connect-src"] == "'self'"
+        assert directives["img-src"] == "'self'"
+        for name in ("object-src", "base-uri", "form-action", "connect-src", "img-src"):
+            assert "*" not in directives[name]
+        # index.html uses inline <script> blocks and onclick= handlers, so script-src is
+        # left to the browser default on purpose; see origin_guard's module docstring.
+        assert "script-src" not in directives
+        assert "default-src" not in directives
 
     def test_index_page(self, framed_client):
         resp = framed_client.get("/")

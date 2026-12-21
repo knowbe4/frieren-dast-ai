@@ -227,6 +227,7 @@ class ProxyEntry:
             duration_ms=_coerce_float(d.get("duration_ms"), 0.0),
             ts=_coerce_float(d.get("ts"), time.time()),
             source=_str_or(d.get("source"), "proxy"),
+            origin=_str_or(d.get("origin"), None),
             browse_session_id=d.get("browse_session_id"),
             crawler_session_id=d.get("crawler_session_id"),
             queued_for_scan=d.get("queued_for_scan", False),

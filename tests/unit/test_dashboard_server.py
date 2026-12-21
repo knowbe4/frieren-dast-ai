@@ -9,12 +9,23 @@ import pytest
 
 from dast.proxy.dashboard_server import (
     _apply_settings_data,
+    _partition_session_entries,
     _validate_session_import,
     _validate_settings_import,
 )
+from dast.proxy.session_store import SessionStore
 
 
 # ── _validate_session_import ────────────────────────────────────────────────
+
+def _import_into_store(entries):
+    """Filter entries the way the import route does, then load the survivors.
+    Returns (store, rejected [(index, reason)])."""
+    valid, rejected = _partition_session_entries(entries)
+    store = SessionStore()
+    store.load_from_session_data(valid, {})
+    return store, rejected
+
 
 class TestValidateSessionImport:
     def test_non_dict_rejected(self):
@@ -38,25 +49,52 @@ class TestValidateSessionImport:
     def test_valid_entries_accepted(self):
         data = {
             "name": "s",
-            "entries": [{"method": "GET", "source": "proxy", "url": "https://example.com/"}],
+            "entries": [{"id": "1-1", "method": "GET", "source": "proxy", "url": "https://example.com/"}],
         }
         assert _validate_session_import(data) is None
+        store, rejected = _import_into_store(data["entries"])
+        assert rejected == []
+        assert [e.id for e in store.all_entries()] == ["1-1"]
 
     def test_entry_invalid_method_rejected(self):
-        data = {"name": "s", "entries": [{"method": "TELEPORT", "url": "https://example.com/"}]}
-        assert _validate_session_import(data) is not None
+        # Methods are checked by shape (an HTTP token), not against a list, so an
+        # unknown verb such as TELEPORT is accepted; a non-token is not.
+        store, rejected = _import_into_store([
+            {"id": "1-1", "method": "TELEPORT", "url": "https://example.com/"},
+            {"id": "1-2", "method": "TELE PORT", "url": "https://example.com/"},
+        ])
+        assert rejected == [(1, "invalid method")]
+        assert [e.id for e in store.all_entries()] == ["1-1"]
 
     def test_entry_invalid_source_rejected(self):
-        data = {"name": "s", "entries": [{"method": "GET", "source": "not-a-real-source", "url": "https://example.com/"}]}
-        assert _validate_session_import(data) is not None
+        # Sources are checked by shape (a short lower-case label), not membership.
+        store, rejected = _import_into_store([
+            {"id": "1-1", "method": "GET", "source": "not-a-real-source", "url": "https://example.com/"},
+            {"id": "1-2", "method": "GET", "source": "not a <source>", "url": "https://example.com/"},
+        ])
+        assert rejected == [(1, "invalid source")]
+        assert [e.id for e in store.all_entries()] == ["1-1"]
 
     def test_entry_url_too_long_rejected(self):
-        data = {"name": "s", "entries": [{"method": "GET", "url": "https://example.com/" + "a" * 8200}]}
-        assert _validate_session_import(data) is not None
+        # The cap follows what the proxy can record (64 KiB request line).
+        store, rejected = _import_into_store([
+            {"id": "1-1", "method": "GET", "url": "https://example.com/" + "a" * 8200},
+            {"id": "1-2", "method": "GET", "url": "https://example.com/" + "a" * 65_536},
+        ])
+        assert rejected == [(1, "invalid URL")]
+        assert [e.id for e in store.all_entries()] == ["1-1"]
 
     def test_entry_url_wrong_type_rejected(self):
-        data = {"name": "s", "entries": [{"method": "GET", "url": 12345}]}
-        assert _validate_session_import(data) is not None
+        store, rejected = _import_into_store([{"id": "1-1", "method": "GET", "url": 12345}])
+        assert rejected == [(0, "invalid URL")]
+        assert store.all_entries() == []
+
+    @pytest.mark.parametrize("entry_id", [None, "", 7, "../sessions/x/load", "a b", "x" * 129])
+    def test_entry_invalid_id_rejected(self, entry_id):
+        # ids go into API paths (/api/entry/<id>, /api/replay/<id>) and DOM ids.
+        store, rejected = _import_into_store([{"id": entry_id, "method": "GET", "url": "https://example.com/"}])
+        assert rejected == [(0, "invalid id")]
+        assert store.all_entries() == []
 
     def test_cookies_not_a_dict_rejected(self):
         assert _validate_session_import({"name": "s", "cookies": ["a", "b"]}) is not None
@@ -67,17 +105,22 @@ class TestValidateSessionImport:
     def test_every_entry_is_validated_not_only_the_first_20(self):
         # Entry 20 has an invalid method; it used to sit beyond a first-20
         # validation window and reach the dashboard unchecked.
-        entries = [{"method": "GET", "url": "https://example.com/"} for _ in range(20)]
-        entries.append({"method": "INVALID", "url": "https://example.com/"})
-        error = _validate_session_import({"name": "s", "entries": entries})
-        assert error is not None
-        assert error.startswith("Entry 20 ")
+        entries = [{"id": f"1-{i}", "method": "GET", "url": "https://example.com/"} for i in range(20)]
+        entries.append({"id": "1-20", "method": "<INVALID>", "url": "https://example.com/"})
+        store, rejected = _import_into_store(entries)
+        assert rejected == [(20, "invalid method")]
+        assert "1-20" not in {e.id for e in store.all_entries()}
+        assert len(store.all_entries()) == 20
 
     def test_late_entry_with_html_status_rejected(self):
-        entries = [{"method": "GET", "url": "https://example.com/", "status": 200} for _ in range(50)]
-        entries.append({"method": "GET", "url": "https://example.com/",
+        entries = [{"id": f"1-{i}", "method": "GET", "url": "https://example.com/", "status": 200}
+                   for i in range(50)]
+        entries.append({"id": "1-50", "method": "GET", "url": "https://example.com/",
                         "status": "<img src=x onerror=alert(1)>"})
-        assert _validate_session_import({"name": "s", "entries": entries}) is not None
+        store, rejected = _import_into_store(entries)
+        assert rejected == [(50, "invalid status")]
+        assert "1-50" not in {e.id for e in store.all_entries()}
+        assert all(isinstance(e.response_status, int) for e in store.all_entries())
 
     @pytest.mark.parametrize("field,value", [
         ("status", "200"),
@@ -103,8 +146,11 @@ class TestValidateSessionImport:
         ("source", ["proxy"]),
     ])
     def test_entry_wrong_field_type_rejected(self, field, value):
+        good = {"id": "1-0", "method": "GET", "url": "https://example.com/"}
         entry = {"id": "1-1", "method": "GET", "url": "https://example.com/", field: value}
-        assert _validate_session_import({"name": "s", "entries": [entry]}) is not None
+        store, rejected = _import_into_store([good, entry])
+        assert rejected == [(1, f"invalid {field}")]
+        assert [e.id for e in store.all_entries()] == ["1-0"]
 
     def test_entry_with_well_typed_fields_accepted(self):
         entry = {
@@ -114,18 +160,31 @@ class TestValidateSessionImport:
             "content_type": "text/html", "probe_payload": None,
         }
         assert _validate_session_import({"name": "s", "entries": [entry]}) is None
+        assert _partition_session_entries([entry]) == ([entry], [])
 
     def test_entry_with_null_status_and_integer_duration_accepted(self):
-        entry = {"method": "GET", "url": "https://example.com/", "status": None,
+        entry = {"id": "1-1", "method": "GET", "url": "https://example.com/", "status": None,
                  "duration_ms": 0, "ts": 1700000000}
         assert _validate_session_import({"name": "s", "entries": [entry]}) is None
+        assert _partition_session_entries([entry]) == ([entry], [])
 
-    @pytest.mark.parametrize("source", ["scan", "replay"])
+    @pytest.mark.parametrize("source", ["scan", "replay", "discovery", "probe-diff", "param-mining"])
     def test_sources_the_proxy_records_are_accepted(self, source):
-        # The proxy itself records these sources (deterministic scan probes and
-        # operator replays), so a session exported after a scan must re-import.
-        entry = {"method": "GET", "url": "https://example.com/", "source": source}
+        # The proxy itself records these sources (deterministic scan probes,
+        # operator replays, content discovery, probe-diff pairs), so a session
+        # exported after a scan must re-import.
+        entry = {"id": "1-1", "method": "GET", "url": "https://example.com/", "source": source}
         assert _validate_session_import({"name": "s", "entries": [entry]}) is None
+        assert _partition_session_entries([entry]) == ([entry], [])
+
+    @pytest.mark.parametrize("method", ["TRACE", "TRACK", "PROPFIND", "M-SEARCH", "get"])
+    def test_methods_frieren_records_are_accepted(self, method):
+        entry = {"id": "1-1", "method": method, "url": "https://example.com/"}
+        assert _partition_session_entries([entry]) == ([entry], [])
+
+    def test_bad_entries_no_longer_fail_the_whole_file(self):
+        entries = [{"id": "1-0", "method": "GET", "url": "https://example.com/"}, {"status": "x"}]
+        assert _validate_session_import({"name": "s", "entries": entries}) is None
 
 
 # ── _validate_settings_import ───────────────────────────────────────────────

@@ -220,7 +220,11 @@ async function onSessionFileSelected(event) {
     headers: {'content-type': 'application/json'},
     body: JSON.stringify(data),
   });
-  if (!r.ok) { showToast('Import failed', true); return; }
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    showToast('Import failed' + (err.error ? ': ' + String(err.error) : ''), true);
+    return;
+  }
   const result = await r.json();
   const sessionName = result.name || data.name || file.name.replace(/\.json$/, '');
   document.getElementById('session-name').value = sessionName;
@@ -246,7 +250,21 @@ async function onSessionFileSelected(event) {
   rebuildHosts();
   rebuildSitemap();
   updateStats();
-  showToast('Session loaded: ' + sessionName + ' (' + result.entry_count + ' requests)');
+  showToast(_sessionLoadedMsg(sessionName, result));
+}
+
+// "Session loaded: name (N requests)" plus how many entries the server skipped
+// as invalid and the first reasons. showToast sets textContent, so the file's
+// name and the server's reasons stay text.
+function _sessionLoadedMsg(name, result) {
+  let msg = 'Session loaded: ' + name + ' (' + (Number(result.entry_count) || 0) + ' requests)';
+  const skipped = Number(result.skipped) || 0;
+  if (skipped > 0) {
+    const reasons = (Array.isArray(result.errors) ? result.errors : []).slice(0, 3).map(String);
+    msg += ', ' + skipped + ' invalid ' + (skipped === 1 ? 'entry' : 'entries') + ' skipped'
+      + (reasons.length ? ' (' + reasons.join('; ') + (skipped > reasons.length ? '; ...' : '') + ')' : '');
+  }
+  return msg;
 }
 
 async function onSettingsFileSelected(event) {
@@ -469,9 +487,10 @@ async function loadSession(id, name) {
     rebuildHosts();
     rebuildSitemap();
     updateStats();
-    showToast('Session loaded: ' + data.name + ' (' + data.entry_count + ' requests)');
+    showToast(_sessionLoadedMsg(data.name, data));
   } else {
-    showToast('Load failed', true);
+    const err = await r.json().catch(() => ({}));
+    showToast('Load failed' + (err.error ? ': ' + String(err.error) : ''), true);
   }
 }
 

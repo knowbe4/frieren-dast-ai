@@ -5,7 +5,44 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **retest proves the finding again (`dast/triage/retest.py`)** — a retest runs the class's own agent
+  on the same request, with a control request before and after, and answers `still_reproducible`, `fixed` or
+  `cannot_confirm`. `fixed` also requires that the same agent had proven the finding before.
+- **independent check of model-reported findings (`dast/triage/verifier.py`)** — findings recorded by
+  the copilot are tested by the class's deterministic agent, which can raise their proof level.
+- **variant search (`dast/triage/variants.py`)** — after a proven finding, sibling endpoints with the
+  same shape are scanned for that class only. Off by default (`variant_hunt`).
+- **coverage plan (`dast/coverage/plan.py`, Coverage tab)** — lists endpoint and class pairs that were
+  not tested, is kept across restarts, and lets the operator waive a pair with a reason.
+- **CVSS 3.1 (`dast/report/cvss.py`)** — score and vector for proven findings, set by code from the
+  class and the proof, in reports and SARIF.
+- **dollar cap for LLM spend** — a run stops calling the provider when the estimated cost reaches the
+  limit; a model without a known price is charged at the highest known one.
+- **testing hours (`dast/utils/scan_window.py`, Settings › Scope & Rules)** — automated traffic is sent
+  only inside the authorised hours and waits outside them.
+- **LLM record and replay (`dast/ai/llm_cassette.py`)** — `LLM_RECORD_FILE` writes calls with secrets
+  removed to a 0600 file; `LLM_REPLAY_FILE` answers from it without a provider.
+- **five agents** — `ldap` (CWE-90) and `xpath` (CWE-643) prove the injection by the logic of the
+  query, `type_juggling` (CWE-1024) finds secrets compared by a loose operator, `dom_clobbering`
+  proves the gadget in a browser, and `subdomain_takeover` (CWE-350) reports DNS aliases to a name
+  that is free. It never claims the name.
+- **vulnerable JavaScript libraries (`dast/plugins/vulnerable_components.py`)** — compares library
+  versions with osv.dev. Off by default because it sends library names and versions to that service.
+- **class playbooks (`dast/playbooks/`, tool `get_playbook`)** — the copilot reads a short method for a
+  class when it needs it: what to try beyond the agent, what is proof, and what only looks like it.
+- **benchmark (`tests/live/`)** — images pinned by digest, fixed twins of the targets to measure false
+  positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
+
+### Changed
+- **proof level is capped by who produced the evidence (`dast/report/poc.py`)** — text written by a
+  model no longer counts as proof of impact, so reports may show fewer findings as validated.
+
 ### Security
+- **proxy: CA key and saved sessions are owner-only** — written as 0600, and older files are corrected
+  when opened.
+- **hidden text and control tokens in target content** — invisible Unicode and chat-template tokens are
+  neutralised in what the model reads; the stored evidence is unchanged.
 - **proxy: internal headers are honoured only with proof (`dast/proxy/internal_auth.py`,
   `proxy_server.py`)** — a request carrying `x-dast-source` or `x-dast-crawler` skipped intercept
   and match & replace and was labelled by its tag, and page JavaScript on a target could set those
@@ -18,6 +55,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **coverage: one host could overwrite another (`dast/coverage/ledger.py`)** — the key ignored the host.
+  A test blocked by sign-in now stays open instead of counting as not applicable.
 - **session import rejected files Frieren itself exported (`dast/proxy/dashboard_server.py`,
   `session_routes.py`)** — 1.0.0 checks every imported entry, but against fixed lists of methods and
   sources that lacked values Frieren records (`source: "discovery"`, `param-mining`, `probe-diff`,

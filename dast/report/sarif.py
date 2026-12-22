@@ -10,6 +10,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from dast.report.cvss import cvss_for
+
 
 _SEVERITY_TO_LEVEL = {
     "critical": "error",
@@ -51,6 +53,17 @@ def _make_rule_id(finding: dict) -> str:
     return f"DAST-{attack_type.upper()}"
 
 
+def _security_severity(cvss: dict | None, severity: str) -> str:
+    """The CVSS score when the finding has one, else the fixed value of its severity."""
+    return f"{cvss['score']:.1f}" if cvss else _SEVERITY_TO_SECURITY_SEVERITY.get(severity, "5.0")
+
+
+def _raise_rule_score(rule: dict, security_severity: str) -> None:
+    """A rule covers several results: it carries the highest score among them."""
+    known = rule["properties"]
+    known["security-severity"] = max(known["security-severity"], security_severity, key=float)
+
+
 def _cwe_uri(cwe: str) -> str:
     """Return a CWE detail URI for the helpUri field, or OWASP as fallback."""
     if cwe and cwe.upper().startswith("CWE-"):
@@ -80,6 +93,8 @@ def build_sarif(entries: list) -> dict[str, Any]:
             attack_type = finding.get("attack_type", "unknown")
             cwe = finding.get("cwe", "")
             title = finding.get("title", rule_id)
+            cvss = cvss_for(finding, getattr(entry, "request_headers", None))
+            security_severity = _security_severity(cvss, severity)
 
             if rule_id not in rules:
                 tags = ["security", "DAST", attack_type]
@@ -106,7 +121,7 @@ def build_sarif(entries: list) -> dict[str, Any]:
                         "level": _SEVERITY_TO_LEVEL.get(severity, "warning")
                     },
                     "properties": {
-                        "security-severity": _SEVERITY_TO_SECURITY_SEVERITY.get(severity, "5.0"),
+                        "security-severity": security_severity,
                         "tags": tags,
                         "cwe": cwe,
                         "attack_type": attack_type,
@@ -122,6 +137,8 @@ def build_sarif(entries: list) -> dict[str, Any]:
                         ])),
                     },
                 }
+
+            _raise_rule_score(rules[rule_id], security_severity)
 
             # Build the result message — passive findings use evidence,
             # active findings include parameter + payload context.
@@ -169,6 +186,7 @@ def build_sarif(entries: list) -> dict[str, Any]:
                     "confidence": finding.get("confidence", 0),
                     "reasoning": finding.get("reasoning", ""),
                     "cwe": cwe,
+                    **({"cvss_vector": cvss["vector"], "cvss_score": cvss["score"]} if cvss else {}),
                 },
             }
 

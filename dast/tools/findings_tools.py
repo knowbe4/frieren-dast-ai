@@ -154,6 +154,7 @@ def flatten_findings(entry_dicts: List[dict], include_poc: bool = False) -> List
     reproducible ``poc_curl`` from the finding's stored raw request — the big
     ``raw_request``/``probe_request`` fields never enter the lean MCP shape.
     """
+    from dast.report.cvss import cvss_for
     from dast.report.poc import build_poc_curl, derive_poe
 
     rows: List[dict] = []
@@ -176,6 +177,9 @@ def flatten_findings(entry_dicts: List[dict], include_poc: bool = False) -> List
             })
             for key in _ROW_EXTRA_FIELDS:
                 row[key] = finding.get(key)
+            cvss = cvss_for(finding, entry.get("request_headers"))
+            if cvss:
+                row["cvss"] = cvss
             if include_poc:
                 row["poc_curl"] = build_poc_curl({
                     **finding,

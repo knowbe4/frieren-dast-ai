@@ -239,8 +239,9 @@ async def test_binary_body_round_trips_exact_bytes(monkeypatch):
     # the decoded blob — raw bytes, not a lossy str.
     assert holder["content"] == blob
     assert isinstance(holder["content"], (bytes, bytearray))
-    # Routed through the proxy so it lands in history.
-    assert holder["init_kwargs"].get("proxy") == "http://127.0.0.1:8080"
+    # Routed through the proxy (with its internal-auth credentials) so it lands in history.
+    from dast.proxy.internal_auth import with_proxy_auth
+    assert holder["init_kwargs"].get("proxy") == with_proxy_auth("http://127.0.0.1:8080")
 
 
 @pytest.mark.asyncio

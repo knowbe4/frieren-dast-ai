@@ -118,6 +118,17 @@ def test_newer_models_get_only_what_they_accept(patch_http):
         assert sent["system"][0]["text"] == "sys" and "emit_result" in sent["system"][-1]["text"]
 
 
+@pytest.mark.parametrize("model,url,asked", [
+    ("claude-opus-5-6", "https://api.anthropic.com", True), ("claude-sonnet-5-6", "https://api.anthropic.com/", True),
+    ("claude-sonnet-5", "https://api.anthropic.com", False), ("claude-haiku-5-5", "https://api.anthropic.com", False),
+    ("claude-opus-5-6", "https://proxy.example", False)])
+def test_declined_requests_use_the_api_fallback_where_it_exists(patch_http, model, url, asked):
+    fake = patch_http(_FakeResponse(200, {"content": []}))
+    providers.invoke_anthropic(_forced_body(), model_id=model, api_key="k", base_url=url)
+    call = fake.calls[0]
+    assert (call["json"].get("fallbacks") == "default") == asked == ("anthropic-beta" in call["headers"])
+
+
 def test_refusal_with_http_200_is_a_safety_block(patch_http):
     from dast.ai.bedrock_client import _is_safety_classifier_block
     patch_http(_FakeResponse(200, {"content": [], "stop_reason": "refusal", "stop_details": {"category": "cyber"}}))

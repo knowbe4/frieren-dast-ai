@@ -139,28 +139,31 @@ _CLAUDE_RE = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(
 _NO_SAMPLING = {"opus": (4, 7), "sonnet": (5, 0), "haiku": (5, 5), "fable": (5, 0), "mythos": (5, 0)}
 _THINKS_BY_DEFAULT = {**_NO_SAMPLING, "opus": (5, 0)}
 _NO_FORCED_TOOL = {"opus": (5, 5), "sonnet": (5, 5), "fable": (5, 1), "mythos": (5, 1)}
+# Models whose safety classifier may decline, and that take the API's own fallback: the
+# service then answers with the model it recommends for that kind of request.
+_SERVER_FALLBACK = {"opus": (5, 0), "sonnet": (5, 5), "fable": (5, 0)}
+_SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # max_tokens limits thinking plus answer, and callers size it for the answer.
 _THINKING_HEADROOM = 8000
+
+
+def _version_since(model_id: str, table: Dict[str, Tuple[int, int]]) -> bool:
+    match = _CLAUDE_RE.search(model_id)
+    if not match or match.group(1) not in table:
+        return False
+    return (int(match.group(2)), int(match.group(3) or 0)) >= table[match.group(1)]
 
 
 def _adapt_to_claude_model(payload: Dict[str, Any], model_id: str) -> httpx.Timeout:
     """Change what the named Claude model would reject and return the HTTP timeout it needs.
     Unknown names are left alone."""
-    match = _CLAUDE_RE.search(model_id)
-    if not match:
-        return _HTTP_TIMEOUT
-    family, version = match.group(1), (int(match.group(2)), int(match.group(3) or 0))
-
-    def since(table: Dict[str, Tuple[int, int]]) -> bool:
-        return family in table and version >= table[family]
-
-    if since(_NO_SAMPLING):
+    if _version_since(model_id, _NO_SAMPLING):
         payload.pop("temperature", None)
-    thinks = since(_THINKS_BY_DEFAULT) and "thinking" not in payload
+    thinks = _version_since(model_id, _THINKS_BY_DEFAULT) and "thinking" not in payload
     if thinks:
         payload["max_tokens"] = payload.get("max_tokens", 0) + _THINKING_HEADROOM
     forced = _forced_tool(payload)
-    if forced and since(_NO_FORCED_TOOL):
+    if forced and _version_since(model_id, _NO_FORCED_TOOL):
         payload["tool_choice"] = {"type": "auto"}
         ask = {"type": "text", "text": f"Answer only by calling the {forced['name']} tool, once."}
         system = payload.get("system") or []
@@ -198,6 +201,10 @@ def invoke_anthropic(
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
+    # Only the real API: a proxy in front of it may reject the field.
+    if urlparse(base_url).hostname == "api.anthropic.com" and _version_since(model_id, _SERVER_FALLBACK):
+        payload["fallbacks"] = "default"
+        headers["anthropic-beta"] = _SERVER_FALLBACK_BETA
     with httpx.Client(timeout=httpx.Timeout(timeout) if timeout else http_timeout) as client:
         response = client.post(url, headers=headers, json=payload)
     if response.status_code >= 400:

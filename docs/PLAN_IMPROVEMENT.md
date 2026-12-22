@@ -2,7 +2,7 @@
 
 Branch: `docs/improvement-plan`, criada a partir de `upstream/main @ d07eb2c` (v1.0.0).
 Data: 2026-12-16. Sucessor operacional de
-[`PLAN_CYCLE3_BETTER_THAN_ARTEX.md`](PLAN_CYCLE3_BETTER_THAN_ARTEX.md); o
+`PLAN_CYCLE3_BETTER_THAN_ARTEX.md` (documento local, fora do repositório); o
 [`ROADMAP.md`](ROADMAP.md) continua valendo e este plano não o substitui.
 
 Cada afirmação traz uma marca de origem:
@@ -324,7 +324,7 @@ não consegue fazer o agente registrar achado, sair do escopo ou vazar segredo.
   **[código]**. O SARIF só sai pela rota `GET /api/export/sarif` de um proxy em execução.
   O ZAP resolve isso com um YAML e o job `exitStatus` **[pesquisa]**.
 - **Proposta:** implementar o desenho já escrito, sem redesenhar:
-  1. `dast-ai ci scan` que aceita OpenAPI ou HAR, sem proxy interativo. O parser de OpenAPI
+  1. Um subcomando `ci scan` que aceita OpenAPI ou HAR, sem proxy interativo. O parser de OpenAPI
      já existe (`dast/discovery/openapi_probe.py`) **[código]**.
   2. `--mode pr` (agentes determinísticos, sem LLM) e `--mode nightly` (IA completa).
   3. `--format sarif|json|markdown`, `--exit-code <severidade>` e os códigos 0/1/2.

@@ -1231,6 +1231,17 @@
                    style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
             <span id="llm-budget-status" style="color:var(--txt3);font-size:10px">Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.</span>
           </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+            <label for="sc-llm-cost-budget" title="Covers the same run as the call budget. Cost is estimated from public list prices; calls already in flight when the cap is reached still finish. 0 = no cap" style="color:var(--txt2);font-size:11px">LLM cost cap for this run (US$)</label>
+            <input id="sc-llm-cost-budget" type="number" min="0" step="0.5" placeholder="0 = no cap"
+                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
+            <span id="llm-cost-status" style="color:var(--txt3);font-size:10px">No cap. Cost is estimated from public list prices.</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+            <label for="sc-llm-prices" title="US$ per million tokens: model=input/output, or model=input/output/cached input. Use 0/0 for a model you host yourself. These win over the built-in list" style="color:var(--txt2);font-size:11px">Model prices</label>
+            <input id="sc-llm-prices" type="text" placeholder="my-model=0.60/2.20, local-model=0/0"
+                   style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
+          </div>
         </div>
         <div style="margin-bottom:14px">
           <p style="color:var(--txt2);font-size:10px;margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Validation Confidence Threshold</p>

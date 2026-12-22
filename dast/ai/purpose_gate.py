@@ -15,6 +15,7 @@ scan keep working exactly as before.
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
@@ -118,6 +119,18 @@ class AiBudgetExhaustedError(AiPurposeDisabledError):
         self.purpose = purpose
 
 
+class AiCostCapReachedError(AiBudgetExhaustedError):
+    """The run's dollar cap is spent. Callers degrade exactly as they do when
+    the call budget is spent."""
+
+    def __init__(self, purpose: str, limit_usd: float):
+        self.limit = limit_usd
+        RuntimeError.__init__(
+            self, f"LLM cost cap reached (US$ {limit_usd:.2f}) — '{purpose}' runs deterministic"
+        )
+        self.purpose = purpose
+
+
 # Per-run cap on LLM calls that reach a provider (cache hits are free and never
 # counted). 0 = unlimited. A "run" (the window the count covers) starts when an
 # autonomous run begins with no other autonomous run already active — concurrent
@@ -127,6 +140,15 @@ class AiBudgetExhaustedError(AiPurposeDisabledError):
 _MAX_CALL_BUDGET = 1_000_000
 _budget_lock = threading.Lock()
 _budget = {"limit": 0, "used": 0, "refused": 0}
+
+# Dollar cap over the same window as the call budget. A call is priced after it
+# returns, so calls already in flight when the cap is crossed still complete:
+# the final cost can pass the cap by those few calls. Unlike the call budget,
+# changing the cap keeps what was spent — raising it mid-run adds room, it does
+# not forget the money already gone.
+_MAX_COST_CAP_USD = 100_000.0
+_cost: Dict[str, Any] = {"limit_usd": 0.0, "spent_usd": 0.0, "refused": 0}
+_unpriced_models: Set[str] = set()
 
 
 def set_call_budget(limit: Any) -> int:
@@ -143,6 +165,10 @@ def set_call_budget(limit: Any) -> int:
 def consume_call(purpose: str) -> None:
     """Count one provider call; raise AiBudgetExhaustedError once spent."""
     with _budget_lock:
+        cap = _cost["limit_usd"]
+        if cap and _cost["spent_usd"] >= cap:
+            _cost["refused"] += 1
+            raise AiCostCapReachedError(purpose, cap)
         limit = _budget["limit"]
         if limit and _budget["used"] >= limit:
             _budget["refused"] += 1
@@ -157,10 +183,44 @@ def budget_status() -> dict:
     return status
 
 
+def set_cost_cap(limit_usd: Any) -> float:
+    try:
+        value = float(limit_usd or 0)
+    except (TypeError, ValueError, OverflowError):
+        value = 0.0
+    value = min(_MAX_COST_CAP_USD, value) if math.isfinite(value) and value > 0 else 0.0
+    with _budget_lock:
+        _cost["limit_usd"] = value
+    return value
+
+
+def add_cost(usd: float, *, unpriced_model: str = "") -> bool:
+    """Charge one finished call to the run. ``unpriced_model`` names a model the
+    price table does not know. Returns True the first time it is seen."""
+    with _budget_lock:
+        _cost["spent_usd"] += max(0.0, usd)
+        first = bool(unpriced_model) and unpriced_model not in _unpriced_models
+        if first:
+            _unpriced_models.add(unpriced_model)
+        return first
+
+
+def cost_status() -> dict:
+    with _budget_lock:
+        status = dict(_cost)
+        status["unpriced_models"] = sorted(_unpriced_models)
+    limit, spent = status["limit_usd"], status["spent_usd"]
+    status["remaining_usd"] = round(max(0.0, limit - spent), 6) if limit else None
+    status["spent_usd"] = round(spent, 6)
+    return status
+
+
 def reset_call_budget() -> None:
-    """Start a new run's count under the same limit."""
+    """Start a new run's count (calls and dollars) under the same limits."""
     with _budget_lock:
         _budget.update(used=0, refused=0)
+        _cost.update(spent_usd=0.0, refused=0)
+        _unpriced_models.clear()
 
 
 def configure_from_scan_config(config: Optional[dict]) -> Set[str]:
@@ -178,6 +238,11 @@ def configure_from_scan_config(config: Optional[dict]) -> Set[str]:
     _DISABLED.update(disabled)
     if config and "llm_call_budget" in config:
         set_call_budget(config.get("llm_call_budget"))
+    if config and "llm_cost_budget_usd" in config:
+        set_cost_cap(config.get("llm_cost_budget_usd"))
+    if config and "llm_prices" in config:
+        from dast.ai import llm_cost
+        llm_cost.set_prices(config.get("llm_prices"))
     return set(_DISABLED)
 
 
@@ -195,3 +260,7 @@ def reset() -> None:
     _DISABLED.clear()
     with _budget_lock:
         _budget.update(limit=0, used=0, refused=0)
+        _cost.update(limit_usd=0.0, spent_usd=0.0, refused=0)
+        _unpriced_models.clear()
+    from dast.ai import llm_cost
+    llm_cost.set_prices(None)

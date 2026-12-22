@@ -278,6 +278,8 @@ async function loadScanConfig() {
         : '';
     }
     if (s('sc-llm-call-budget'))   s('sc-llm-call-budget').value   = c.llm_call_budget || '';
+    if (s('sc-llm-cost-budget'))   s('sc-llm-cost-budget').value   = c.llm_cost_budget_usd || '';
+    if (s('sc-llm-prices'))        s('sc-llm-prices').value        = llmPricesText(c.llm_prices);
     refreshLlmBudgetStatus();
     // Populate the model presets from the backend (dast.config.settings) —
     // the UI never hardcodes a model ARN/name.
@@ -344,6 +346,8 @@ async function saveScanConfig() {
     oob_backend:           v('sc-oob-backend', 'local'),
     interactsh_server_url: v('sc-interactsh-url', '').trim(),
     llm_call_budget:       Math.max(0, parseInt(v('sc-llm-call-budget', 0)) || 0),
+    llm_cost_budget_usd:   Math.max(0, parseFloat(v('sc-llm-cost-budget', 0)) || 0),
+    llm_prices:            v('sc-llm-prices', '').trim(),
     confidence_threshold:  parseFloat(v('sc-confidence', 0.5)),
     fast_model_id:         v('sc-fast-model-id', ''),
     validation_model_id:   v('sc-validation-model-id', ''),
@@ -697,6 +701,27 @@ setInterval(loadNoiseStatus, 10000);
 
 
 
+// Prices set through the API may be an object; the field edits the text form.
+function llmPricesText(prices) {
+  if (!prices || typeof prices === 'string') return prices || '';
+  return Object.entries(prices).map(([model, p]) => {
+    const n = Array.isArray(p) ? p : [p.input, p.output, p.cache_read];
+    return `${model}=${n.filter(x => x !== undefined && x !== null).join('/')}`;
+  }).join(', ');
+}
+
+function showLlmCostStatus(c) {
+  const el = document.getElementById('llm-cost-status');
+  if (!el || !c) return;
+  const spent = c.limit_usd && c.spent_usd >= c.limit_usd;
+  const unpriced = c.unpriced_models || [];
+  el.textContent = `About US$ ${c.spent_usd.toFixed(2)}` +
+    (c.limit_usd ? ` of ${c.limit_usd.toFixed(2)} spent` : ' spent, no cap') +
+    (c.refused ? ` · ${c.refused} calls refused (ran deterministic)` : '') +
+    (unpriced.length ? ` · no price known for ${unpriced.join(', ')}: counted at the highest list price` : '');
+  el.style.color = spent || unpriced.length ? 'var(--red, #e5534b)' : 'var(--txt3)';
+}
+
 // Show how much of the run's LLM call budget is spent.
 async function refreshLlmBudgetStatus() {
   const el = document.getElementById('llm-budget-status');
@@ -704,7 +729,9 @@ async function refreshLlmBudgetStatus() {
   try {
     const r = await fetch('/api/ai/usage');
     if (!r.ok) return;
-    const b = (await r.json()).call_budget;
+    const usage = await r.json();
+    showLlmCostStatus(usage.cost_budget);
+    const b = usage.call_budget;
     if (!b || !b.limit) {
       el.textContent = 'Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.';
       el.style.color = 'var(--txt3)';

@@ -116,6 +116,18 @@ caps the provider calls per run. `0` is unlimited. Cache hits do not count. A ru
 when an autonomous run begins with no other run active, or when you change the limit.
 Once spent, LLM steps fall back to their deterministic path; the scan queue keeps going.
 
+## LLM cost cap
+
+`llm_cost_budget_usd` caps the estimated cost of a run in US dollars; `0` is no cap. It covers
+the same run as the call budget and stops LLM steps the same way. Calls already in flight when
+the cap is reached still finish, so the final cost can pass it by those calls. Raising the cap
+during a run keeps what was already spent.
+
+The estimate uses public list prices for Claude models. For any other model, or to replace a
+price, set `llm_prices` in dollars per million tokens: `my-model=0.60/2.20, local-model=0/0`
+(input/output, and optionally cached input). A model with no price is counted at the highest
+list price and named in the dashboard and in `GET /api/ai/usage`, never counted as free.
+
 ## Test connection
 
 Settings > AI & Models > Test connection sends one tiny request to the applied provider

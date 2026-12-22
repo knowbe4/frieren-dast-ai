@@ -56,7 +56,7 @@ _totals: Dict[str, Any] = {
     "calls": 0, "ok": 0, "cache_hit": 0, "safety_block": 0, "throttled": 0,
     "provider_error": 0, "unavailable": 0, "caller_error": 0,
     "input_tokens": 0, "output_tokens": 0, "latency_ms_total": 0.0,
-    "cache_tokens": 0, "req_bytes_total": 0,
+    "cache_tokens": 0, "req_bytes_total": 0, "cost_usd": 0.0,
 }
 _by_purpose: Dict[str, int] = {}
 _by_model: Dict[str, int] = {}
@@ -122,9 +122,14 @@ def record_call(*, purpose: str = "", provider: str = "", model: str = "",
                 usage: Optional[Dict[str, Any]] = None, latency_ms: float = 0.0,
                 outcome: str = "ok", error_excerpt: str = "",
                 cache_hit: bool = False, req_excerpt: str = "",
-                resp_excerpt: str = "", req_bytes: int = 0) -> Optional[Dict[str, Any]]:
-    """Record one LLM attempt. Never raises; failures to persist only log."""
+                resp_excerpt: str = "", req_bytes: int = 0,
+                served_model: str = "") -> Optional[Dict[str, Any]]:
+    """Record one LLM attempt. Never raises; failures to persist only log.
+
+    ``served_model`` is the model that answered, when it is not the one asked
+    for (fallback chain) or the asked id is an opaque alias; it sets the price."""
     inp, out, cache = _normalize_usage(None if cache_hit else usage)
+    cost = 0.0 if cache_hit else _charge(served_model or model, model, usage)
     try:
         latency = float(latency_ms or 0.0)
     except (TypeError, ValueError):
@@ -144,6 +149,7 @@ def record_call(*, purpose: str = "", provider: str = "", model: str = "",
         "input_tokens": inp,
         "output_tokens": out,
         "cache_tokens": cache,
+        "cost_usd": round(cost, 6),
         "latency_ms": round(latency, 1),
         "cache_hit": bool(cache_hit),
         "req_bytes": req_b,
@@ -158,6 +164,7 @@ def record_call(*, purpose: str = "", provider: str = "", model: str = "",
         _totals["input_tokens"] += inp
         _totals["output_tokens"] += out
         _totals["cache_tokens"] += cache
+        _totals["cost_usd"] += cost
         _totals["req_bytes_total"] += req_b
         _totals["latency_ms_total"] += entry["latency_ms"]
         _by_purpose[entry["purpose"]] = _by_purpose.get(entry["purpose"], 0) + 1
@@ -181,6 +188,20 @@ def record_call(*, purpose: str = "", provider: str = "", model: str = "",
         except Exception:  # noqa: BLE001 — the alert is additive
             pass
     return entry
+
+
+def _charge(served_model: str, asked_model: str, usage: Any) -> float:
+    """Price one attempt and charge it to the run. Never raises."""
+    from dast.ai import llm_cost, purpose_gate
+    # An operator's price is written for the id they configured, so that id is
+    # tried first when the answering model has no price of its own.
+    model = served_model if llm_cost.price_for(served_model) else asked_model
+    cost, known = llm_cost.cost_usd(model, usage)
+    first = purpose_gate.add_cost(cost, unpriced_model="" if known else (model or "unknown"))
+    if first:
+        logger.warning("No price known for LLM model; charging the highest list price",
+                       model=model)
+    return cost
 
 
 def _note_refusal(purpose: str, outcome: str, cache_hit: bool) -> Optional[Dict[str, Any]]:
@@ -223,6 +244,7 @@ def usage_snapshot() -> Dict[str, Any]:
         totals["latency_ms_avg"] = (round(_totals["latency_ms_total"] / calls, 1)
                                     if calls else 0.0)
         totals.pop("latency_ms_total", None)
+        totals["cost_usd"] = round(totals["cost_usd"], 6)
         totals["req_bytes_avg"] = (round(_totals["req_bytes_total"] / calls, 1)
                                    if calls else 0.0)
         snapshot = {
@@ -235,6 +257,7 @@ def usage_snapshot() -> Dict[str, Any]:
     try:
         from dast.ai import purpose_gate
         snapshot["call_budget"] = purpose_gate.budget_status()
+        snapshot["cost_budget"] = purpose_gate.cost_status()
     except Exception:  # noqa: BLE001 — additive
         pass
     try:
@@ -289,6 +312,7 @@ def clear() -> None:
         _totals["output_tokens"] = 0
         _totals["cache_tokens"] = 0
         _totals["req_bytes_total"] = 0
+        _totals["cost_usd"] = 0.0
         _totals["latency_ms_total"] = 0.0
         _by_purpose.clear()
         _by_model.clear()

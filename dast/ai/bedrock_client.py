@@ -974,6 +974,10 @@ def _provider_candidates(provider: str, model: str) -> List[str]:
 _refused_models: set = set()
 
 
+# The chain member that answered this thread's last call (its price applies).
+_served = threading.local()
+
+
 def _mark_model_refused(provider: str, model: str) -> None:
     """Record that ``model`` was refused by ``provider``'s safety classifier."""
     _refused_models.add((provider, model))
@@ -1002,7 +1006,9 @@ def _invoke_provider(provider: str, body: Dict[str, Any], model: str) -> Dict[st
     last_exc: Optional[Exception] = None
     for index, candidate in enumerate(candidates):
         try:
-            return _invoke_one(provider, body, candidate)
+            result = _invoke_one(provider, body, candidate)
+            _served.model = candidate
+            return result
         except AiUnavailableError:
             # Credential/SSO exhaustion is not model-specific — every model fails
             # the same way, so do not burn the rest of the chain on it.
@@ -1093,6 +1099,8 @@ def _invoke_raw(
                 outcome: str, error_excerpt: str = "") -> None:
         llm_recorder.record_call(
             purpose=purpose, provider=provider_name, model=model,
+            # The provider's own word for who answered, else the chain member.
+            served_model=str(result.get("model") or getattr(_served, "model", "")) if result else "",
             usage=(result or {}).get("usage"),
             latency_ms=(time.monotonic() - _started_ms) * 1000.0,
             outcome=outcome, error_excerpt=error_excerpt,

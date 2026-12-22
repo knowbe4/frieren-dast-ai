@@ -58,7 +58,10 @@ _PATTERNS: list = [
     ),
     (
         re.compile(
-            r'"(?:password|passwd|secret|api_key|apikey|token|access_token|auth_token)"\s*:\s*"[^"]{6,}"',
+            # "token" alone is also the name of short share links and form ids; one that
+            # opens a session is longer.
+            r'"(?:(?:password|passwd|secret|api_key|apikey|access_token|auth_token)"\s*:\s*"[^"]{6,}'
+            r'|token"\s*:\s*"[^"]{16,})"',
             re.IGNORECASE,
         ),
         "Plaintext Credential in API Response",

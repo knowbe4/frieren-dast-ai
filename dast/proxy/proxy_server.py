@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from dast.proxy import internal_auth
 from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.session_store import SessionStore
 from dast.proxy.ws_capture import register_active
@@ -46,7 +47,8 @@ _HOP_BY_HOP = {
     "alt-svc",
 }
 
-# Internal headers injected by internal tools; stripped before forwarding to origin
+# Internal headers injected by internal tools; stripped before forwarding to origin.
+# Honoured only for requests that prove they come from Frieren (dast/proxy/internal_auth.py).
 _CRAWLER_HEADER  = "x-dast-crawler"
 _SOURCE_HEADER   = "x-dast-source"    # "scanner" | "passive" — set by active_checks/_send
 _PAYLOAD_HEADER  = "x-dast-payload"   # injected payload string for history display
@@ -72,6 +74,7 @@ class ProxyServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         intercept_store=None,
+        publish_credential: bool = False,
     ):
         self._store = store
         self._ca = ca
@@ -80,6 +83,11 @@ class ProxyServer:
         self._port = port
         self._intercept_store = intercept_store
         self._server: Optional[asyncio.Server] = None
+        # Loopback-only listener for browsers Frieren launches itself: connections
+        # there are trusted to carry internal headers (see internal_auth).
+        self._browser_server: Optional[asyncio.Server] = None
+        # Write the proxy credential for separate Frieren processes (the MCP server).
+        self._publish_credential = publish_credential
         # In-flight connection handler tasks. Tracked so stop() can cancel them:
         # long-lived CONNECT tunnels never close on their own, and on Python 3.12+
         # Server.wait_closed() blocks until every connection is gone — so without
@@ -111,6 +119,10 @@ class ProxyServer:
                     self._on_client, self._host, port
                 )
                 self._port = port
+                await self._start_browser_listener()
+                internal_auth.register_proxy(
+                    self._listen_port(), self._browser_listen_port(),
+                    publish=self._publish_credential)
                 if attempt > 0:
                     logger.warning(
                         "Proxy port was busy — fell back to next free port",
@@ -129,10 +141,31 @@ class ProxyServer:
             f"{requested_port}-{requested_port + max_port_attempts - 1}"
         ) from last_error
 
+    async def _start_browser_listener(self) -> None:
+        """Bind the browser listener, reusing this process's previous port so a
+        browser launched before a proxy rebind keeps working."""
+        for port in dict.fromkeys((internal_auth.preferred_browser_port(), 0)):
+            try:
+                self._browser_server = await asyncio.start_server(
+                    self._on_browser_client, "127.0.0.1", port)
+                return
+            except OSError as exc:
+                logger.debug("Browser listener port unavailable", port=port, error=str(exc))
+        logger.warning("Could not bind the browser listener; Frieren's browsers will be "
+                       "recorded as ordinary proxy traffic")
+
+    def _browser_listen_port(self) -> int:
+        if self._browser_server and self._browser_server.sockets:
+            return self._browser_server.sockets[0].getsockname()[1]
+        return 0
+
     async def stop(self) -> None:
         if not self._server:
             return
+        internal_auth.unregister_proxy(self._listen_port())
         self._server.close()
+        if self._browser_server is not None:
+            self._browser_server.close()
         # Cancel any in-flight connections (open CONNECT tunnels would otherwise
         # keep wait_closed() blocked forever) before waiting, with a hard ceiling
         # so shutdown can never hang and strand the listening port.
@@ -152,6 +185,12 @@ class ProxyServer:
                     asyncio.gather(*conn_tasks, return_exceptions=True), timeout=3.0)
             except (asyncio.TimeoutError, Exception) as exc:
                 logger.warning("Proxy connection drain timed out", error=str(exc))
+        if self._browser_server is not None:
+            try:
+                await asyncio.wait_for(self._browser_server.wait_closed(), timeout=3.0)
+            except (asyncio.TimeoutError, Exception) as exc:
+                logger.warning("Browser listener close timed out", error=str(exc))
+            self._browser_server = None
         self._server = None
 
     # ------------------------------------------------------------------
@@ -189,6 +228,15 @@ class ProxyServer:
             return False
         await self._write_refusal(writer, host, port, "local-after-connect")
         return True
+
+    @staticmethod
+    async def _write_bad_request(writer: asyncio.StreamWriter) -> None:
+        try:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n"
+                         b"connection: close\r\n\r\n")
+            await writer.drain()
+        except Exception:
+            pass
 
     @staticmethod
     async def _write_refusal(writer: asyncio.StreamWriter, host: str, port: int, reason: str) -> None:
@@ -235,8 +283,16 @@ class ProxyServer:
         spawn_tracked(self._handle_connection(reader, writer),
                       name="proxy-conn", registry=self._conn_tasks)
 
-    async def _handle_connection(
+    async def _on_browser_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """start_server callback of the browser listener (see _on_client)."""
+        spawn_tracked(self._handle_connection(reader, writer, browser_listener=True),
+                      name="proxy-conn", registry=self._conn_tasks)
+
+    async def _handle_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        browser_listener: bool = False,
     ) -> None:
         peer = writer.get_extra_info("peername")
         try:
@@ -258,10 +314,24 @@ class ProxyServer:
             # A client that is not on loopback (proxy bound to 0.0.0.0 / a LAN IP)
             # must not be relayed into this machine: see _refuse_local_target.
             remote = not _is_loopback_peer(peer)
+            # The browser listener only speaks proxy requests. An origin-form request
+            # there is something else reaching the port (e.g. a page fetch relayed by
+            # the main listener) and is never trusted.
+            if browser_listener and method != "CONNECT" and not target.lower().startswith(
+                    ("http://", "https://")):
+                await self._write_bad_request(writer)
+                return
+            # Proof that the request comes from Frieren (internal_auth): the browser
+            # listener, or the proxy credential on this request / CONNECT.
+            trusted = not remote and (
+                browser_listener
+                or internal_auth.proxy_authorization_ok(headers.get(internal_auth.PROXY_AUTH_HEADER)))
             if method == "CONNECT":
-                await self._handle_connect(reader, writer, target, headers, remote=remote)
+                await self._handle_connect(reader, writer, target, headers, remote=remote,
+                                           trusted=trusted)
             else:
-                await self._handle_http(reader, writer, method, target, headers, remote=remote)
+                await self._handle_http(reader, writer, method, target, headers, remote=remote,
+                                        trusted=trusted)
 
         except (ConnectionResetError, asyncio.IncompleteReadError, BrokenPipeError) as e:
             logger.debug("Connection closed by client", peer=peer, error=str(e))
@@ -292,7 +362,19 @@ class ProxyServer:
         headers: dict,
         scheme: str = "http",
         remote: bool = True,
+        trusted: bool = False,
     ) -> None:
+        # The proxy credential is consumed here (never stored, intercepted or
+        # forwarded; inside a tunnel it proves nothing). Internal tags on a request
+        # without proof are removed, so it is handled like any browser request.
+        headers.pop(internal_auth.PROXY_AUTH_HEADER, None)
+        if not trusted:
+            try:
+                _tag_host = urlparse(url).hostname or ""
+            except ValueError:
+                _tag_host = ""
+            internal_auth.strip_untrusted(headers, _tag_host)
+
         # Checked before anything else (WebSocket relay, intercept, history) and
         # per request, so every request on a kept-alive tunnel is covered.
         if remote:
@@ -604,6 +686,7 @@ class ProxyServer:
         target: str,
         headers: dict,
         remote: bool = True,
+        trusted: bool = False,
     ) -> None:
         host = target.split(":")[0]
         try:
@@ -642,7 +725,7 @@ class ProxyServer:
             logger.info("CONNECT tunnel carries cleartext HTTP", host=host, port=port)
             writer.transport.resume_reading()
             await self._handle_https_session(reader, writer, host, port, scheme="http",
-                                             remote=remote)
+                                             remote=remote, trusted=trusted)
             return
 
         # Build per-domain SSL context (CPU-bound, run in thread pool).
@@ -675,7 +758,8 @@ class ProxyServer:
         tls_writer = asyncio.StreamWriter(ssl_transport, tls_proto, tls_reader, loop)
 
         try:
-            await self._handle_https_session(tls_reader, tls_writer, host, port, remote=remote)
+            await self._handle_https_session(tls_reader, tls_writer, host, port, remote=remote,
+                                             trusted=trusted)
         finally:
             try:
                 tls_writer.close()
@@ -691,9 +775,11 @@ class ProxyServer:
         port: int,
         scheme: str = "https",
         remote: bool = True,
+        trusted: bool = False,
     ) -> None:
         """Handle one or more HTTP requests inside a CONNECT tunnel (decrypted
-        TLS, or cleartext when ``scheme`` is "http")."""
+        TLS, or cleartext when ``scheme`` is "http"). ``trusted`` is the proof
+        established on the CONNECT; it covers every request in the tunnel."""
         default_port = 443 if scheme == "https" else 80
         request_count = 0
         while True:
@@ -724,7 +810,7 @@ class ProxyServer:
             logger.info("Tunnelled request", method=method, url=url)
 
             await self._handle_http(reader, writer, method, url, headers, scheme=scheme,
-                                    remote=remote)
+                                    remote=remote, trusted=trusted)
 
             # A relayed WebSocket owns the socket until it closes — no further
             # HTTP requests can follow on this tunnel.
@@ -839,13 +925,19 @@ class _RelayGuardBackend:
 
 async def _read_headers(reader: asyncio.StreamReader) -> dict:
     headers: dict = {}
+    repeated_proof = False
     while True:
         hline = await reader.readline()
         if hline in (b"\r\n", b"\n", b""):
             break
         if b":" in hline:
             k, _, v = hline.decode("utf-8", errors="replace").partition(":")
-            headers[k.strip().lower()] = v.strip()
+            key = k.strip().lower()
+            if key == internal_auth.PROXY_AUTH_HEADER and key in headers:
+                repeated_proof = True
+            headers[key] = v.strip()
+    if repeated_proof:
+        headers[internal_auth.PROXY_AUTH_HEADER] = ""   # a repeated credential never proves anything
     return headers
 
 

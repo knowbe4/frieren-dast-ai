@@ -178,3 +178,63 @@ def test_meta_refresh_that_only_reflects_the_canary_is_not_a_redirect():
     assert _redirect_agent_findings(lambda p: "", status=200, body=page) == []
     off_site = '<meta http-equiv="refresh" content="0;url=https://dast-redirect-canary.invalid/x">'
     assert _redirect_agent_findings(lambda p: "", status=200, body=off_site)
+
+
+# Probes sent for a ``next=/home`` param: the fixed canaries plus the
+# allowlist-bypass ones derived from the current value.
+_probes_for_home = len(orr._REDIRECT_CANARIES + orr._allowlist_bypass_canaries("/home"))
+
+
+def _agent_findings_via_client(location, base="https://in.scope"):
+    """Run the agent through the REAL _send and httpx client: every probe is
+    answered 302 with ``location`` (httpx itself rejects some of these)."""
+    import httpx
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(302, headers={"location": location}, text="moved")
+
+    async def go():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+            target = _target([{"name": "next", "value": "/home", "location": "query"}],
+                             url=f"{base}/page")
+            return await asyncio.wait_for(orr.OpenRedirectAgent().run(target, client), 10)
+
+    return _run(go()), seen
+
+
+def test_browser_quirk_location_rejected_by_httpx_is_reported():
+    canary = orr._CANARY_HOST
+    for base, location in [
+        ("http://in.scope", f"https:{canary}"),
+        ("https://in.scope", f"http:{canary}"),
+        ("https://in.scope", f"\tHTTPS://{canary}/probe"),
+        ("https://in.scope", f"https:///{canary}/probe"),
+    ]:
+        findings, seen = _agent_findings_via_client(location, base)
+        assert [f.attack_type for f in findings] == ["open_redirect"], location
+        assert len(seen) == 1, location
+        assert "moved" in findings[0].probe_response
+
+
+def test_unparseable_location_off_canary_is_not_reported():
+    for base, location in [
+        ("https://in.scope", "http://[::1"),
+        ("https://in.scope", f"https:{orr._CANARY_HOST}"),  # same scheme: relative path
+    ]:
+        findings, seen = _agent_findings_via_client(location, base)
+        assert findings == [], location
+        assert len(seen) == _probes_for_home, location
+
+
+def test_probe_without_response_is_skipped():
+    """_send returns None for a blocked/dead/timed-out probe: skip it, not crash."""
+    agent = orr.OpenRedirectAgent()
+    target = _target([{"name": "next", "value": "/home", "location": "query"}])
+    send = AsyncMock(return_value=None)
+    with patch.object(orr, "_send", new=send):
+        assert _run(agent.run(target, MagicMock())) == []
+    assert send.call_count == _probes_for_home

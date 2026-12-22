@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.proxy.auth_headers import freshest_cookie_header_for_host
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
@@ -162,7 +163,7 @@ async def _authz_differential_probe(ctx: ToolContext, args: Dict[str, Any]) -> D
         import httpx
 
         async with httpx.AsyncClient(
-            proxy=ctx.proxy_url, verify=False, follow_redirects=False, timeout=15,
+            proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=False, timeout=15,
         ) as client:
             # (a) control — same operation on a resource the caller OWNS (baseline)
             is_write = method not in _SAFE_METHODS

@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 from typing import Any, Dict, List
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -132,7 +133,7 @@ async def _verify_reflection(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str
 
         request_body = body if method in ("POST", "PUT", "PATCH", "DELETE") else ""
         async with httpx.AsyncClient(
-            proxy=ctx.proxy_url, verify=False, follow_redirects=True, timeout=15,
+            proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=True, timeout=15,
         ) as client:
             resp = await client.request(
                 method, url, headers=headers or None,

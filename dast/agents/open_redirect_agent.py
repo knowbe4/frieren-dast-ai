@@ -186,6 +186,8 @@ class OpenRedirectAgent(VulnAgent):
                         target.url, param_name, exc,
                     )
                     continue
+                if resp is None:  # blocked, dead host, timeout: nothing to read
+                    continue
 
                 req_text, resp_text = _fmt_http_pair(resp)
                 confirmed = False

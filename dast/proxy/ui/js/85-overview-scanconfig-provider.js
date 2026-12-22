@@ -264,6 +264,7 @@ async function loadScanConfig() {
     if (s('sc-discovery-llm-classify')) s('sc-discovery-llm-classify').checked = c.discovery_llm_classify ?? false;
     if (s('sc-probe-diff'))        s('sc-probe-diff').checked      = c.probe_diff          ?? false;
     if (s('sc-variant-hunt'))      s('sc-variant-hunt').checked    = c.variant_hunt        ?? false;
+    if (s('sc-test-sign-in'))      s('sc-test-sign-in').checked    = c.test_sign_in        ?? false;
     if (s('sc-ai-response-cache')) s('sc-ai-response-cache').checked = c.ai_response_cache ?? false;
     if (s('sc-noise-profile'))     s('sc-noise-profile').value     = c.noise_profile      ?? 'off';
     if (s('sc-noise-ua'))          s('sc-noise-ua').value          = c.noise_user_agent   ?? '';
@@ -340,6 +341,7 @@ async function saveScanConfig() {
     discovery_llm_classify: chk('sc-discovery-llm-classify', false),
     probe_diff:            chk('sc-probe-diff', false),
     variant_hunt:          chk('sc-variant-hunt', false),
+    test_sign_in:          chk('sc-test-sign-in', false),
     ai_response_cache:     chk('sc-ai-response-cache', false),
     noise_profile:         v('sc-noise-profile', 'off'),
     noise_user_agent:      v('sc-noise-ua', '').trim(),

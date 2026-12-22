@@ -168,6 +168,9 @@ class ProxyBench:
                 },
                 timeout=10,
             ).raise_for_status()
+        if self.spec.get("scan_config"):  # options that are off by default
+            httpx.post(f"{self.dashboard}/api/scan-config", json=self.spec["scan_config"],
+                       timeout=10).raise_for_status()
         logger.info("Bench: scope configured, ambient auto-scan off",
                     host=rule["host"], port=rule["port"], deterministic=self.deterministic)
 

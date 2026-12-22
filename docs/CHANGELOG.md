@@ -29,6 +29,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that is free. It never claims the name.
 - **vulnerable JavaScript libraries (`dast/plugins/vulnerable_components.py`)** — compares library
   versions with osv.dev. Off by default because it sends library names and versions to that service.
+- **sign-in forms (`dast/ai/sign_in.py`)** — routes such as `/login` were skipped without a word. The
+  scan now says so, and `test_sign_in` (off by default) tests the user name for query injection with
+  the captured password, and the password for loose comparison.
 - **class playbooks (`dast/playbooks/`, tool `get_playbook`)** — the copilot reads a short method for a
   class when it needs it: what to try beyond the agent, what is proof, and what only looks like it.
 - **benchmark (`tests/live/`)** — images pinned by digest, fixed twins of the targets to measure false
@@ -55,6 +58,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **numeric parameters with the value 0 or 1 (`dast/ai/coordinator.py`)** — `?id=1` was read as an
+  on/off switch, so a request with that parameter alone was not tested for SQL injection or IDOR.
 - **coverage: one host could overwrite another (`dast/coverage/ledger.py`)** — the key ignored the host.
   A test blocked by sign-in now stays open instead of counting as not applicable.
 - **session import rejected files Frieren itself exported (`dast/proxy/dashboard_server.py`,

@@ -1553,8 +1553,25 @@ class Coordinator:
         # These endpoints process cryptographic tokens (SAML assertions, OIDC codes,
         # session cookies) that are validated before any business logic runs.
         # Injecting SQL/LFI/XSS payloads into them produces only 302/400 noise.
-        if _is_auth_endpoint(target.url):
+        # The application's own user and password form is the exception: see sign_in.py.
+        _sign_in = _is_auth_endpoint(target.url) and not target.sign_in_part
+        if _sign_in and (target.test_sign_in or target.only_attack_types):
+            from dast.ai.sign_in import parts as _sign_in_parts
+            _parts = _sign_in_parts(target, target.only_attack_types)
+            _found: List[AgentFinding] = []
+            for _part in _parts:
+                _found += await cls._run_inner(
+                    _part, client, collaborator, use_llm_planner=use_llm_planner, model_id=model_id,
+                    confidence_threshold=confidence_threshold, session_intelligence=session_intelligence,
+                    collected=collected, outcome_sink=outcome_sink, use_llm_validator=use_llm_validator)
+            if _parts:
+                return _found
+        if _sign_in:
             _log_reason = "Skipping scan — auth/SSO endpoint detected by path"
+            from dast.ai.sign_in import parts as _sign_in_parts
+            if _sign_in_parts(target):
+                _log_reason = ("Sign-in form NOT tested. To test its user name for injection, turn on "
+                               "'Test sign-in forms' in the scan settings")
             from dast.proxy.plugin_manager import log_event as _le_auth
             _le_auth("coordinator", "info", _log_reason, url=target.url, source="agent")
             logger.debug("Coordinator early abort: auth endpoint by path", url=target.url)
@@ -1825,6 +1842,9 @@ class Coordinator:
             baseline_abort, baseline_response_summary = await cls._baseline_check(
                 target, client, model_id=model_id or _get_fast()
             )
+            if (target.sign_in_part and baseline_abort
+                    and baseline_abort.startswith(_AUTH_WALL_REASON_PREFIX)):
+                baseline_abort = None  # a sign-in captured with a wrong password is still a query
             if baseline_abort and baseline_abort.startswith(_AUTH_WALL_REASON_PREFIX):
                 # An auth wall is not a structural error (it is session state and
                 # must not blacklist the path), and it is exactly where header-based

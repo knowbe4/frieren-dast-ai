@@ -72,6 +72,9 @@ is a false positive:
 | `ground_truth/vampi_fixed.yaml` | VAmPI started with `vulnerable=0`: `docker compose -f tests/live/docker-compose.yml up -d vampi-fixed` |
 | `ground_truth/lab.yaml` | `uv run python -m tests.live.lab_app`: LDAP, XPath, SQL, loose comparison and DOM clobbering, each with its fixed twin |
 
+`ground_truth/juiceshop_sign_in.yaml` measures the optional test of sign-in forms. A spec
+turns on options that are off by default with `scan_config`.
+
 ```bash
 uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa_fixed.yaml \
   --deterministic --max-false-positives 0

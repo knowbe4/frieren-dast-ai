@@ -1,0 +1,25 @@
+# Juice Shop's own sign-in form: the e-mail is concatenated into the user query. Sign-in
+# forms are tested only when the operator asks for it, so this is not part of juiceshop.yaml.
+
+target:
+  name: juiceshop-sign-in
+  base_url: http://127.0.0.1:3000
+  container: frieren-juiceshop
+  auth:
+    type: none
+
+scope:
+  host: 127.0.0.1
+  port: "3000"
+
+ignore_attack_types:
+  - passive
+
+scan_config:
+  test_sign_in: true
+
+endpoints:
+  - path: /rest/user/login
+    method: POST
+    json: { email: "admin@juice-sh.op", password: "admin123" }
+    expect: [sqli]

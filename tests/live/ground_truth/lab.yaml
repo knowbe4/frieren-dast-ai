@@ -17,6 +17,10 @@ scope:
 ignore_attack_types:
   - passive
 
+# Sign-in forms are tested only when the operator asks for it.
+scan_config:
+  test_sign_in: true
+
 endpoints:
   - path: /open/directory
     query: { uid: "alice" }

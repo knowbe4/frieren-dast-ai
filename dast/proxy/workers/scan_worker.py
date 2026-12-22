@@ -256,6 +256,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             if target:
                 from dast.agents.subdomain_takeover_agent import related_hosts
                 target.related_hosts = related_hosts(entry, runner._settings.is_in_scope)
+                target.test_sign_in = bool(runner._engine_config.get("test_sign_in", False))
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:

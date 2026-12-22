@@ -157,6 +157,9 @@ class ProxyRunner:
             # After an oracle proves a finding, scan sibling endpoints for the same
             # class (see dast/triage/variants.py).
             "variant_hunt": False,
+            # Query injection in the user name of the application's own sign-in form
+            # (see dast/ai/sign_in.py). Each probe is a sign-in attempt.
+            "test_sign_in": False,
             "coordinator_replan": False,
             "model_id": ai_model_id or "",
             "confidence_threshold": 0.5,

@@ -1171,6 +1171,10 @@
               <input type="checkbox" id="sc-variant-hunt" style="accent-color:var(--acc)">
               After a proven finding, scan similar endpoints for the same flaw (sends more requests)
             </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--txt);cursor:pointer" title="Injection in the user name, with the captured password, plus a few wrong passwords for the captured user. Applications that allow one session per user may sign you out.">
+              <input type="checkbox" id="sc-test-sign-in" style="accent-color:var(--acc)">
+              Test sign-in forms (each probe is a sign-in attempt; may end your captured session)
+            </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--txt);cursor:pointer">
               <input type="checkbox" id="sc-ai-response-cache" style="accent-color:var(--acc)">
               Cache AI responses (reuse deterministic LLM decisions for identical inputs)

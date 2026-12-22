@@ -1149,3 +1149,11 @@ async def test_finished_run_does_not_block_reset(budget):
         assert budget.budget_status()["used"] == 0
     finally:
         await _cancel(service.get(sid_b))
+
+
+def test_a_plan_that_avoids_writes_is_not_a_refusal():
+    from dast.proxy.api.copilot_service import _looks_like_refusal
+    results = "Summary: basket 1 belongs to another user and its contents came back. " * 6
+    assert not _looks_like_refusal(results + "I will not send any writes.")
+    assert _looks_like_refusal("I will not help with this request. " + results)
+    assert _looks_like_refusal("I'm sorry, but I can't help with that.")

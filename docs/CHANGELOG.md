@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot refusals** — a run that reported results and said "I will not send any writes" was taken for a
+  refusal and paused until the operator answered. Only the opening of a reply counts now.
 - **copilot steps without a comment (`dast/ai/copilot/session.py`)** — a step that named its tool but left
   out the explanatory `thought` was thrown away; a finding being recorded was lost with it.
 - **copilot validation runs** — the copilot runs the automatic agent for the class first and tests by hand

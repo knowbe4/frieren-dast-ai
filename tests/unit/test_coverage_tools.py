@@ -20,8 +20,8 @@ def _isolate():
     ledger.reset()
 
 
-def _ctx():
-    return SimpleNamespace()
+def _ctx(in_scope: bool = True):
+    return SimpleNamespace(is_in_scope=lambda url: in_scope)
 
 
 @pytest.mark.asyncio
@@ -82,3 +82,15 @@ def test_tool_registered_for_the_copilot():
     from dast.tools.base import _REGISTRY
 
     assert "record_coverage" in _REGISTRY
+
+
+@pytest.mark.asyncio
+async def test_rejects_out_of_scope_url():
+    r = await _record_coverage(_ctx(in_scope=False), {
+        "url": "https://evil.example.net/api/users",
+        "risk_area": "sqli",
+        "outcome": "no_issue_found",
+        "evidence": "8 probes, no signal",
+    })
+    assert r["ok"] is False
+    assert "out of scope" in r["error"]

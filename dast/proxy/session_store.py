@@ -14,7 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from dast.proxy.service_graph import ServiceGraph
@@ -995,6 +995,59 @@ class SessionStore:
                     loose = eid
                 if exact is not None:
                     break
+        return exact or loose
+
+    # Entry sources that are never a request/response actually captured from the target:
+    # imports, code-analysis hypotheses, replays and out-of-scope traffic.
+    _NON_CAPTURE_SOURCES = frozenset(
+        {"imported", "discovery", "replay", "out-of-scope"}
+    )
+
+    @classmethod
+    def is_captured_entry(cls, entry: Any) -> bool:
+        """True when ``entry`` is a real request/response captured in traffic.
+
+        Synthetic entries — import stubs, code-analysis hypotheses, or the placeholder
+        created for an ungrounded model finding — have no request headers/body and no
+        response, so they must never count as proof of a vulnerability."""
+        if entry is None:
+            return False
+        if getattr(entry, "source", "") in cls._NON_CAPTURE_SOURCES:
+            return False
+        return bool(
+            getattr(entry, "request_headers", None)
+            or getattr(entry, "request_body", None) is not None
+            or getattr(entry, "response_status", None) is not None
+            or getattr(entry, "response_body", None) is not None
+            or getattr(entry, "response_headers", None)
+        )
+
+    def has_captured_request(self, url: str, method: Optional[str] = None) -> bool:
+        """True when history holds a real captured request/response for ``url``.
+
+        Matches exact url first, then same host+path (ignoring query), like
+        ``_best_entry_for_url`` but only counting entries that are genuinely captured
+        traffic (``is_captured_entry``), never a synthetic placeholder."""
+        url = (url or "").strip()
+        if not url:
+            return False
+        parsed = urlparse(url)
+        host = parsed.netloc
+        path = parsed.path or "/"
+        want_method = (method or "").strip().upper() or None
+        exact = loose = False
+        with self._lock:
+            for eid in reversed(self._order):
+                e = self._entries.get(eid)
+                if e is None or not self.is_captured_entry(e):
+                    continue
+                if want_method and (e.method or "").strip().upper() != want_method:
+                    continue
+                if (e.url or "").strip() == url:
+                    exact = True
+                    break
+                if e.host == host and (e.path or "/") == path:
+                    loose = True
         return exact or loose
 
     def _best_entry_for_url(self, url: str, method: Optional[str] = None) -> Optional[str]:

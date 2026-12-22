@@ -21,6 +21,7 @@ import json
 from typing import Optional, Tuple
 
 from dast.ai import bedrock_client
+from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import ENDPOINT_INFER_SCHEMA
 from dast.models import AttackPayload, Endpoint, EndpointParameter, HttpRequest
 from dast.utils.logger import get_logger
@@ -51,18 +52,11 @@ Rules:
   over HTTP (e.g. background job with no API trigger, secret leak in Terraform).
 
 Respond ONLY with valid JSON. No markdown, no explanation outside JSON.
-"""
+""" + UNTRUSTED_CONTENT_DIRECTIVE
 
 _PROMPT_TEMPLATE = """\
-Finding:
-  Title: {title}
-  Severity: {severity}
-  Vulnerable file: {file}
-  Line: {line}
-  Attack type hint: {attack_type_hint}
-
-Description / Stage 2 reasoning:
-{description}
+Finding (vulnerable line: {line}):
+{details}
 
 Target base URL: {base_url}
 
@@ -105,13 +99,22 @@ def infer_endpoint(
 
     Returns (endpoint, seed_payload) or (None, None) if not inferable.
     """
+    # Every finding field was written about the target's code (and the Stage 2
+    # reasoning was written by a model that read it). They go into ONE fence:
+    # wrap_untrusted neutralises forged markers of its own tag only, so several
+    # different tags in one prompt would let a field close another field's fence.
+    # The line number is reduced to digits, so it cannot carry text.
+    details = (
+        f"  Title: {finding.get('title', '')}\n"
+        f"  Severity: {finding.get('severity', '')}\n"
+        f"  Vulnerable file: {finding.get('file', '')}\n"
+        f"  Attack type hint: {finding.get('attack_type_hint', 'unknown')}\n\n"
+        "Description / Stage 2 reasoning:\n"
+        f"{(finding.get('description') or '')[:3000]}"
+    )
     prompt = _PROMPT_TEMPLATE.format(
-        title=finding.get("title", ""),
-        severity=finding.get("severity", ""),
-        file=finding.get("file", ""),
-        line=finding.get("line", ""),
-        attack_type_hint=finding.get("attack_type_hint", "unknown"),
-        description=(finding.get("description") or "")[:3000],
+        line="".join(ch for ch in str(finding.get("line", "")) if ch.isdigit())[:8],
+        details=wrap_untrusted(details, "finding_details"),
         base_url=base_url.rstrip("/"),
     )
 

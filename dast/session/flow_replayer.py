@@ -26,6 +26,7 @@ import asyncio
 import re
 from typing import Any, Awaitable, Callable, Dict, Optional
 
+from dast.browser.launch import launch_chromium
 from dast.profiles.flow import LoginFlow, has_captcha, resolve_value
 from dast.session.account_state import AuthProbeConfig, verify_authenticated
 from dast.utils.logger import get_logger
@@ -135,9 +136,8 @@ async def replay_login_flow(
     auth_headers: Dict[str, str] = {}
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=headless, proxy={"server": proxy_url},
-            args=["--ignore-certificate-errors"],
+        browser = await launch_chromium(
+            pw.chromium, headless=headless, proxy={"server": proxy_url},
         )
         context = await browser.new_context(ignore_https_errors=True)
         page = await context.new_page()

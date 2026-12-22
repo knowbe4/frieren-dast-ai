@@ -2557,21 +2557,32 @@ class CopilotSession:
         once is remembered: a repeat is denied immediately (no second operator pause)
         with an escalating message, and every denial is counted by the caller so a
         model that keeps inventing hosts trips the failure breaker instead of looping."""
-        # upload_to_presigned_url is the ONE exemption from the session-level hard-deny:
-        # its target is a storage host (e.g. *.s3.amazonaws.com) that is intentionally out
-        # of scope, reached only because an IN-SCOPE response handed us the presigned URL.
-        # The tool enforces its own observed-URL (SSRF) check in the handler, which is the
-        # real authority here, so pausing/denying it at the scope level would just block a
-        # legitimate upload. This is NARROW — every other tool stays fully scope-gated.
-        if tool_name == "upload_to_presigned_url":
-            return None
         # A placeholder/truncation URL (e.g. `https://<UNKNOWN>/graphql`) means the model
         # ran out of output budget and stubbed its own arguments — NOT a real out-of-scope
         # host. Returning a corrective observation lets it re-issue cleanly; pausing the
         # operator here (as a bogus "out of scope" approval) dead-ends the autonomous run.
         # Unlike record_finding we do NOT backfill a real URL: a live navigate/fetch/send
         # must hit the URL the model intended, not a defaulted one.
-        for candidate in _candidate_urls(tool_args):
+        candidates = _candidate_urls(tool_args)
+        # upload_to_presigned_url is no longer blanket-exempt: its destination is a
+        # storage host that is usually out of scope, but a hijacked model must not use
+        # it to PUT data to an arbitrary URL it learned from a hostile response. The
+        # by-reference path (source_entry_id) resolves the URL from the stored response
+        # so the operator still gets the same approve/deny pause as the explicit-url path.
+        if tool_name == "upload_to_presigned_url" and not candidates:
+            eid = str(tool_args.get("source_entry_id", "") or "").strip()
+            if eid and getattr(tool_ctx, "store", None) is not None:
+                try:
+                    from dast.tools.upload_tools import (
+                        _DEFAULT_URL_JSON_PATH, _resolve_url_from_entry,
+                    )
+                    jpath = str(tool_args.get("url_json_path") or _DEFAULT_URL_JSON_PATH)
+                    resolved = _resolve_url_from_entry(tool_ctx, eid, jpath)
+                    if isinstance(resolved, dict) and resolved.get("url"):
+                        candidates = [resolved["url"]]
+                except Exception:
+                    candidates = []
+        for candidate in candidates:
             if _is_placeholder_url(candidate):
                 return (
                     "Your tool call's URL was a truncation placeholder "
@@ -2582,7 +2593,7 @@ class CopilotSession:
                     "inlining them."
                 )
         temp_allowed: List[str] = []
-        for candidate in _candidate_urls(tool_args):
+        for candidate in candidates:
             host = (urlparse(candidate).hostname or "").lower()
             if not host or host in approved_hosts:
                 continue

@@ -493,12 +493,27 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": "finding.title is required"}, status_code=400)
         if not url:
             return JSONResponse({"error": "url is required"}, status_code=400)
+        # Grounding is verified against the live store on this side too, so an MCP
+        # caller (no in-process store) still cannot persist an ungrounded finding as
+        # confirmed. The tool marks it unconfirmed pending this check.
+        from dast.tools.record_finding_tools import (
+            _apply_grounding,
+            _assess_grounding,
+            _scrub_finding_secrets_with_store,
+        )
+        grounded = _assess_grounding(store, finding, url)
+        _apply_grounding(finding, grounded)
+        # Re-scrub on this side too: an MCP caller has no in-process store, so its
+        # tool-side scrub could not see this dashboard's cookie jar/headers.
+        _scrub_finding_secrets_with_store(store, finding, url)
         entry_id = store.record_manual_finding(finding, url, method)
         if not entry_id:
             return JSONResponse({"error": "could not record finding"}, status_code=400)
         logger.info("manual finding recorded", entry_id=entry_id,
-                    title=finding.get("title"), severity=finding.get("severity"))
-        return {"ok": True, "entry_id": entry_id}
+                    title=finding.get("title"), severity=finding.get("severity"),
+                    confirmed=grounded)
+        return {"ok": True, "entry_id": entry_id, "confirmed": grounded,
+                "recorded_as": "confirmed" if grounded else "unverified"}
 
     @router.get("/api/findings")
     async def list_findings():

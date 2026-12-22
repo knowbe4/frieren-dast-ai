@@ -18,6 +18,7 @@ import asyncio
 import time as _time
 from typing import Any, Dict, List, Optional
 
+from dast.browser.launch import launch_chromium
 from dast.browser.login_strategies.base import LOGIN_PATHS as _SHARED_LOGIN_PATHS
 from dast.browser.sso_domains import sso_domains as _sso_domains
 from dast.proxy.internal_auth import browser_proxy_server
@@ -236,12 +237,12 @@ class AgentBrowser:
 
             self._pw_ctx = async_playwright()
             pw = await self._pw_ctx.__aenter__()
-            self._browser = await pw.chromium.launch(
+            self._browser = await launch_chromium(
+                pw.chromium,
                 headless=self._headless,
                 # The proxy's browser listener: connections there prove the
                 # x-dast-source tag below is Frieren's (dast/proxy/internal_auth.py).
                 proxy={"server": browser_proxy_server(self._proxy_port)},
-                args=["--ignore-certificate-errors"],
             )
             if not self._headless:
                 logger.info("AgentBrowser launched in headed mode (visible window)")

@@ -53,7 +53,9 @@ def leads_block(store: Any, hosts: Sequence[str]) -> str:
             logger.debug("lead hint unavailable", host=host, error=str(exc))
             continue
         if hint:
-            blocks.append(f"[{host}]\n{hint}")
+            # The hypotheses were written by a model that read the target's traffic,
+            # so they inherit its influence and are fenced like any other target text.
+            blocks.append(f"[{host}]\n" + wrap_untrusted(hint, "app_intelligence"))
     if not blocks:
         return ""
     return "App-context leads — chase and TEST these first:\n" + "\n\n".join(

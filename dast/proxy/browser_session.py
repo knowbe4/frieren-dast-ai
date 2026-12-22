@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Callable, List, Optional
 
+from dast.browser.launch import launch_chromium
 from dast.proxy.internal_auth import browser_proxy_server
 from dast.proxy.session_store import SessionStore
 from dast.utils import read_only as read_only_policy
@@ -144,10 +145,8 @@ async def proxied_browser_context(
     storage_state = None if named_cookies else await _auth_storage_state(store)
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=headless,
-            proxy={"server": proxy_url},
-            args=["--ignore-certificate-errors"],
+        browser = await launch_chromium(
+            pw.chromium, headless=headless, proxy={"server": proxy_url},
         )
         try:
             # device_scale_factor=1 so a viewport screenshot's pixels map 1:1 to

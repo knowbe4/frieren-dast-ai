@@ -1286,6 +1286,14 @@ def _parse_json_or_repair(
 _TOOL_CALL_ARGUMENT_KEYS = ("arguments", "parameters")
 
 
+class MissingFieldsError(ValueError):
+    """The structured answer lacks required fields; ``answer`` is what did arrive."""
+
+    def __init__(self, missing: list, answer: Dict[str, Any]) -> None:
+        super().__init__(f"Structured output missing required field(s): {', '.join(missing)}")
+        self.missing, self.answer = missing, answer
+
+
 def _require_fields(structured: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
     """Fail when ``structured`` lacks a key the schema marks required.
 
@@ -1294,7 +1302,7 @@ def _require_fields(structured: Dict[str, Any], schema: Dict[str, Any]) -> Dict[
     """
     missing = [key for key in schema.get("required", []) if key not in structured]
     if missing:
-        raise ValueError(f"Structured output missing required field(s): {', '.join(missing)}")
+        raise MissingFieldsError(missing, _decode_stringified_containers(structured, schema))
     return _decode_stringified_containers(structured, schema)
 
 

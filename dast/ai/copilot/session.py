@@ -1006,6 +1006,12 @@ async def _llm_step(system: str, user: str,
         # Content-based refusal — re-raise so the turn loop can surface a distinct
         # message instead of counting it as a generic decision-model failure.
         raise
+    except bedrock_client.MissingFieldsError as exc:
+        # `thought` only explains the step: a call or a message without it is still usable.
+        if exc.missing == ["thought"] and (exc.answer.get("tool_name") or exc.answer.get("message")):
+            return {"thought": "", **exc.answer}
+        logger.warning("Copilot: step LLM call failed", error=str(exc))
+        return None
     except Exception as exc:
         logger.warning("Copilot: step LLM call failed", error=str(exc))
         return None

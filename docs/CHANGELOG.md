@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot steps without a comment (`dast/ai/copilot/session.py`)** — a step that named its tool but left
+  out the explanatory `thought` was thrown away; a finding being recorded was lost with it.
 - **copilot validation runs** — the copilot runs the automatic agent for the class first and tests by hand
   only what that agent did not settle.
 - **recording a bypass (`dast/tools/record_finding_tools.py`)** — a proven bypass was refused when its

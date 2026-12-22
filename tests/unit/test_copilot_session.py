@@ -1856,3 +1856,19 @@ async def test_repeat_guard_auto_pivots_once_before_killing():
     assert nudged, "expected a one-shot auto-pivot nudge before the kill"
     # The persistent loop still terminates the turn via the watchdog.
     assert reply.blocked_reason == "stuck_loop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,usable", [
+    ({"action": "call_tool", "tool_name": "record_finding", "tool_args": {"title": "t"}}, True),
+    ({"action": "reply", "message": "done"}, True), ({"action": "reply"}, False), ({}, False)])
+async def test_step_without_its_comment_is_kept_when_it_says_what_to_do(answer, usable):
+    from dast.ai import bedrock_client
+    from dast.ai.copilot.session import _llm_step
+    from dast.ai.schemas import COPILOT_STEP_SCHEMA
+
+    def answered(**_kw):
+        return bedrock_client._require_fields(dict(answer), COPILOT_STEP_SCHEMA)
+    with patch.object(bedrock_client, "invoke_json", side_effect=answered):
+        step = await _llm_step("system", "user", model_override="m")
+    assert step == ({"thought": "", **answer} if usable else None)

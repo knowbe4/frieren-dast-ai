@@ -138,10 +138,14 @@ def _is_simple_content_type(headers: dict) -> bool:
 
 
 def _build_forged_cross_origin_headers(headers: dict) -> dict:
-    """Build headers that faithfully model a cross-site browser <form> POST:
-    keep ONLY form-sendable headers (allowlist: Cookie, Accept*, Content-Language,
-    User-Agent), keep a simple Content-Type or downgrade a non-simple one (e.g.
-    application/json) to text/plain, and attach forged Origin/Referer."""
+    """Build headers that faithfully model a cross-site browser POST (a <form>, or
+    fetch in no-cors mode): keep ONLY form-sendable headers (allowlist: Cookie, Accept*,
+    Content-Language, User-Agent), keep a simple Content-Type or downgrade a non-simple
+    one (e.g. application/json) to text/plain, and attach forged Origin/Referer.
+
+    An API call that loses its JSON Content-Type asks for JSON in Accept: some servers
+    decide by either header whether a request is for the API, and a cross-site fetch may
+    set Accept without a preflight."""
     headers = headers or {}
     forged = {k: v for k, v in headers.items() if k.lower() in _FORM_SENDABLE_HEADERS}
     content_type = next(
@@ -151,6 +155,9 @@ def _build_forged_cross_origin_headers(headers: dict) -> dict:
         forged[content_type[0]] = content_type[1]
     elif content_type is not None:
         forged["Content-Type"] = "text/plain"
+        if "json" in str(content_type[1]).lower():
+            forged = {k: v for k, v in forged.items() if k.lower() != "accept"}
+            forged["Accept"] = "application/json"
     forged["Origin"] = "https://evil.example.com"
     forged["Referer"] = "https://evil.example.com/attack.html"
     return forged

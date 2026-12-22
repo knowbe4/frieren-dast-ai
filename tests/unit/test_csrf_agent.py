@@ -495,3 +495,14 @@ async def test_requested_with_header_is_judged_by_the_cross_site_replay(server_r
         findings = await CsrfAgent().run(target, MagicMock())
 
     assert [f.bypass_validation for f in findings] == ([] if server_requires_it else [True])
+
+
+@pytest.mark.parametrize("content_type,accept", [
+    ("application/json", "application/json"),
+    ("application/x-www-form-urlencoded", "*/*"),
+])
+def test_forged_api_call_asks_for_json(content_type, accept):
+    from dast.agents.csrf_agent import _build_forged_cross_origin_headers
+
+    forged = _lower(_build_forged_cross_origin_headers({"accept": "*/*", "Content-Type": content_type}))
+    assert forged["accept"] == accept

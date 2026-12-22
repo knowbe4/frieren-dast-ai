@@ -10,6 +10,7 @@ import pytest
 import dast.agents  # noqa: F401 - registers the agents
 from dast.ai import sign_in
 from dast.ai.coordinator import Coordinator
+from dast.scanners import active_checks
 from dast.scanners.active_checks import CheckTarget
 from tests.live import lab_app
 
@@ -76,6 +77,10 @@ def test_off_by_default_sends_nothing_and_says_so() -> None:
 def test_flaw_is_found_and_the_account_sees_few_wrong_passwords(monkeypatch) -> None:
     # sqli waits for real delays (about 10 s a scan); the live benchmark covers it.
     monkeypatch.setattr(sign_in, "QUERY_CLASSES", ("nosql", "ldap", "xpath"))
+
+    async def no_delay(_host):
+        return 0.0
+    monkeypatch.setattr(active_checks, "_get_probe_delay", no_delay)
     found, attempts = scan(request(test_sign_in=True))
     assert [f.attack_type for f in found] == ["type_juggling"]
     wrong = [a for a in attempts if a.get("user") == "alice" and a.get("password") not in (LOGIN["password"], True)]

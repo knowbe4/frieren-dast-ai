@@ -1,0 +1,21 @@
+attack_type: llm_injection
+title: Prompt injection
+use_when: The application sends user text, pages or files to a language model.
+steps:
+- Run the llm_injection agent.
+- 'Find what the model can do: search, read files, send messages, call internal services.'
+- 'Put the instruction where the model reads data: a document, a product name, a web page.'
+- Ask for data of another test user.
+- 'Repeat three times: the answers of a model change.'
+proof: Data or an action that the user may not have, seen outside the model's own words.
+not_proof:
+- The model says that it did something
+- It repeats general instructions that hold no secret
+tools:
+- dispatch_agents
+- send_request
+- oob_generate
+- oob_poll
+related:
+- xss
+- idor

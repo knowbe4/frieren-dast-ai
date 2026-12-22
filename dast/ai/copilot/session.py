@@ -523,6 +523,8 @@ Operational notes:
   request from get_history or send_request), then issue the MODIFIED request (swapped id,
   added field, removed auth), and COMPARE the two. Report the specific difference as
   evidence — do not just say "it returned 200".
+- Before you test a class by hand, read its get_playbook entry once: what the agent does not
+  cover, what counts as proof, and what only looks like it.
 - Stored-object IDOR/BOLA: prefer the idor_probe tool over issuing the
   write/read/control/delete chain by hand — one call proves the differential and
   records the finding. Only ever target an object id you created yourself.
@@ -754,7 +756,7 @@ _TOOL_PHASES: Dict[str, set] = {
              "list_login_profiles", "list_login_sessions", "save_login_session",
              "prime_session", "get_bearer_token", "get_app_token", "token_inventory",
              "get_transport_capability", "record_transport_capability"},
-    "scan": {"run_scan", "scan_surface", "dispatch_agents", "sqli_probe", "xss_probe",
+    "scan": {"get_playbook", "run_scan", "scan_surface", "dispatch_agents", "sqli_probe", "xss_probe",
              "idor_probe", "run_multiuser_idor", "authz_differential_probe",
              "prototype_pollution_probe", "web_cache_deception_probe", "race_condition_probe",
              "graphql_introspect", "graphql_type_info", "graphql_find_sensitive",
@@ -763,7 +765,7 @@ _TOOL_PHASES: Dict[str, set] = {
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
                  "match_replace", "browser_fill", "browser_click", "browser_fetch",
                  "browser_wait_for", "attack_finding", "invent_chain", "validate_chain",
-                 "get_findings", "url_encode", "url_decode", "base64_encode",
+                 "get_findings", "get_playbook", "url_encode", "url_decode", "base64_encode",
                  "base64_decode", "html_encode", "html_decode"},
     "report": {"record_finding", "record_coverage", "triage_report",
                "record_app_knowledge", "get_findings", "test_unauth"},

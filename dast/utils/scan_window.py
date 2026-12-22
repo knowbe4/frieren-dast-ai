@@ -37,7 +37,7 @@ _POLL_S = 2.0
 OFFLINE_TOOLS = frozenset({
     "base64_decode", "base64_encode", "html_decode", "html_encode", "url_decode", "url_encode",
     "code_file", "code_list", "code_lookup_path", "code_search", "diff_responses",
-    "get_findings", "get_history", "get_transport_capability", "graphql_type_info",
+    "get_findings", "get_history", "get_playbook", "get_transport_capability", "graphql_type_info",
     "import_scan_output", "list_login_profiles", "list_login_sessions", "oob_poll",
     "record_app_knowledge", "record_coverage", "record_finding", "record_transport_capability",
     "token_inventory", "triage_report",

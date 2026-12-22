@@ -1,0 +1,23 @@
+attack_type: idor
+title: Access to other users' objects
+use_when: A request names an object by number, UUID, e-mail, file name or slug.
+steps:
+- Get two accounts and note one private object of each.
+- Ask for account B's object with account A's session, in every place the id appears.
+- 'Repeat for the other actions on the object: change, delete, export, share. For those, use objects you
+  made for the test.'
+- Send the id twice, in a list, and in the body as well as the path.
+- Look for ids of other users in lists, e-mails and exports.
+proof: Private data of account B, known in advance, in the answer to account A.
+not_proof:
+- Public data
+- The same page with other numbers and no owner
+- A 200 with an empty object
+tools:
+- run_multiuser_idor
+- idor_probe
+- authz_differential_probe
+- get_history
+related:
+- bfla
+- auth_bypass

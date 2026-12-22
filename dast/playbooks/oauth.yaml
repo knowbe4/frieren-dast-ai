@@ -1,0 +1,20 @@
+attack_type: oauth
+title: OAuth and single sign-on
+use_when: The sign-in goes through an authorisation endpoint with client_id and redirect_uri.
+steps:
+- Run the oauth agent on the authorisation request.
+- 'Test redirect_uri: another path, a sub-domain, an added parameter, an open redirect on the allowed
+  host.'
+- Remove state, then use the state of another session.
+- Use an authorisation code twice, and with another client.
+proof: The code or token arrives at an address outside the registered ones, or a code works twice.
+not_proof:
+- The provider shows an error page before it redirects
+- A missing state when PKCE is enforced
+tools:
+- dispatch_agents
+- send_request
+- browser_navigate
+related:
+- open_redirect
+- csrf

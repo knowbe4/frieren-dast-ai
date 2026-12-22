@@ -1,0 +1,19 @@
+attack_type: mfa_bypass
+title: Second factor
+use_when: A code by app, SMS or e-mail is asked for after the password.
+steps:
+- Use only a test account.
+- After the password, open a private page without sending the code.
+- Send the code of another test account, an old code, and no code field.
+- Run the mfa_bypass agent for limits and reuse.
+- Test the same rules on the recovery and remember-me paths.
+proof: Private data of the account without a valid code of that account.
+not_proof:
+- The page opens but its data requests are refused
+tools:
+- dispatch_agents
+- send_request
+- browser_login
+related:
+- auth_bypass
+- type_juggling

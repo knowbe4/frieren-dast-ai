@@ -1,0 +1,21 @@
+attack_type: graphql_abuse
+title: GraphQL
+use_when: There is a GraphQL endpoint.
+steps:
+- Run graphql_introspect. If it is closed, use the queries seen in the history.
+- Run graphql_find_sensitive and graphql_sweep on the types.
+- 'Ask for the same object through another path: node, search, or a nested field.'
+- Test mutations with your own objects, using graphql_mutation_probe.
+- Send many aliases of a code check in one request, in a small number.
+proof: Fields or objects that the same user cannot get through the interface.
+not_proof:
+- Introspection alone
+- Null values with an authorisation error
+tools:
+- graphql_introspect
+- graphql_sweep
+- graphql_find_sensitive
+- graphql_mutation_probe
+related:
+- idor
+- bfla

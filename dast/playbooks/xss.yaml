@@ -1,0 +1,23 @@
+attack_type: xss
+title: Cross-site scripting
+use_when: A value comes back in a page, now or on another page, or a script reads the address.
+steps:
+- Run the xss agent; it confirms in a browser.
+- 'Send a unique word first and find every place where it comes back: text, attribute, script, URL.'
+- 'Choose the payload for that place: leave the attribute, close the string, or use `javascript:` in a
+  link.'
+- For stored values, open the page that another user would see.
+- 'Read the content security policy: a payload it blocks is not proven.'
+proof: Script runs in a browser on the target's origin.
+not_proof:
+- The payload comes back but is encoded
+- It comes back in JSON with a JSON content type
+- It runs only when typed into the console
+tools:
+- dispatch_agents
+- xss_probe
+- verify_reflection
+- browser_navigate
+related:
+- dom_clobbering
+- ssti

@@ -1,0 +1,25 @@
+attack_type: sqli
+title: SQL injection
+use_when: 'A value reaches a database query: ids, filters, sort columns, search, JSON fields.'
+steps:
+- Run the sqli agent on the endpoint first; it covers error, boolean and time proofs.
+- 'Test what it does not list: sort and order columns, limit, table or column names, JSON keys, headers
+  that are logged.'
+- For a sort column, compare `name`, `(case when 1=1 then name else id end)` and the same with 1=2.
+- For a stored value, save it in one request and read the page that uses it in another.
+- When a quote is filtered, use a numeric context or a comparison without quotes.
+proof: Two true and two false conditions give two stable, different answers, repeated; or a delay that
+  grows with the requested seconds.
+not_proof:
+- A 500 on a quote with no database text
+- An answer that differs because the search word changed
+- One slow answer
+tools:
+- dispatch_agents
+- sqli_probe
+- send_request
+- diff_responses
+related:
+- nosql
+- xpath
+- ldap

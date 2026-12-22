@@ -1,0 +1,19 @@
+attack_type: subdomain_takeover
+title: Subdomain takeover
+use_when: DNS names of the target point at outside services.
+steps:
+- Run the subdomain_takeover agent on a page that refers to many hosts.
+- Read names from certificates, policies and scripts in the history, and keep to the scope.
+- Check the alias and the provider's answer together.
+- 'Look for cookies or sign-in flows that trust the name: that raises the impact.'
+proof: The alias ends at a name that the provider says nobody holds. Never claim it.
+not_proof:
+- A provider's error page without an alias
+- A name that times out
+tools:
+- dispatch_agents
+- get_history
+- send_request
+related:
+- cors
+- oauth

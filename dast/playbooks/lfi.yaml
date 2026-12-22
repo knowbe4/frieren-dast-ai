@@ -1,0 +1,19 @@
+attack_type: lfi
+title: Path traversal and file reading
+use_when: A parameter names a file, a template, a language or a download.
+steps:
+- Run the lfi agent.
+- 'Find the base folder: request a file that you know exists with `./` in front of it.'
+- Try encodings of `../` once, twice and mixed, and an absolute path.
+- If an extension is added, look for a file with that extension.
+proof: The content of a known system file, by its structure, such as the lines of /etc/passwd.
+not_proof:
+- An error that repeats the path
+- A file from the application's public folder
+tools:
+- dispatch_agents
+- send_request
+- extract_response
+related:
+- ssrf
+- xxe

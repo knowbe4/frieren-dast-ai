@@ -235,6 +235,8 @@ _AUTONOMOUS_START = (
     "- sqli_probe to validate a suspected SQL injection in one parameter or GraphQL variable "
     "DETERMINISTICALLY (static payloads, no model) — use it to confirm a SQLi and extract a "
     "read-only version() proof, and especially when the LLM payload path will not produce payloads.\n"
+    "- get_playbook ONCE before you test a class by hand: what the agent does not cover, what "
+    "counts as proof, and what only looks like it.\n"
     "- validate_chain ONLY for a targeted check no dedicated tool covers.\n"
     "- code_list / code_lookup_path / code_search / code_file — IF the target's source is loaded "
     "(call code_list; non-empty means it is), read the handler for an endpoint (code_lookup_path on "

@@ -1,0 +1,19 @@
+attack_type: open_redirect
+title: Open redirect
+use_when: A parameter such as next, return or url decides where the browser goes.
+steps:
+- Run the open_redirect agent.
+- If a full address is refused, try `//host`, `/\host`, `https:host` and `allowed@host`.
+- Test redirects made by scripts in the browser, not only the Location header.
+- 'Look for a sign-in flow that trusts this host: that raises the impact.'
+proof: The browser ends at the foreign host.
+not_proof:
+- A page that warns before leaving
+- The address is shown but not followed
+tools:
+- dispatch_agents
+- send_request
+- browser_navigate
+related:
+- oauth
+- ssrf

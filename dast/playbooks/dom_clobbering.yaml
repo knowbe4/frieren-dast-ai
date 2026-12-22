@@ -1,0 +1,20 @@
+attack_type: dom_clobbering
+title: DOM clobbering
+use_when: A page accepts some HTML but removes scripts, and its own scripts read globals such as `window.config
+  || {}`.
+steps:
+- Run the dom_clobbering agent on the page to find the global.
+- 'Find a field whose HTML is kept: comments, descriptions, profiles, markdown.'
+- 'Save `<a id=NAME></a><a id=NAME name=PROP href=//host/>` there and read it back: are id and name kept?'
+- Open the page in the browser and look for the request to that host.
+proof: The page's own script asks for a URL that only the saved HTML contains.
+not_proof:
+- The global exists but nothing uses its value as an address
+- The sanitiser removes id and name
+tools:
+- dispatch_agents
+- browser_navigate
+- browser_extract
+- send_request
+related:
+- xss

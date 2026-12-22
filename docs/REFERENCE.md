@@ -76,7 +76,7 @@ it on under Plugins.
 
 ## MCP tools
 
-`dast-ai mcp` serves 72 tools, each with its own JSON schema.
+`dast-ai mcp` serves 73 tools, each with its own JSON schema.
 
 | Group | Tools |
 |---|---|
@@ -87,7 +87,7 @@ it on under Plugins.
 | Probes | `sqli_probe`, `xss_probe`, `idor_probe`, `authz_differential_probe`, `run_multiuser_idor`, `prototype_pollution_probe`, `web_cache_deception_probe` |
 | GraphQL | `graphql_introspect`, `graphql_type_info`, `graphql_find_sensitive`, `graphql_fuzz`, `graphql_sweep`, `graphql_scope_probe`, `graphql_mutation_probe` |
 | Scans | `run_scan`, `scan_surface`, `dispatch_agents`, `attack_finding`, `invent_chain` |
-| Findings and knowledge | `get_findings`, `record_finding`, `record_app_knowledge`, `record_coverage`, `triage_report` |
+| Findings and knowledge | `get_playbook`, `get_findings`, `record_finding`, `record_app_knowledge`, `record_coverage`, `triage_report` |
 | Source code | `code_list`, `code_search`, `code_file`, `code_lookup_path` |
 | Out-of-band | `oob_generate`, `oob_poll` |
 | Encoding | `url_encode`, `url_decode`, `base64_encode`, `base64_decode`, `html_encode`, `html_decode` |

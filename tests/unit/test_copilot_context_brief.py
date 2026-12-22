@@ -259,3 +259,22 @@ async def test_send_derives_brief_paths_from_scratchpad():
                            on_event=on_event, wait_for_human=wait_for_human)
 
     assert captured["paths"] == {"api.example.com": "/api/orders"}
+
+
+async def test_saved_sessions_are_shown_without_their_secrets():
+    from dast.ai.copilot import context_brief
+    from dast.proxy.session_store import SessionStore
+    from dast.tools.base import run_tool
+    from dast.tools.context import ToolContext
+
+    store = SessionStore()
+    assert context_brief._saved_sessions_block(store) == ""
+    for name in ("alice", "bob"):
+        store.save_named_session_from_playwright(
+            name, "user", [{"name": "sid", "value": f"secret-{name}", "domain": "app.test"}], {})
+    brief = context_brief.build_context_brief(store, ["app.test"])
+    assert "alice (role=user)" in brief and "bob (role=user)" in brief and "run_multiuser_idor" in brief
+    assert "secret-" not in brief
+    with patch("dast.profiles.store.list_profiles", return_value=[]):
+        out = await run_tool(ToolContext(store=store), "list_login_profiles", {})
+    assert out["saved_sessions"] == ["alice", "bob"] and "secret-" not in str(out)

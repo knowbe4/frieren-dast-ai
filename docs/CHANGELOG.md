@@ -100,6 +100,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   now follows it. A value that the server already replaced is still ignored.
 - **CSRF missed in APIs that accept JSON by the Accept header** — the forged request now sends the Accept that a
   cross-site page can set.
+- **the assistant asked for a second login that was already saved** — it only saw login profiles. Saved sessions
+  are now listed too, by name and role.
 - **CSRF missed in apps that send X-Requested-With** — dropping that header proves nothing by itself, and the
   cross-site replay was skipped. The replay, which cannot carry it, now decides.
 - **false NoSQL injection when a server repeats the rejected value** — an error that only echoes `$where` back

@@ -91,8 +91,16 @@ def test_names_in_use_or_owned_are_clean(host, page) -> None:
 
 def test_silent_dns_is_an_error_not_a_clean_result() -> None:
     with pytest.raises(st.DnsUnavailableError):
-        scan("slow.shop.com")
+        scan("slow.shop.com", only=["subdomain_takeover"])
     assert len(scan("app.shop.com", related=["slow.shop.com", "old.shop.com"])) == 1
+
+
+def test_silent_dns_is_not_asked_again_on_every_endpoint(monkeypatch) -> None:
+    asked = []
+    monkeypatch.setattr(st, "alias_chain", lambda host: asked.append(host) or st._query(host, "CNAME"))
+    for _ in range(5):
+        assert scan("slow.shop.com") == []
+    assert len(asked) == 2
 
 
 def test_each_host_is_looked_at_once_and_again_for_a_retest() -> None:

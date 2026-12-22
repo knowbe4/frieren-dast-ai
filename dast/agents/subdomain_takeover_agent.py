@@ -18,7 +18,7 @@ import asyncio
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from dast.ai.agent_base import AgentFinding, VulnAgent
@@ -67,10 +67,13 @@ _DNS_TIMEOUT_S = 4.0
 _HOST_RE = re.compile(r"(?:https?:)?//((?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})", re.IGNORECASE)
 
 _CHECKED: Set[str] = set()
+_SILENT: Dict[str, int] = {}     # host -> times DNS did not answer for it
+_MAX_SILENT = 2
 
 
 def reset() -> None:
     _CHECKED.clear()
+    _SILENT.clear()
 
 
 def related_hosts(entry: object, is_in_scope: Callable[[str], bool]) -> List[str]:
@@ -150,13 +153,16 @@ class SubdomainTakeoverAgent(VulnAgent):
             _CHECKED.add(host)
             try:
                 finding = await self._check(host, target, client)
-            except DnsUnavailableError:
+            except DnsUnavailableError as exc:
                 unanswered = True
-                _CHECKED.discard(host)      # not looked at yet
+                logger.warning("Subdomain takeover not checked: DNS did not answer", host=host, error=str(exc))
+                _SILENT[host] = _SILENT.get(host, 0) + 1
+                if _SILENT[host] < _MAX_SILENT:     # not looked at yet, but not on every endpoint
+                    _CHECKED.discard(host)
                 continue
             if finding:
                 findings.append(finding)
-        if unanswered and not findings:
+        if unanswered and not findings and target.only_attack_types:
             # An error, not an empty result: a retest must not read this as "fixed".
             raise DnsUnavailableError("the DNS server did not answer")
         return findings

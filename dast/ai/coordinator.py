@@ -1451,7 +1451,7 @@ class Coordinator:
         ledger is what later makes "ran and found nothing" readable as EXAMINED
         instead of silently implying clean."""
         from urllib.parse import urlparse as _up
-        _host = _up(target.url).hostname or ""
+        _host = coverage_ledger.host_key(target.url)
         _path = _up(target.url).path or "/"
         _operation = _extract_operation(target)
         for agent in agents:
@@ -1855,7 +1855,8 @@ class Coordinator:
             from urllib.parse import urlparse as _cov_up
             _cov_gap_lines = coverage_ledger.planner_gap_lines(
                 target.method, _cov_up(target.url).path or "/",
-                _extract_operation(target), candidate_classes=candidate_types)
+                _extract_operation(target), candidate_classes=candidate_types,
+                host=coverage_ledger.host_key(target.url))
             if _cov_gap_lines:
                 coverage_summary = "\n".join(
                     "- " + (wrap_untrusted(line, "coverage_gap", 200) or line)

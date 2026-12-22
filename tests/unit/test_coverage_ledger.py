@@ -53,11 +53,38 @@ def test_blockers_become_needs_follow_up():
     assert "budget_timeout" in e.reason
 
 
-def test_auth_blockers_become_not_applicable():
+def test_auth_blockers_stay_open_as_follow_up():
+    """A login wall stopped the test; the class was not examined, so it is a gap."""
     cov.record_scan_outcome("GET", "app.example.com", "/admin", "list", "idor",
                             blockers=["401 unauthorized"])
     (e,) = cov.entries_for("GET", "/admin", "list")
-    assert e.outcome == "not_applicable"
+    assert e.outcome == "needs_follow_up"
+    assert "401 unauthorized" in e.reason
+    gaps = cov.planner_gap_lines("GET", "/admin", "list", candidate_classes=["idor"])
+    assert gaps == ["needs_follow_up GET /admin (list) idor"]
+
+
+def test_two_hosts_with_the_same_path_do_not_overwrite_each_other():
+    cov.record_scan_outcome("GET", "a.example", "/api/users", "", "sqli", findings=["SQLi in id"])
+    cov.record_scan_outcome("GET", "b.example", "/api/users", "", "sqli", probe_count=4)
+    (a,) = cov.entries_for("GET", "/api/users", host="a.example")
+    (b,) = cov.entries_for("GET", "/api/users", host="b.example")
+    assert (a.outcome, b.outcome) == ("reported", "no_issue_found")
+    assert cov.history_for("GET", "/api/users", "", "sqli", host="a.example") == []
+    # testing b does not close the class on c
+    assert cov.planner_gap_lines("GET", "/api/users", candidate_classes=["sqli"],
+                                 host="c.example") == ["unrecorded_risk_class sqli"]
+
+
+@pytest.mark.parametrize("url,key", [
+    ("https://App.Example.com/x", "app.example.com"),
+    ("https://app.example.com:443/x", "app.example.com"),
+    ("http://localhost:3000/x", "localhost:3000"),
+    ("http://localhost:5000/x", "localhost:5000"),
+    ("http://h:99999/", ""),
+])
+def test_host_key_keeps_a_non_default_port(url, key):
+    assert cov.host_key(url) == key
 
 
 def test_bad_outcome_is_an_error_never_a_truncate():

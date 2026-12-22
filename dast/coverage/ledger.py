@@ -15,7 +15,7 @@ they reach the planner prompt and the dashboard card, and must never carry
 newlines or control chars (ARTEX ``NormalizeCoverageField`` — anti-injection).
 
 Storage is in-memory (house style — SessionStore is memory too): upsert with
-last-write-wins per ``(surface, risk_area)`` plus a bounded append-only
+last-write-wins per ``(host, surface, risk_area)`` plus a bounded append-only
 history. Caps mirror ARTEX: over-limit is an ERROR, never a silent truncate.
 """
 
@@ -25,6 +25,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from dast.utils.logger import get_logger
 
@@ -99,8 +100,27 @@ class Completeness:
 # ── store ────────────────────────────────────────────────────────────────────
 
 _lock = threading.Lock()
-_entries: dict[tuple[str, str], CoverageEntry] = {}          # (surface, risk_area)
-_history: dict[tuple[str, str], list[CoverageEntry]] = {}
+# (host, surface, risk_area). The host is part of the key: two applications can
+# serve the same path, and testing one says nothing about the other.
+_Key = tuple[str, str, str]
+_entries: dict[_Key, CoverageEntry] = {}
+_history: dict[_Key, list[CoverageEntry]] = {}
+
+
+def host_key(url: str) -> str:
+    """Host a coverage row belongs to: ``host``, or ``host:port`` when the port is
+    not the scheme's default (two local apps differ only by port)."""
+    try:
+        parts = urlsplit(url or "")
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return ""
+    default = {"http": 80, "ws": 80, "https": 443, "wss": 443}.get(parts.scheme)
+    return f"{host}:{port}" if host and port and port != default else host
+
+
+def _host(host: str) -> str:
+    return _one_line(host, _SURFACE_CAP).lower()
 
 
 def _surface(method: str, path: str, op: str = "") -> str:
@@ -119,13 +139,13 @@ def record(method: str, host: str, path: str, op: str = "", risk_area: str = "",
     surface = _surface(method, path, op)
     area = _one_line(risk_area, _RISK_AREA_CAP) or "unknown"
     entry = CoverageEntry(
-        method=_one_line(method, 16), host=_one_line(host, _SURFACE_CAP),
+        method=_one_line(method, 16), host=_host(host),
         path=_one_line(path, _SURFACE_CAP), op=_one_line(op, 64),
         risk_area=area, outcome=outcome,
         evidence=_one_line(evidence, _EVIDENCE_CAP),
         reason=_one_line(reason, _REASON_CAP),
     )
-    key = (surface, area)
+    key = (entry.host, surface, area)
     with _lock:
         if key not in _entries and len(_entries) >= _MAX_ENTRIES:
             raise ValueError("coverage ledger full — new keys are rejected, updates still allowed")
@@ -145,8 +165,9 @@ def record_scan_outcome(method: str, host: str, path: str, op: str, attack_type:
                         followups: list[str] | None = None) -> CoverageEntry | None:
     """Machine-observed translation of one dispatch's result into a ledger
     entry (the v1 writer — see the module docstring). Mapping:
-    findings → ``reported``; auth-gated → ``not_applicable``; any other
-    blocker/needs-follow-up → ``needs_follow_up``; ran clean →
+    findings → ``reported``; any blocker (login wall, WAF, budget) or
+    needs-follow-up → ``needs_follow_up``, because a test that was stopped did
+    not happen; ran clean →
     ``no_issue_found`` with probe-count evidence (an absent finding is NOT a
     silent pass — the evidence line says what covered it)."""
     area = _one_line(attack_type, _RISK_AREA_CAP)
@@ -157,10 +178,6 @@ def record_scan_outcome(method: str, host: str, path: str, op: str, attack_type:
     if findings:
         joined = _one_line("; ".join(findings[:2]), _EVIDENCE_CAP)
         return record(method, host, path, op, area, "reported", evidence=joined)
-    lowered = " ".join(blockers).lower()
-    if any(k in lowered for k in ("auth", "401", "403", "login", "credential")):
-        return record(method, host, path, op, area, "not_applicable",
-                      reason=_one_line("; ".join(blockers[:2]), _REASON_CAP))
     if blockers or followups:
         why = "; ".join((blockers[:2] or []) + (followups[:1] or []))
         return record(method, host, path, op, area, "needs_follow_up",
@@ -169,17 +186,24 @@ def record_scan_outcome(method: str, host: str, path: str, op: str, attack_type:
                   evidence=f"{max(int(probe_count or 0), 0)} probes, no signal")
 
 
-def entries_for(method: str, path: str, op: str = "") -> list[CoverageEntry]:
+def entries_for(method: str, path: str, op: str = "",
+                host: str | None = None) -> list[CoverageEntry]:
+    """Current rows of one surface; ``host=None`` returns them for every host."""
     surface = _surface(method, path, op)
+    wanted = None if host is None else _host(host)
     with _lock:
-        return [e for (s, _a), e in sorted(_entries.items()) if s == surface]
+        return [e for (h, s, _a), e in sorted(_entries.items())
+                if s == surface and wanted in (None, h)]
 
 
-def history_for(method: str, path: str, op: str, risk_area: str) -> list[CoverageEntry]:
+def history_for(method: str, path: str, op: str, risk_area: str,
+                host: str | None = None) -> list[CoverageEntry]:
     surface = _surface(method, path, op)
-    key = (surface, _one_line(risk_area, _RISK_AREA_CAP))
+    area = _one_line(risk_area, _RISK_AREA_CAP)
+    wanted = None if host is None else _host(host)
     with _lock:
-        return list(_history.get(key, []))
+        return [e for (h, s, a), rows in sorted(_history.items())
+                if s == surface and a == area and wanted in (None, h) for e in rows]
 
 
 def reset() -> None:
@@ -270,14 +294,11 @@ def completeness_for(end_reason: str = "") -> Completeness:
 
 def planner_gap_lines(method: str, path: str, op: str = "",
                       candidate_classes: list[str] | None = None,
-                      max_gaps: int = 3) -> list[str]:
+                      max_gaps: int = 3, host: str | None = None) -> list[str]:
     """Gap lines for the planner prompt (top-N, unrecorded classes first —
     ARTEX ``plannerLedgerTopGaps``). Empty list when there is nothing to say:
     the caller keeps the prompt byte-identical in that case."""
-    surface = _surface(method, path, op)
-    with _lock:
-        entries = [e for (s, _a), e in sorted(_entries.items()) if s == surface]
-    ledger = build_ledger(entries, candidate_classes)
+    ledger = build_ledger(entries_for(method, path, op, host), candidate_classes)
     return [g.as_line() for g in ledger["gaps"]][:max_gaps]
 
 

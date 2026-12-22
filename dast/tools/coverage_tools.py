@@ -64,7 +64,7 @@ async def _record_coverage(ctx: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         if not allowed:
             return {"ok": False, "error": "report target is out of scope", "url": url}
     parsed = _up(url)
-    host = parsed.hostname or ""
+    host = ledger.host_key(url)
     path = parsed.path or "/"
     risk_area = str(args.get("risk_area", "")).strip()
     outcome = str(args.get("outcome", "")).strip()

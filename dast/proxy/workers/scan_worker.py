@@ -405,7 +405,8 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     from dast.coverage import ledger as _cov_ledger
                     _cov_rows = _cov_ledger.entries_for(
                         target.method, _cov_up(target.url).path or "/",
-                        _extract_operation(target))
+                        _extract_operation(target),
+                        host=_cov_ledger.host_key(target.url))
                     if _cov_rows:
                         entry.coverage_ledger = [e.as_dict() for e in _cov_rows]
                 except Exception as _led_exc:

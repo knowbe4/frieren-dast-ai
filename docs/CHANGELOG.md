@@ -92,6 +92,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **SQL injection that shows only valid or invalid SQL** — some queries answer the same for a true and a
   false condition. The SQL agent now also compares a valid function call with a misspelled and an
   unbalanced one, and reports the parameter when only the valid one is accepted.
+- **a login's own token was reported as an exposed credential** — a token in the answer to a request that
+  carries a password or a refresh token is not a leak. Passwords, secrets and API keys there still are.
 - **GraphQL checks stopped when introspection is off** — a server that answers `__schema: null` crashed
   the GraphQL abuse agent, so batching, aliases, GET queries and nesting were never tested there.
 - **a login token was not used when the app runs on a port** — the token was stored under

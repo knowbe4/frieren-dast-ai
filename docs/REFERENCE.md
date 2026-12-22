@@ -69,6 +69,10 @@ LLM planner choose which run for each endpoint.
 91 YAML rules in `dast/passive_rules/` run on every response; a new rule needs only a new
 YAML file. Seed payloads live in `dast/payloads/*.yaml`. `make check` prints both counts.
 
+The `vulnerable-components` plugin compares JavaScript library versions with the public OSV
+database. It is off by default because it sends library names and versions to osv.dev; turn
+it on under Plugins.
+
 ## MCP tools
 
 `dast-ai mcp` serves 72 tools, each with its own JSON schema.

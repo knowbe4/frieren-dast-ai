@@ -247,6 +247,8 @@ async def run_inventor(ctx, host: Optional[str] = None, max_chains: int = 2) -> 
                 "severity": "high",
                 "cwe": "",
                 "attack_type": "chain",
+                "confirmed": True,
+                "validated_by": ["chain_engine"],  # executed step by step, impact asserted
                 "evidence": (result.evidence or "")[:4000] or chain.description,
                 "reasoning": str(spec.get("rationale", ""))[:500],
                 "steps": [

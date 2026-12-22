@@ -216,7 +216,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'AI validated',passive:'Passive',imported:'Imported',
     browser:'Browser confirmed',time_based:'Time-based',oob_callback:'OOB callback',
     error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',
-    response_diff:'Response diff',pattern:'Pattern match',unvalidated:'Needs review',
+    response_diff:'Response diff',pattern:'Pattern match',unvalidated:'Needs review',copilot:'AI reported',
     // legacy single-string values
     'passive+ai':'Passive+AI',
   };
@@ -224,7 +224,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'vbdg-ai',passive:'vbdg-passive',imported:'vbdg-imported',
     browser:'vbdg-browser',time_based:'vbdg-time_based',oob_callback:'vbdg-oob_callback',
     error_pattern:'vbdg-error_pattern',file_match:'vbdg-file_match',secret_pattern:'vbdg-secret_pattern',
-    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',unvalidated:'vbdg-unvalidated',
+    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',unvalidated:'vbdg-unvalidated',copilot:'vbdg-unvalidated',
     'passive+ai':'vbdg-pai',
   };
   const vBadge = _vbyList.map(v => {
@@ -242,7 +242,7 @@ function _buildIssueCard(host, f, globalIdx) {
   // 5-B-5: POE proof level + retest verdict badges (server computes `poe` on
   // every /api/findings row; retest_state arrives after a retest runs).
   const poeBadge = (f.poe != null && f.poe >= 2)
-    ? `<span class="vbdg vbdg-imported" title="Proof-of-Exploit level: 2 evidence linked · 3 validated · 4 impact demonstrated">POE-${f.poe}</span>`
+    ? `<span class="vbdg vbdg-imported" title="Proof-of-Exploit level: 2 evidence linked, not independently verified · 3 validated · 4 impact demonstrated">POE-${f.poe}</span>`
     : '';
   const _rt = f.retest_state;
   const _rtLabel = { still_reproducible: 'Still-reproducible', fixed: 'Fixed (retest)', cannot_confirm: 'Cannot-confirm' };

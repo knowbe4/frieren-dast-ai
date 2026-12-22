@@ -48,7 +48,7 @@ def _labels(finding: dict) -> set[str]:
     return {str(v) for v in (raw if isinstance(raw, list) else [raw]) if v}
 
 
-def _is_model_reported(finding: dict) -> bool:
+def is_model_reported(finding: dict) -> bool:
     """True when the only thing behind the finding is the model that recorded it."""
     labels = _labels(finding)
     if labels - _NON_ORACLE_LABELS:
@@ -62,7 +62,7 @@ def derive_poe(finding: dict) -> int:
     order the checks strongest-first."""
     if not isinstance(finding, dict):
         return 0
-    level = _reported_poe(finding) if _is_model_reported(finding) else _proven_poe(finding)
+    level = _reported_poe(finding) if is_model_reported(finding) else _proven_poe(finding)
     retest = finding.get("retest_state")
     if isinstance(retest, dict) and retest.get("verdict") == "still_reproducible" \
             and retest.get("proof"):

@@ -113,6 +113,12 @@ _MAX_STUCK_LOOPS = 3
 # marker so a later turn retries it; past this many attempts it is parked.
 _ESCALATE_MAX_ATTEMPTS = 2
 
+# Oracle checks of model-reported findings (see dast/triage/verifier.py): each one is
+# a one-class scan of a single request, so the run spends a bounded amount on them.
+_VERIFY_PER_TURN = 2
+_VERIFY_PER_RUN = 8
+_VERIFY_TIMEOUT = 420.0
+
 # GraphQL schema buckets, matching the compact schema stored by graphql_introspection.
 _GQL_BUCKETS = {"query": "queries", "mutation": "mutations"}
 
@@ -2025,6 +2031,52 @@ class CopilotService:
         if auto.get("escalations_run", 0) >= run_cap and todo is not None:
             todo.mark("escalate", "done", detail="run escalation cap reached")
 
+    async def _verify_reported(self, sid: str, session: dict, ctx: Any, hosts: set) -> None:
+        """Have the class's own oracle check what the model reported, so the reporter
+        never approves its own finding. Bounded per turn and per run, respects stop,
+        scope and the restricted modes, and never raises: a finding the oracle cannot
+        confirm stays exactly as reported, with the reason recorded."""
+        auto = session["autonomous"]
+        if auto.get("read_only") or auto.get("validation_only") or self._ctx.store is None:
+            return
+        from dast.triage.retest import CANNOT_CONFIRM, RetestResult, record_retest
+        from dast.triage.verifier import AlreadyRunning, retest_and_record, unverified
+
+        budget = min(_VERIFY_PER_TURN, _VERIFY_PER_RUN - auto.get("verifications_run", 0))
+        if budget <= 0:
+            return
+        runner = getattr(self._ctx, "runner", None)
+        config = getattr(runner, "_engine_config", None) or {}
+        store = self._ctx.store
+        try:
+            pending = unverified(store, hosts, getattr(self._ctx.settings, "is_in_scope", None))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("verifier: could not list findings", error=str(exc))
+            return
+        for entry, finding in pending[:budget]:
+            if auto["stop_event"].is_set():
+                return
+            auto["verifications_run"] = auto.get("verifications_run", 0) + 1
+            try:
+                _, result = await asyncio.wait_for(retest_and_record(
+                    store, entry, finding, proxy_port=getattr(ctx, "proxy_port", None),
+                    model_id=config.get("model_id") or None,
+                    use_llm_validator=bool(config.get("llm_validator", True))), timeout=_VERIFY_TIMEOUT)
+            except AlreadyRunning:
+                continue
+            except Exception as exc:  # noqa: BLE001 — unverified is a valid final state
+                # Recorded, so the next turn moves on to another finding.
+                why = str(exc) or type(exc).__name__
+                record_retest(finding, RetestResult(
+                    CANNOT_CONFIRM, f"the check could not finish: {why[:160]}").as_state(entry.id))
+                logger.warning("verifier: could not check a finding", url=entry.url, error=why)
+                continue
+            await self._broadcast_autonomous(sid, "verification_result", {
+                "title": finding.get("title", ""), "url": entry.url,
+                "verdict": result.verdict, "reasoning": result.reason[:300],
+                "run_total": auto["verifications_run"],
+            })
+
     async def _auto_invent_chains(self, sid: str, session: dict) -> None:
         """5-B-4: at the accepted end of an autonomous run with >=2 findings on a
         host, run the chain inventor once — one attempt, small budget, before
@@ -2842,6 +2894,8 @@ class CopilotService:
                         todo.mark("map", "in_progress")
                     await self._escalate_candidates(sid, session, turn_ctx,
                                                     set(effective_hosts))
+                    await self._verify_reported(sid, session, turn_ctx,
+                                                set(effective_hosts))
 
                 # ── Progress / stuck accounting ──────────────────────────────────
                 progress = self._progress_snapshot(scope_hosts)

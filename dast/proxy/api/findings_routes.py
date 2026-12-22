@@ -354,14 +354,12 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         store._notify(entry)
         return {"ok": True}
 
-    retests_running: set = set()
-
     @router.post("/api/findings/{entry_id}/{finding_index}/retest")
     async def retest_finding_api(entry_id: str, finding_index: int):
         """Prove the finding again with its class's oracle (see dast/triage/retest.py)
         and record Still-reproducible / Fixed / Cannot-confirm. The original evidence is
         never modified; each verdict is appended to ``retest_history``."""
-        from dast.triage.retest import record_retest, retest_finding
+        from dast.triage.verifier import AlreadyRunning, probe_entry_for, retest_and_record
 
         entry = store.get_entry(entry_id)
         if not entry:
@@ -372,36 +370,23 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         # Hold the dict, not the index: findings can be removed while probes run.
         finding = findings[finding_index]
 
-        # An explicit evidence entry (the request that carried the proof) wins over
-        # the entry the finding is attached to.
-        probe_entry = next((e for e in map(store.get_entry, finding.get("evidence_entry_ids") or [])
-                            if e is not None), entry)
+        probe_entry = probe_entry_for(store, entry, finding)
         if not probe_entry.url:
             return JSONResponse({"error": "finding has no replayable request"}, status_code=400)
         settings = getattr(ctx, "settings", None)
         if settings is not None and not settings.is_in_scope(probe_entry.url):
             return JSONResponse({"error": "the finding's url is out of scope"}, status_code=400)
-        if id(finding) in retests_running:
-            return JSONResponse({"error": "a retest of this finding is already running"},
-                                status_code=409)
-
         runner = getattr(ctx, "runner", None)
         config = getattr(runner, "_engine_config", None) or {}
-        retests_running.add(id(finding))
         try:
-            result = await retest_finding(
-                probe_entry, finding, store=store,
+            probe_entry, result = await retest_and_record(
+                store, entry, finding,
                 proxy_port=getattr(runner, "_proxy_port", None),
                 model_id=config.get("model_id") or getattr(runner, "_ai_model_id", None) or None,
                 use_llm_validator=bool(config.get("llm_validator", True)),
             )
-        finally:
-            retests_running.discard(id(finding))
-
-        record_retest(finding, result.as_state(probe_entry.id))
-        store._notify(entry)
-        logger.info("finding retested", entry_id=entry_id, finding_index=finding_index,
-                    verdict=result.verdict, reason=result.reason, probes=result.probes)
+        except AlreadyRunning as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
         return {"ok": True, "verdict": result.verdict, "reason": result.reason,
                 "status": result.status, "replayed_entry_id": probe_entry.id}
 

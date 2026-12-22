@@ -266,3 +266,24 @@ def test_record_finding_without_attack_type_skips_intel_mirror():
     }))
     assert result["ok"] is True
     assert store.session_intelligence.peek("shop.example.net") is None
+
+
+# ── an application on this machine is a real target once it was captured ─────
+
+def test_record_finding_keeps_the_route_of_a_captured_local_target():
+    store = SessionStore()
+    wanted = store.new_entry("GET", "http://127.0.0.1:5055/open/orders?id=1", {}, None)
+    store.new_entry("GET", "http://127.0.0.1:5055/health", {}, None)
+    result = asyncio.run(record_finding_tools._record_finding(_ctx(store), {
+        "title": "SQL injection", "severity": "high",
+        "url": "http://127.0.0.1:5055/open/orders?id=1", "evidence": "syntax error near '",
+    }))
+    assert result["entry_id"] == wanted         # used to go to /health, the last request
+
+
+def test_local_address_that_was_never_captured_is_still_a_stand_in():
+    store = SessionStore()
+    store.new_entry("GET", "http://127.0.0.1:5055/open/orders?id=1", {}, None)
+    assert not record_finding_tools._is_placeholder_url("http://127.0.0.1:5055/other", store)
+    for url in ("http://localhost/x", "http://127.0.0.1:9/x", "https://example.com/x"):
+        assert record_finding_tools._is_placeholder_url(url, store)

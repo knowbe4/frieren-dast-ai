@@ -38,6 +38,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot on local targets (`dast/utils/local_target.py`)** — `localhost` and `127.0.0.1` were always
+  taken for a stand-in address, so the copilot could not test an application on the same machine and a
+  finding there was saved on the wrong route. An address seen in the captured traffic is now real.
 - **direct Claude API with current models (`dast/ai/providers.py`)** — newer models reject `temperature`
   and a forced tool, so every structured call failed. The request is now adapted to the model, with room
   for its thinking, and a refusal is reported as a safety block.

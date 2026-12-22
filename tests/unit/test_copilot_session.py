@@ -1779,6 +1779,24 @@ async def test_scope_gate_truncation_placeholder_url_corrects_without_pause():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("captured,in_scope", [(True, True), (True, False), (False, True)])
+async def test_scope_gate_local_target_needs_capture_and_scope(captured, in_scope):
+    from dast.proxy.session_store import SessionStore
+    session = CopilotSession("s-local", focus_hosts=["127.0.0.1"] if in_scope else ["app.example.test"])
+    calls, human = _recording_human()
+    ctx = _FakeCtx(in_scope=in_scope)
+    ctx.store = SessionStore()
+    if captured:
+        ctx.store.new_entry("GET", "http://127.0.0.1:5055/open?id=1", {}, None)
+    denial = await session._scope_gate(
+        "send_request", {"url": "http://127.0.0.1:5055/open?id=2", "method": "GET"},
+        ctx, set(), {}, human, _noop_observe,
+    )
+    assert (denial is None) == (captured and in_scope)
+    assert len(calls) == (1 if captured and not in_scope else 0)    # scope is still asked
+
+
+@pytest.mark.asyncio
 async def test_scope_gate_real_out_of_scope_host_still_pauses():
     """A genuine out-of-scope host still reaches the operator approve-pause (unchanged)."""
     session = CopilotSession("s-oos", focus_hosts=["app.example.test"])

@@ -35,6 +35,7 @@ from dast.session.auth_provider import (
     rec_is_fresh,
     select_bearer,
 )
+from dast.utils.local_target import is_captured_local_target
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -654,15 +655,18 @@ _PLACEHOLDER_FINDING_HOSTS = frozenset({
 })
 
 
-def _is_placeholder_url(url: str) -> bool:
-    """True when a finding URL is missing or carries a stand-in host (so it should be defaulted)."""
+def _is_placeholder_url(url: str, store: Any = None) -> bool:
+    """True when a finding URL is missing or carries a stand-in host (so it should be defaulted).
+    With ``store``, an application on this machine that was captured is a real host."""
     u = (url or "").strip()
     if not u:
         return True
     host = (urlparse(u).hostname or "").lower().strip("<>")
     if not host:
         return True
-    return host in _PLACEHOLDER_FINDING_HOSTS or host.startswith("unknown")
+    if host in _PLACEHOLDER_FINDING_HOSTS or host.startswith("unknown"):
+        return not is_captured_local_target(store, u)
+    return False
 
 
 def _cookie_in_host_scope(cookie: Dict[str, Any], host: str) -> bool:
@@ -1554,7 +1558,7 @@ class CopilotSession:
             outright, since the operator pause makes no sense in a salvage pass
             that must finish before the forced ending lands."""
             url = str(args.get("url", "")).strip()
-            if url and _is_placeholder_url(url):
+            if url and _is_placeholder_url(url, getattr(tool_ctx, "store", None)):
                 backfill = _last_in_scope_url(tool_ctx, self._focus_hosts)
                 if backfill:
                     args["url"] = backfill
@@ -1881,7 +1885,8 @@ class CopilotSession:
                     # request so the pre-dispatch scope gate sees a real target (instead of pausing
                     # "out of scope") and the finding is attributed to the right host.
                     if (tool_name == "record_finding"
-                            and _is_placeholder_url(str(tool_args.get("url", "")))):
+                            and _is_placeholder_url(str(tool_args.get("url", "")),
+                                                    getattr(tool_ctx, "store", None))):
                         backfill = _last_in_scope_url(tool_ctx, self._focus_hosts)
                         if backfill:
                             tool_args["url"] = backfill
@@ -2585,7 +2590,7 @@ class CopilotSession:
                 except Exception:
                     candidates = []
         for candidate in candidates:
-            if _is_placeholder_url(candidate):
+            if _is_placeholder_url(candidate, getattr(tool_ctx, "store", None)):
                 return (
                     "Your tool call's URL was a truncation placeholder "
                     f"({candidate!r}) — your arguments were cut off before the real URL was "

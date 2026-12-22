@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
+from dast.utils.local_target import is_captured_local_target
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -33,14 +34,16 @@ _PLACEHOLDER_HOSTS = frozenset({
 })
 
 
-def _is_placeholder_url(url: str) -> bool:
+def _is_placeholder_url(url: str, store: Any = None) -> bool:
     u = (url or "").strip()
     if not u:
         return True
     host = (urlparse(u).hostname or "").lower().strip("<>")
     if not host:
         return True
-    return host in _PLACEHOLDER_HOSTS or host.startswith("unknown")
+    if host in _PLACEHOLDER_HOSTS or host.startswith("unknown"):
+        return not is_captured_local_target(store, u)
+    return False
 
 
 def _default_url_from_history(ctx: ToolContext) -> Optional[str]:
@@ -502,7 +505,7 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
     # url from the most recent in-scope request so a confirmed finding is not lost to a bad host.
     # If it is a placeholder and nothing in-scope is available, reject rather than record under a
     # stand-in host.
-    if _is_placeholder_url(url):
+    if _is_placeholder_url(url, getattr(ctx, "store", None)):
         backfill = _default_url_from_history(ctx)
         if backfill:
             logger.info("record_finding: defaulted url from last in-scope request", url=backfill)

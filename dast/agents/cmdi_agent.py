@@ -190,23 +190,16 @@ class CmdiAgent(VulnAgent):
         # blind sleeps, kept_findings=0). Doing all the cheap output checks first
         # confirms output-reflected CMDi regardless of param ordering; time-based
         # blind is the last resort only when nothing reflected.
-        for param in probe_params:
-            if not param.get("name"):
-                continue
-            finding = await self._probe_output(
-                target, client, param, unix_basic[:8], baseline_body
-            )
-            if finding:
-                return [finding]
-
-        for param in probe_params:
-            if not param.get("name"):
-                continue
-            finding = await self._probe_bypass_output(
-                target, client, param, bypass_payloads[:12], baseline_body
-            )
-            if finding:
-                return [finding]
+        # For the same reason each payload goes to every param before the next payload:
+        # on a slow page the first param's whole list can use up the scan's time.
+        named_params = [p for p in probe_params if p.get("name")]
+        for probe, payloads in ((self._probe_output, unix_basic[:8]),
+                                (self._probe_bypass_output, bypass_payloads[:12])):
+            for payload in payloads:
+                for param in named_params:
+                    finding = await probe(target, client, param, [payload], baseline_body)
+                    if finding:
+                        return [finding]
 
         oob_unconfirmed: Optional[AgentFinding] = None
         if collaborator is not None:

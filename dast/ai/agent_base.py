@@ -116,9 +116,16 @@ class VulnAgent(ABC):
         # agent self-gated (nothing applicable here) — not that the attack
         # class was tested and found absent.
         self.probe_count: int = 0
+        # How many of those got no answer. Requests that all timed out tested nothing.
+        self.unanswered_count: int = 0
         # Why the last run_safe() crashed, "" when it completed. An empty result
         # from a crashed agent is not evidence that the class is absent.
         self.error: str = ""
+
+    @property
+    def unanswered(self) -> bool:
+        """It sent requests and got no answer to any of them."""
+        return 0 < self.probe_count <= self.unanswered_count
 
     def observe(self, kind: str, payload: str = "", signal: str = "") -> None:
         """Record a non-finding observation for the coordinator to consume."""
@@ -148,10 +155,14 @@ class VulnAgent(ABC):
         from dast.scanners.active_checks import _CURRENT_AGENT
 
         self.probe_count = 0
+        self.unanswered_count = 0
         self.error = ""
         token = _CURRENT_AGENT.set(self)
         try:
-            return await self.run(target, client, collaborator)
+            findings = await self.run(target, client, collaborator)
+            if self.unanswered and not findings:
+                self.error = "the target answered none of its requests"
+            return findings
         except asyncio.CancelledError:
             raise
         except Exception as exc:

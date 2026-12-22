@@ -89,6 +89,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that
+  sent the fewest requests in this scan, so one that needs three requests is not left behind. The rule now
+  also holds with more agents than request slots, and requests sent outside an agent keep their turn.
+- **the first requests to a slow page timed out together** — each page now starts with one request in flight
+  and speeds up while the answers stay fast. Race condition tests still send their requests together.
+- **an agent that got no answer counted as a clean test** — when every request timed out, the class is now
+  reported as not tested.
+- **command injection missed behind another field** — each payload now goes to every field before the next
+  payload, and a form's button is tested after the fields.
 - **SQL injection that shows only valid or invalid SQL** — some queries answer the same for a true and a
   false condition. The SQL agent now also compares a valid function call with a misspelled and an
   unbalanced one, and reports the parameter when only the valid one is accepted.

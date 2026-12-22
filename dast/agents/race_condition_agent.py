@@ -221,7 +221,7 @@ class RaceConditionAgent(VulnAgent):
         try:
             responses = list(await asyncio.gather(*[
                 _send(client, target.method, target.url, target.headers, target.body,
-                      pace=False)
+                      pace=False, burst=True)
                 for _ in range(_BURST_SIZE)
             ]))
         except Exception as exc:

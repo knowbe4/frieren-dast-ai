@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
 import httpx
 
+from dast.proxy.internal_auth import with_proxy_auth as _with_proxy_auth
 from dast.scanners import noise_governor
 from dast.utils.logger import get_logger
 
@@ -369,7 +370,8 @@ def _client(proxy_url: Optional[str] = None, timeout: float = 10.0) -> httpx.Asy
         follow_redirects=False,
         timeout=httpx.Timeout(timeout),
         verify=False,
-        proxy=proxy_url or None,
+        # Proxy credentials prove the tagged probes are Frieren's (internal_auth).
+        proxy=_with_proxy_auth(proxy_url) or None,
         event_hooks={"request": [_guard_self_targeting_request]},
     )
 
@@ -983,6 +985,49 @@ def zero_delay_variant(payload: str) -> "Optional[str]":
     return scaled_delay_variant(payload, 0)
 
 
+# httpx builds the follow-up request for every 3xx, even when it will not follow
+# it, and raises (InvalidURL / RemoteProtocolError) when the Location does not
+# parse: "https:host", "http:host", a tab-prefixed value. Browsers do navigate
+# those, so they are exactly what an open-redirect probe needs to see. While
+# _send runs, this hook keeps the fully-read redirect response so _send can
+# return it instead of dropping the exchange.
+_REDIRECT_CAPTURE: "ContextVar[Optional[list]]" = ContextVar("dast_redirect_capture", default=None)
+
+
+async def _capture_redirect_response(response: httpx.Response) -> None:
+    """httpx response hook: inside _send, read and keep each 3xx with a Location."""
+    holder = _REDIRECT_CAPTURE.get()
+    if holder is None or not response.has_redirect_location:
+        return
+    await response.aread()  # httpx reads it anyway (stream=False, or when following)
+    holder[:] = [response]
+
+
+def _install_redirect_capture(client: httpx.AsyncClient) -> None:
+    hooks = getattr(client, "event_hooks", None)
+    response_hooks = hooks.get("response") if isinstance(hooks, dict) else None
+    if isinstance(response_hooks, list) and _capture_redirect_response not in response_hooks:
+        response_hooks.append(_capture_redirect_response)
+
+
+def _unbuildable_redirect(
+    client: httpx.AsyncClient, holder: "Optional[list]",
+) -> "Optional[httpx.Response]":
+    """The captured redirect response when httpx cannot build its follow-up
+    request (the cause of the error being handled), else None."""
+    if not holder:
+        return None
+    resp = holder[0]
+    build = getattr(client, "_build_redirect_request", None)
+    if build is None:
+        return resp
+    try:
+        build(resp.request, resp)
+    except (httpx.InvalidURL, httpx.RemoteProtocolError):
+        return resp
+    return None  # its Location is fine: the error came from somewhere else
+
+
 async def _send(
     client: httpx.AsyncClient,
     method: str,
@@ -1068,25 +1113,35 @@ async def _send(
                 request_timeout = (
                     httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT
                 )
-                if use_cookie_jar:
-                    resp = await client.request(
-                        method=method,
-                        url=url,
-                        headers=forward_headers,
-                        content=content,
-                        timeout=request_timeout,
-                    )
-                else:
-                    request = client.build_request(
-                        method=method,
-                        url=url,
-                        headers=forward_headers,
-                        content=content,
-                        timeout=request_timeout,
-                    )
-                    if not any(k.lower() == "cookie" for k in forward_headers):
-                        request.headers.pop("cookie", None)
-                    resp = await client.send(request)
+                _install_redirect_capture(client)
+                capture_token = _REDIRECT_CAPTURE.set([])
+                try:
+                    if use_cookie_jar:
+                        resp = await client.request(
+                            method=method,
+                            url=url,
+                            headers=forward_headers,
+                            content=content,
+                            timeout=request_timeout,
+                        )
+                    else:
+                        request = client.build_request(
+                            method=method,
+                            url=url,
+                            headers=forward_headers,
+                            content=content,
+                            timeout=request_timeout,
+                        )
+                        if not any(k.lower() == "cookie" for k in forward_headers):
+                            request.headers.pop("cookie", None)
+                        resp = await client.send(request)
+                except (httpx.InvalidURL, httpx.RemoteProtocolError):
+                    # A 3xx whose Location httpx cannot parse: keep the response.
+                    resp = _unbuildable_redirect(client, _REDIRECT_CAPTURE.get())
+                    if resp is None:
+                        raise
+                finally:
+                    _REDIRECT_CAPTURE.reset(capture_token)
                 # Feed the server round-trip to the adaptive limiter. A time-based
                 # SLEEP probe legitimately runs long, so it is not a congestion signal;
                 # exclude it (the caller passes an explicit timeout for those).

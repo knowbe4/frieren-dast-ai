@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from dast.proxy.internal_auth import with_proxy_auth
 from dast.chains.engine import ChainEngine
 from dast.chains.models import Chain
 from dast.tools.base import Tool, register
@@ -150,7 +151,7 @@ async def _make_sender(ctx: ToolContext):
         # between steps — the engine's explicit jar is the only cookie source, so
         # a control step that sends none really sends none.
         async with httpx.AsyncClient(
-            proxy=ctx.proxy_url, verify=False, follow_redirects=False, timeout=15,
+            proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=False, timeout=15,
         ) as client:
             resp = await client.request(
                 method, url, headers=headers or None,

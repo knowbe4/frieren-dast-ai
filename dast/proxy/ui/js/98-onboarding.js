@@ -10,11 +10,34 @@
 
   const SEEN_KEY = 'dast-onboarded';
 
-  function proxyPort() {
-    // The real port is rendered into the setup tab; fall back to the default.
-    const el = document.getElementById('setup-proxy-port');
-    const val = el && el.textContent && el.textContent.trim();
-    return val || '8080';
+  // "host:port" a local browser should use. The listener can run on another
+  // port (--proxy-port, a free port picked at launch) or host (bind-host
+  // setting), so the real values come from /api/status, the same source as the
+  // Settings tab; 8080 is only the placeholder until that answers.
+  function proxyAddress(host, port) {
+    const p = parseInt(port, 10);
+    const portText = (String(port).trim() === String(p) && p >= 1 && p <= 65535) ? String(p) : '8080';
+    let h = String(host || '').trim();
+    if (!/^[A-Za-z0-9.:\-\[\]]{1,255}$/.test(h) || h === '0.0.0.0' || h === '::' || h === '[::]') {
+      h = '127.0.0.1';  // listening on every interface: a local browser uses loopback
+    }
+    if (h.includes(':') && !h.startsWith('[')) h = `[${h}]`;
+    return `${h}:${portText}`;
+  }
+
+  function knownProxyAddress() {
+    // Already read by the Settings tab when it was opened.
+    const port = (typeof _currentBindPort !== 'undefined') ? _currentBindPort : null;
+    const host = (typeof _currentBindHost !== 'undefined') ? _currentBindHost : null;
+    return proxyAddress(host, port);
+  }
+
+  async function refreshProxyAddress() {
+    try {
+      const s = await (await fetch('/api/status')).json();
+      const el = _overlay && _overlay.querySelector('#_ob_proxy_addr');
+      if (el && s && s.proxy_port) el.textContent = proxyAddress(s.proxy_host, s.proxy_port);
+    } catch (_) { /* keep the placeholder */ }
   }
 
   function openProxySetup() {
@@ -32,7 +55,7 @@
 
   function showOnboarding() {
     if (_overlay) return;
-    const port = proxyPort();
+    const addr = knownProxyAddress();
     _overlay = document.createElement('div');
     _overlay.className = 'modal-overlay';
     _overlay.setAttribute('role', 'dialog');
@@ -52,7 +75,7 @@
           </p>
           <ol style="margin:0 0 16px 18px;padding:0;display:flex;flex-direction:column;gap:10px">
             <li><strong>Point your browser at the proxy</strong> —
-              <code style="color:var(--orange)">127.0.0.1:${port}</code>.</li>
+              <code id="_ob_proxy_addr" style="color:var(--orange)">${esc(addr)}</code>.</li>
             <li><strong>Install the CA certificate</strong> once, so intercepted HTTPS is trusted.
               Both live under <strong>Proxy &rarr; Settings</strong>.</li>
             <li><strong>Browse the target.</strong> Requests stream into
@@ -87,6 +110,7 @@
     _overlay.querySelector('#_ob_setup').onclick = openProxySetup;
     document.addEventListener('keydown', onKey, true);
     _overlay.querySelector('#_ob_done').focus();
+    refreshProxyAddress();
   }
 
   // Public entry points.

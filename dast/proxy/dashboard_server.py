@@ -133,9 +133,19 @@ def _detect_aws_sso_profile() -> str | None:
     return first_sso
 
 
-_ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "CONNECT"}
-_ALLOWED_SOURCES = {"proxy", "crawler", "browse", "agent", "imported", "out-of-scope", "passive", "scanner", "copilot", "param-mining",
-                    "scan", "replay"}
+# Imported history entries are checked by SHAPE, not against fixed lists: Frieren
+# records methods no list anticipates (TRACE/TRACK probes, any verb a proxied
+# client or the copilot sends) and a source label for every tool that tags its
+# requests (content discovery, probe-diff, ...). Every dashboard sink escapes these
+# fields or maps them through a fixed table; the shape keeps each one a single
+# short token (no whitespace, quotes or angle brackets).
+_METHOD_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")   # RFC 9110 token
+_LABEL_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")               # source / origin
+_ENTRY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")             # used in API paths and DOM ids
+# The proxy reads a request line up to asyncio's 64 KiB stream limit, so it can
+# record URLs that long; a lower cap would reject entries Frieren itself exported.
+_MAX_ENTRY_URL = 65_536
+_MAX_ENTRY_ERRORS = 50
 _ALLOWED_PROTOCOLS = {"any", "http", "https", ""}
 _ALLOWED_KINDS = {"include", "exclude"}
 
@@ -147,34 +157,67 @@ def _is_number(value) -> bool:
 
 
 def _validate_session_entry(e) -> str | None:
-    """Return why one imported history entry is invalid, or None."""
+    """Return why one imported history entry is invalid, or None.
+
+    ``id``, ``method`` and ``url`` are required: ``ProxyEntry.from_dict`` cannot
+    load an entry without them, so it is counted here instead of vanishing there."""
     if not isinstance(e, dict):
-        return "is not an object"
-    method = e.get("method", "")
-    if method and (not isinstance(method, str) or method not in _ALLOWED_METHODS):
-        return "has invalid method"
+        return "not an object"
+    entry_id = e.get("id")
+    if not isinstance(entry_id, str) or not _ENTRY_ID_RE.fullmatch(entry_id):
+        return "invalid id"
+    method = e.get("method")
+    if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
+        return "invalid method"
     source = e.get("source", "proxy")
-    if not isinstance(source, str) or source not in _ALLOWED_SOURCES:
-        return "has invalid source"
-    url = e.get("url", "")
-    if not isinstance(url, str) or len(url) > 8192:
-        return "has invalid URL"
-    for name in ("id", "host", "path", "origin", "content_type", "probe_payload"):
+    if not isinstance(source, str) or not _LABEL_RE.fullmatch(source):
+        return "invalid source"
+    origin = e.get("origin")
+    if origin is not None and (not isinstance(origin, str)
+                               or (origin and not _LABEL_RE.fullmatch(origin))):
+        return "invalid origin"
+    url = e.get("url")
+    if not isinstance(url, str) or len(url) > _MAX_ENTRY_URL:
+        return "invalid URL"
+    for name in ("host", "path", "content_type", "probe_payload"):
         value = e.get(name)
         if value is not None and not isinstance(value, str):
-            return f"has invalid {name}"
+            return f"invalid {name}"
     status = e.get("status")
     if status is not None and (isinstance(status, bool) or not isinstance(status, int)):
-        return "has invalid status"
+        return "invalid status"
     for name in ("duration_ms", "ts"):
         value = e.get(name)
         if value is not None and not _is_number(value):
-            return f"has invalid {name}"
+            return f"invalid {name}"
     return None
 
 
+def _partition_session_entries(entries: list) -> tuple[list, list[tuple[int, str]]]:
+    """Split imported history entries into (valid entries, [(index, reason)]).
+
+    Every entry is checked, not a sample: one bad entry anywhere would reach the
+    dashboard. A bad entry is dropped; the rest still import."""
+    valid: list = []
+    rejected: list[tuple[int, str]] = []
+    for i, e in enumerate(entries):
+        reason = _validate_session_entry(e)
+        if reason:
+            rejected.append((i, reason))
+        else:
+            valid.append(e)
+    return valid, rejected
+
+
+def _rejected_entry_errors(rejected: list[tuple[int, str]]) -> list[str]:
+    """The first rejected entries as ``entry[i]: reason`` (the HAR importer's format)."""
+    return [f"entry[{i}]: {reason}" for i, reason in rejected[:_MAX_ENTRY_ERRORS]]
+
+
 def _validate_session_import(data: dict) -> str | None:
-    """Return an error string if the session JSON is structurally invalid."""
+    """Return an error string if the session JSON is structurally invalid.
+
+    File-level checks only; entries are filtered by ``_partition_session_entries``."""
     if not isinstance(data, dict):
         return "Expected a JSON object"
     name = data.get("name", "")
@@ -183,14 +226,8 @@ def _validate_session_import(data: dict) -> str | None:
     entries = data.get("entries")
     if entries is not None and not isinstance(entries, list):
         return "entries must be a list"
-    if entries:
-        if len(entries) > 100_000:
-            return "Too many entries (max 100 000)"
-        # Every entry, not a sample: one bad entry anywhere reaches the dashboard.
-        for i, e in enumerate(entries):
-            error = _validate_session_entry(e)
-            if error:
-                return f"Entry {i} {error}"
+    if entries and len(entries) > 100_000:
+        return "Too many entries (max 100 000)"
     cookies = data.get("cookies")
     if cookies is not None and not isinstance(cookies, dict):
         return "cookies must be an object"

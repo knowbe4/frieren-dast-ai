@@ -401,8 +401,11 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         replay_error = ""
         resp = None
         try:
+            from dast.proxy.internal_auth import with_proxy_auth
+            # The replayed entry keeps its stored internal tag (e.g. "agent"); the
+            # credential proves it is Frieren's (internal_auth).
             async with httpx.AsyncClient(
-                proxy=proxy_url, verify=False, follow_redirects=False, timeout=30.0,
+                proxy=with_proxy_auth(proxy_url), verify=False, follow_redirects=False, timeout=30.0,
             ) as client:
                 resp = await client.request(
                     probe_entry.method or "GET", probe_url,

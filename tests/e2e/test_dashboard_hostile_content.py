@@ -359,6 +359,64 @@ def test_history_row_escapes_entry_fields_the_server_did_not_coerce(make_dashboa
     assert errors == []
 
 
+def test_history_row_escapes_method_source_and_origin(make_dashboard):
+    """Session import checks method/source/origin by shape, not against a list,
+    and the proxy and HAR import record any method; the history row, site map and
+    detail pane must escape them. /api/entries is mocked with raw hostile values.
+    Labels without a filter checkbox (discovery, unknown) must stay visible."""
+    import json
+
+    from playwright.sync_api import sync_playwright
+
+    from dast.proxy.session_store import SessionStore
+
+    def _e(eid, **fields):
+        d = {"id": eid, "method": "GET", "url": f"https://a.test/{eid}", "host": "a.test",
+             "path": f"/{eid}", "status": 200, "duration_ms": 1.0, "ts": 1.0, "source": "proxy",
+             "findings": []}
+        d.update(fields)
+        return d
+
+    entries = [
+        _e("m-1", method=_marker("method")),
+        _e("s-1", source=_marker("source")),
+        _e("o-1", source="out-of-scope", origin=_marker("origin")),
+        _e("d-1", source="discovery", method="TRACE"),
+        _e("u-1", source="some-new-tool"),
+    ]
+    base_url = make_dashboard(SessionStore())
+
+    with sync_playwright() as p:
+        browser, page, errors = _open(p)
+        page.route("**/api/entries", lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps(entries)))
+        detail = dict(entries[0], request_headers={}, request_body="", response_headers={},
+                      response_body="ok")
+        page.route("**/api/entry/m-1", lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps(detail)))
+        page.goto(base_url, wait_until="load")
+        page.wait_for_timeout(1000)
+        page.evaluate("switchMain('proxy'); switchProxySub('history')")
+        page.evaluate("(() => { const c = document.getElementById('chk-src-oos'); c.checked = true; applyFilter() })()")
+        page.wait_for_timeout(300)
+        visible = page.evaluate(
+            "[...document.querySelectorAll('#tbody tr')].filter(tr => tr.style.display !== 'none').map(tr => tr.id)")
+        method_cell = page.evaluate("document.querySelector('#row-m-1 td.cm')?.textContent")
+        disc_tag = page.evaluate("document.querySelector('#row-d-1 td.csrc')?.textContent")
+        page.evaluate("selectRow('m-1')")
+        page.wait_for_timeout(400)
+        page.evaluate("(() => { try { switchProxySub('sitemap'); renderSmHostList(); selectSmHost('a.test') } catch (_) {} })()")
+        page.wait_for_timeout(300)
+        executed = page.evaluate("window.__pwned || []")
+        browser.close()
+
+    assert sorted(visible) == ["row-d-1", "row-m-1", "row-o-1", "row-s-1", "row-u-1"]
+    assert method_cell == _marker("method")
+    assert disc_tag.strip() == "disc"
+    assert executed == []
+    assert errors == []
+
+
 def test_proto_and_constructor_hosts_do_not_break_history(make_dashboard):
     """A target page can make the browser request http://__proto__/ (recorded
     before DNS fails); an imported file can also use "__proto__" as an entry id."""

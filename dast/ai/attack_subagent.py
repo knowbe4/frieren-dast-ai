@@ -46,7 +46,7 @@ _OBSERVATION_MAX_CHARS = 1600
 # evidence is replayable. Passive/listing classes cannot: their "evidence" is a
 # response body pattern that re-sending cannot reprove.
 ESCALATABLE_ATTACK_TYPES: Set[str] = {
-    "sqli", "xss", "cmdi", "ssti", "nosql", "lfi", "xxe", "ssrf", "idor",
+    "sqli", "xss", "cmdi", "ssti", "nosql", "ldap", "lfi", "xxe", "ssrf", "idor",
     "auth_bypass", "authz_ladder", "bfla", "jwt", "oauth", "csrf", "hpp",
     "open_redirect", "cors", "host_header", "prototype_pollution", "graphql_idor",
     "graphql_abuse", "cache_poisoning", "cache_deception", "mfa_bypass",

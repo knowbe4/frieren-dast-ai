@@ -129,7 +129,7 @@ _GQL_BUCKETS = {"query": "queries", "mutation": "mutations"}
 _ATTACK_TYPE_DIMENSION = {
     # injection family
     "xss": "injection", "sqli": "injection", "cmdi": "injection", "ssti": "injection",
-    "nosql": "injection", "xxe": "injection", "lfi": "injection", "file_read": "injection",
+    "nosql": "injection", "ldap": "injection", "xxe": "injection", "lfi": "injection", "file_read": "injection",
     "ssrf": "injection", "prototype_pollution": "injection", "host_header": "injection",
     "open_redirect": "injection", "cache_poisoning": "injection", "blazor": "injection",
     "graphql": "injection", "oob_headers": "injection",

@@ -31,6 +31,7 @@ MIN_PROOF = 3  # validated by an oracle
 _CLASS_METRICS = {
     "sqli": "L N U H N N",
     "nosql": "L N U H N N",
+    "ldap": "L N U H N N",
     "cmdi": "L N U H H H",
     "ssti": "L N U H L N",
     "deserialization": "L N U H H H",

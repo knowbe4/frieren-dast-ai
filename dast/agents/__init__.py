@@ -28,6 +28,7 @@ from dast.agents import (  # noqa: F401
     smuggling_agent,
     idor_agent,
     jwt_agent,
+    ldap_agent,
     llm_injection_agent,
     mfa_agent,
     nosql_agent,

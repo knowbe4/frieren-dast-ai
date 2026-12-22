@@ -13,7 +13,7 @@
 Run any of them with `uv run`, and `--help` for the options. `make help` lists the make
 targets.
 
-## Agents (40)
+## Agents (41)
 
 Registered in `dast/agents/__init__.py`. Deterministic selection and, when enabled, the
 LLM planner choose which run for each endpoint.
@@ -41,7 +41,7 @@ LLM planner choose which run for each endpoint.
 | `http2` | `http2_agent` | HTTP/2 support and CL/DATA desync |
 | `idor` | `idor_agent` | object references in query, body, GraphQL, path |
 | `jwt` | `jwt_agent` | alg none, weak secrets, claim escalation, kid, key confusion |
-| `ldap` | `ldap_agent` | LDAP filter injection, proven by filter logic or a filter error |
+| `ldap` | `ldap_agent` | LDAP filter injection, proven by filter logic or a syntax error |
 | `lfi` | `file_read_agent` | path traversal, LFI, PHP wrappers |
 | `llm_injection` | `llm_injection_agent` | prompt injection, jailbreak, system prompt leaks |
 | `mfa_bypass` | `mfa_agent` | OTP rate limits, OTP reuse, parameter removal |
@@ -58,6 +58,7 @@ LLM planner choose which run for each endpoint.
 | `ssrf` | `ssrf_agent` | OOB callbacks, internal and metadata targets, redirect chains |
 | `ssti` | `ssti_agent` | template injection with engine fingerprinting |
 | `ws_injection` | `ws_injection_agent` | SQLi and XSS in WebSocket JSON messages |
+| `xpath` | `xpath_agent` | XPath injection, proven by query logic or a syntax error |
 | `xss` | `xss_agent` | reflected, stored, DOM XSS, browser-confirmed |
 | `xxe` | `xxe_agent` | XML external entities: file read, OOB, SSRF |
 

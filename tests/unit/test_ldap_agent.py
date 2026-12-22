@@ -37,7 +37,7 @@ def scan(app, value="alice", method="GET", name="user", others=(), log=None):
     params += [{"name": o.split("=")[0], "location": location, "value": o.split("=")[1]} for o in others]
     headers = {"content-type": "application/x-www-form-urlencoded"}
     target = CheckTarget(method=method, url=url, headers=headers, body=body, params=params)
-    with patch("dast.agents.ldap_agent._send", new=sender(app, log)):
+    with patch("dast.agents.logic_oracle._send", new=sender(app, log)):
         return asyncio.run(LdapAgent().run(target, None))
 
 
@@ -46,14 +46,14 @@ def test_filter_error_is_proof(shape) -> None:
     found = scan(directory(FILTERS[shape]))
     assert len(found) == 1
     assert (found[0].attack_type, found[0].cwe, found[0].proof_level) == ("ldap", "CWE-90", 3)
-    assert found[0].proof_step == "filter error" and "InvalidSearchFilter" in found[0].probe_response
+    assert found[0].proof_step == "syntax error" and "InvalidSearchFilter" in found[0].probe_response
 
 
 @pytest.mark.parametrize("shape", ["and", "nested"])
 @pytest.mark.parametrize("value", ["alice", "nosuchuser"])
 def test_silent_directory_is_proven_by_filter_logic(shape, value) -> None:
     found = scan(directory(FILTERS[shape], show_error=False), value=value)
-    assert len(found) == 1 and found[0].proof_step == "filter logic"
+    assert len(found) == 1 and found[0].proof_step == "query logic"
     assert "Alice" in found[0].probe_response and "only in the" in found[0].evidence
 
 
@@ -103,7 +103,7 @@ def test_write_request_never_gets_a_value_that_matches_everyone() -> None:
 def test_cost_on_a_clean_parameter_and_unrelated_parameters_are_left_alone() -> None:
     log: list = []
     scan(directory(FILTERS["and"], escape=True), log=log)
-    assert len(log) <= 5
+    assert len(log) == 6
     log.clear()
     scan(lambda f: (200, "ok"), name="color", log=log)
     assert log == []

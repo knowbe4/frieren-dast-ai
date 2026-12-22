@@ -114,9 +114,10 @@ Selection rules:
   backend (DB errors → sqli, file paths → lfi, template rendering → ssti, XML/SOAP → xxe).
   Never select injection types just because the param name sounds injectable.
 
-- DIRECTORY LOOKUPS (ldap):
-  Select for sign-in forms and for searches of people, groups or contacts. The agent proves the
-  flaw from the logic of the answers, so no canary signal is needed.
+- OTHER QUERY LANGUAGES (ldap, xpath):
+  ldap: select for sign-in forms and for searches of people, groups or contacts.
+  xpath: select when the application reads its data from XML (XML answers, SOAP, an XML error).
+  Both agents prove the flaw from the logic of the answers, so no canary signal is needed.
 
 - BUSINESS LOGIC (business_logic):
   Select when: the response returns fields the request did NOT send (mass assignment candidates),
@@ -421,11 +422,11 @@ _ADMIN_PATH_RE_BFLA = _re.compile(r"/(?:admin|manage|console|backoffice|internal
 _VERSION_RE_BFLA = _re.compile(r"^(.*?)/v(\d+)(/.*|$)", _re.IGNORECASE)
 
 _PARAM_ATTACK_MAP: Dict[str, List[str]] = {
-    "numeric_id": ["sqli", "idor", "business_logic"],
+    "numeric_id": ["sqli", "idor", "business_logic", "xpath"],
     "uuid":       ["idor", "business_logic"],
     "path":       ["lfi", "ssrf", "cmdi", "open_redirect"],
-    "search":     ["sqli", "xss", "ssrf", "lfi", "open_redirect", "ldap"],
-    "string":     ["sqli", "xss", "ssrf", "lfi", "ssti", "cmdi", "open_redirect", "ldap"],
+    "search":     ["sqli", "xss", "ssrf", "lfi", "open_redirect", "ldap", "xpath"],
+    "string":     ["sqli", "xss", "ssrf", "lfi", "ssti", "cmdi", "open_redirect", "ldap", "xpath"],
     "json":       ["sqli", "nosql", "business_logic", "prototype_pollution"],
     "token":      ["jwt"],  # cryptographic token — the JWT VulnAgent (round 3-E)
                             # tests verification bypasses on `?token=<jwt>` params;
@@ -433,7 +434,7 @@ _PARAM_ATTACK_MAP: Dict[str, List[str]] = {
     "boolean":    ["prototype_pollution"],  # value flips ARE the pollution surface —
                         # injection classes genuinely don't apply, but flipping a
                         # boolean while polluting Object.prototype is a real pattern
-    "empty":      ["sqli", "xss", "ldap"],  # try basic canaries on empty params
+    "empty":      ["sqli", "xss", "ldap", "xpath"],  # try basic canaries on empty params
 }
 
 # Canary payloads for the pre-probe pass — 1 fast payload per attack type.

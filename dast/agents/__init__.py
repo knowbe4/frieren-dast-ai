@@ -41,6 +41,7 @@ from dast.agents import (  # noqa: F401
     sqli_agent,
     ssti_agent,
     ssrf_agent,
+    xpath_agent,
     xss_agent,
     xxe_agent,
     ws_injection_agent,

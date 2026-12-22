@@ -354,19 +354,14 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         store._notify(entry)
         return {"ok": True}
 
-    def _retest_ts() -> str:
-        import time as _t
-        return _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime())
+    retests_running: set = set()
 
     @router.post("/api/findings/{entry_id}/{finding_index}/retest")
-    async def retest_finding(entry_id: str, finding_index: int):
-        """ARTEX retester (5-B-5): replay the finding's proof request against the
-        live target and record a verdict on the finding (``retest_state``) —
-        Still-reproducible / Fixed / Cannot-confirm. The original evidence is
-        never modified; only the retest verdict is added."""
-        import time as _time
-
-        import httpx
+    async def retest_finding_api(entry_id: str, finding_index: int):
+        """Prove the finding again with its class's oracle (see dast/triage/retest.py)
+        and record Still-reproducible / Fixed / Cannot-confirm. The original evidence is
+        never modified; each verdict is appended to ``retest_history``."""
+        from dast.triage.retest import record_retest, retest_finding
 
         entry = store.get_entry(entry_id)
         if not entry:
@@ -374,84 +369,41 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         findings = entry.findings or []
         if finding_index < 0 or finding_index >= len(findings):
             return JSONResponse({"error": "finding not found"}, status_code=404)
+        # Hold the dict, not the index: findings can be removed while probes run.
         finding = findings[finding_index]
 
-        # Which request IS the proof? An explicit evidence entry id wins (the
-        # probe the pipeline captured), else the attached entry itself.
-        evidence_ids = finding.get("evidence_entry_ids") or []
-        probe_entry = None
-        for eid in evidence_ids:
-            candidate = store.get_entry(eid)
-            if candidate is not None:
-                probe_entry = candidate
-                break
-        if probe_entry is None:
-            probe_entry = entry
-        probe_url = probe_entry.url
-        if not probe_url:
-            return JSONResponse({"error": "finding has no replayable request"},
-                                status_code=400)
-
-        from dast.proxy.api.http_utils import strip_recomputed_headers
+        # An explicit evidence entry (the request that carried the proof) wins over
+        # the entry the finding is attached to.
+        probe_entry = next((e for e in map(store.get_entry, finding.get("evidence_entry_ids") or [])
+                            if e is not None), entry)
+        if not probe_entry.url:
+            return JSONResponse({"error": "finding has no replayable request"}, status_code=400)
+        settings = getattr(ctx, "settings", None)
+        if settings is not None and not settings.is_in_scope(probe_entry.url):
+            return JSONResponse({"error": "the finding's url is out of scope"}, status_code=400)
+        if id(finding) in retests_running:
+            return JSONResponse({"error": "a retest of this finding is already running"},
+                                status_code=409)
 
         runner = getattr(ctx, "runner", None)
-        proxy_port = getattr(runner, "_proxy_port", None) if runner is not None else None
-        proxy_url = f"http://127.0.0.1:{proxy_port}" if proxy_port else None
-        started = _time.monotonic()
-        replay_error = ""
-        resp = None
+        config = getattr(runner, "_engine_config", None) or {}
+        retests_running.add(id(finding))
         try:
-            async with httpx.AsyncClient(
-                proxy=proxy_url, verify=False, follow_redirects=False, timeout=30.0,
-            ) as client:
-                resp = await client.request(
-                    probe_entry.method or "GET", probe_url,
-                    headers=strip_recomputed_headers(dict(probe_entry.request_headers or {})),
-                    content=probe_entry.request_body or None,
-                )
-        except httpx.HTTPError as exc:
-            replay_error = str(exc)[:160]
-            logger.warning("retest replay failed", entry_id=entry_id,
-                           finding_index=finding_index, error=replay_error)
+            result = await retest_finding(
+                probe_entry, finding, store=store,
+                proxy_port=getattr(runner, "_proxy_port", None),
+                model_id=config.get("model_id") or getattr(runner, "_ai_model_id", None) or None,
+                use_llm_validator=bool(config.get("llm_validator", True)),
+            )
+        finally:
+            retests_running.discard(id(finding))
 
-        if resp is None:
-            findings[finding_index]["retest_state"] = {
-                "verdict": "cannot_confirm",
-                "at": _retest_ts(),
-                "reason": f"replay failed: {replay_error}",
-            }
-            store._notify(entry)
-            return {"ok": True, "verdict": "cannot_confirm"}
-
-        body = resp.text or ""
-        payload = str(finding.get("payload", "") or "")
-        original_status = probe_entry.response_status
-        original_len = len(probe_entry.response_body or b"")
-        payload_present = bool(payload) and payload[:120] in body
-        if resp.status_code in (401, 403, 404, 410) and not payload_present:
-            verdict = "fixed"
-        elif payload_present:
-            verdict = "still_reproducible"
-        elif original_status and resp.status_code == original_status \
-                and abs(len(body) - original_len) <= max(64, int(0.15 * original_len)):
-            verdict = "still_reproducible"  # structurally identical response
-        else:
-            verdict = "cannot_confirm"
-
-        duration_ms = (_time.monotonic() - started) * 1000.0
-        findings[finding_index]["retest_state"] = {
-            "verdict": verdict,
-            "at": _retest_ts(),
-            "replayed_entry_id": probe_entry.id,
-            "status": resp.status_code,
-            "duration_ms": round(duration_ms, 1),
-        }
+        record_retest(finding, result.as_state(probe_entry.id))
         store._notify(entry)
-        logger.info("finding retested", entry_id=entry_id,
-                    finding_index=finding_index, verdict=verdict,
-                    status=resp.status_code)
-        return {"ok": True, "verdict": verdict, "status": resp.status_code,
-                "replayed_entry_id": probe_entry.id}
+        logger.info("finding retested", entry_id=entry_id, finding_index=finding_index,
+                    verdict=result.verdict, reason=result.reason, probes=result.probes)
+        return {"ok": True, "verdict": result.verdict, "reason": result.reason,
+                "status": result.status, "replayed_entry_id": probe_entry.id}
 
     @router.get("/api/report/pentest.md")
     async def export_pentest_report():

@@ -116,6 +116,9 @@ class VulnAgent(ABC):
         # agent self-gated (nothing applicable here) — not that the attack
         # class was tested and found absent.
         self.probe_count: int = 0
+        # Why the last run_safe() crashed, "" when it completed. An empty result
+        # from a crashed agent is not evidence that the class is absent.
+        self.error: str = ""
 
     def observe(self, kind: str, payload: str = "", signal: str = "") -> None:
         """Record a non-finding observation for the coordinator to consume."""
@@ -145,12 +148,14 @@ class VulnAgent(ABC):
         from dast.scanners.active_checks import _CURRENT_AGENT
 
         self.probe_count = 0
+        self.error = ""
         token = _CURRENT_AGENT.set(self)
         try:
             return await self.run(target, client, collaborator)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self.error = str(exc)[:200] or type(exc).__name__
             logger.warning("Agent crashed", agent=type(self).__name__, url=getattr(target, "url", ""), error=str(exc))
             return []
         finally:

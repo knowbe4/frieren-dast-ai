@@ -37,6 +37,16 @@ logger = get_logger(__name__)
 
 
 @dataclass
+class AgentRun:
+    """One agent's completed run, as observed by the coordinator."""
+
+    attack_type: str
+    probes: int = 0
+    raw_findings: List[AgentFinding] = field(default_factory=list)    # before validation
+    error: str = ""                                                   # non-empty = crashed
+
+
+@dataclass
 class ScanOutcome:
     """Structured result of one ``Coordinator.run`` — for a driver that dispatches agents and
     re-plans on the result (the copilot acting as the coordinator). Assembled entirely from data
@@ -49,6 +59,9 @@ class ScanOutcome:
     suggested_followups: List[str] = field(default_factory=list)      # evidence_router implications
     blockers: List[str] = field(default_factory=list)                 # stable codes (below)
     needs: List[str] = field(default_factory=list)                    # e.g. "auth-refresh"
+    # What each dispatched agent did, before validation. Lets a caller tell "tested and
+    # clean" apart from "never tested", "crashed" or "signal seen but not confirmed".
+    agent_runs: List["AgentRun"] = field(default_factory=list)
 
 
 @dataclass
@@ -62,6 +75,7 @@ class _OutcomeSink:
     suggested_followups: List[str] = field(default_factory=list)
     blockers: List[str] = field(default_factory=list)
     needs: List[str] = field(default_factory=list)
+    agent_runs: List[AgentRun] = field(default_factory=list)
 
 
 # ── Activity log ───────────────────────────────────────────────────────────
@@ -1422,6 +1436,7 @@ class Coordinator:
             suggested_followups=list(sink.suggested_followups),
             blockers=list(sink.blockers),
             needs=list(sink.needs),
+            agent_runs=list(sink.agent_runs),
         )
 
     @classmethod
@@ -2009,6 +2024,13 @@ class Coordinator:
                 agent, findings = await completed
                 agent_raw[agent.attack_type] = findings
                 raw_findings.extend(findings)
+                if outcome_sink is not None:
+                    outcome_sink.agent_runs.append(AgentRun(
+                        attack_type=agent.attack_type,
+                        probes=int(getattr(agent, "probe_count", 0) or 0),
+                        raw_findings=list(findings),
+                        error=str(getattr(agent, "error", "") or ""),
+                    ))
 
                 # Deterministic findings (time-based SQLi, LFI match, secrets)
                 # bypass LLM validation; all others go through the 3-stage

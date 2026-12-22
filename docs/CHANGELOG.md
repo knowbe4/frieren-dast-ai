@@ -98,6 +98,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the GraphQL abuse agent, so batching, aliases, GET queries and nesting were never tested there.
 - **the assistant could act as the previous account** — after a login change in the browser, the session
   now follows it. A value that the server already replaced is still ignored.
+- **CSRF missed in apps that send X-Requested-With** — dropping that header proves nothing by itself, and the
+  cross-site replay was skipped. The replay, which cannot carry it, now decides.
 - **an unattended run waited for a login until its time ran out** — it still asks, but goes on after two
   minutes with the captured session or with what needs no login.
 - **a login cookie was not used when the app runs on a port, or when only the browser had it** — cookies

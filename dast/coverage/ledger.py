@@ -32,6 +32,8 @@ from dast.utils.logger import get_logger
 logger = get_logger(__name__)
 
 OUTCOMES = ("reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up")
+# Only the operator can decide not to test something; agents and models cannot.
+WAIVED = "waived"
 
 _SURFACE_CAP = 200
 _RISK_AREA_CAP = 64
@@ -136,6 +138,36 @@ def record(method: str, host: str, path: str, op: str = "", risk_area: str = "",
     outcome = (outcome or "").strip()
     if outcome not in OUTCOMES:
         raise ValueError(f"invalid coverage outcome: {outcome!r}")
+    return _put(method, host, path, op, risk_area, outcome, evidence, reason)
+
+
+def waive(method: str, host: str, path: str, op: str, risk_area: str, reason: str) -> CoverageEntry:
+    """Operator decision not to test a class on a surface. The reason is required
+    and stays in the record; a later scan of the class replaces the waiver."""
+    if not _one_line(reason, _REASON_CAP):
+        raise ValueError("a waiver needs a reason")
+    if not _one_line(risk_area, _RISK_AREA_CAP) or not _host(host):
+        raise ValueError("a waiver needs a host and a risk class")
+    return _put(method, host, path, op, risk_area, WAIVED, "", reason)
+
+
+def unwaive(method: str, host: str, path: str, op: str, risk_area: str) -> bool:
+    """Undo a waiver: the row it replaced comes back, else the class is untested."""
+    key = (_host(host), _surface(method, path, op), _one_line(risk_area, _RISK_AREA_CAP))
+    with _lock:
+        row = _entries.get(key)
+        if row is None or row.outcome != WAIVED:
+            return False
+        previous = [e for e in _history.get(key, []) if e.outcome != WAIVED]
+        if previous:
+            _entries[key] = previous[-1]
+        else:
+            del _entries[key]
+        return True
+
+
+def _put(method: str, host: str, path: str, op: str, risk_area: str,
+         outcome: str, evidence: str, reason: str) -> CoverageEntry:
     surface = _surface(method, path, op)
     area = _one_line(risk_area, _RISK_AREA_CAP) or "unknown"
     entry = CoverageEntry(
@@ -212,6 +244,41 @@ def reset() -> None:
         _history.clear()
 
 
+def current_rows() -> list[CoverageEntry]:
+    with _lock:
+        return list(_entries.values())
+
+
+def export_rows() -> list[dict[str, object]]:
+    """Every current row, for the session file."""
+    with _lock:
+        return [{**e.as_dict(), "ts": e.updated_at} for _k, e in sorted(_entries.items())]
+
+
+def load_rows(rows: object) -> int:
+    """Replace the ledger with saved rows and return how many were kept.
+
+    The file may come from elsewhere: every field is normalised as on record, and a
+    row with an unknown outcome or a wrong type is dropped, not guessed."""
+    reset()
+    kept = 0
+    for row in (rows if isinstance(rows, list) else [])[:_MAX_ENTRIES]:
+        if not isinstance(row, dict):
+            continue
+        fields = {name: row.get(name) or "" for name in
+                  ("method", "host", "path", "op", "risk_area", "outcome", "evidence", "reason")}
+        if not all(isinstance(v, str) for v in fields.values()):
+            continue
+        if fields["outcome"] not in (*OUTCOMES, WAIVED) or not fields["risk_area"].strip():
+            continue
+        entry = _put(**fields)
+        ts = row.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and 0 < ts < 1e11:
+            entry.updated_at = float(ts)
+        kept += 1
+    return kept
+
+
 # ── derivation ───────────────────────────────────────────────────────────────
 
 def build_ledger(entries: list[CoverageEntry], candidate_classes: list[str] | None = None,
@@ -236,7 +303,7 @@ def build_ledger(entries: list[CoverageEntry], candidate_classes: list[str] | No
                 covered_classes.add(area)
             else:
                 gaps.append(CoverageGap("missing_evidence", e.surface, e.risk_area))
-        elif e.outcome in ("ruled_out", "not_applicable"):
+        elif e.outcome in ("ruled_out", "not_applicable", WAIVED):
             if e.reason.strip():
                 covered_classes.add(area)
             else:

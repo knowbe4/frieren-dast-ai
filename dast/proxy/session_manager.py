@@ -91,6 +91,9 @@ def save_session(
         "cookies": getattr(store, "_cookies", {}),
     }
 
+    from dast.coverage import ledger as coverage_ledger
+    data["coverage"] = coverage_ledger.export_rows()
+
     si = getattr(store, "session_intelligence", None)
     if si is not None:
         data["session_intelligence"] = _serialize_session_intelligence(si)

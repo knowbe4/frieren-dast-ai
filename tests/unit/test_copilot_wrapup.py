@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from dast.ai.copilot.session import CopilotSession
-from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, build_wrapup_user, run_wrapup
+from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, already_saved, build_wrapup_user, run_wrapup
 from tests.unit.test_copilot_session import (
     _TOOLS,
     _FakeCtx,
@@ -265,10 +265,27 @@ async def test_wrapup_sees_what_the_turn_did():
     assert "record_finding" in prompts[1] and "Recorded: " in prompts[1]
 
 
+@pytest.mark.parametrize("change,saved", [
+    ({}, True), ({"cwe": "", "title": "LDAP injection in uid"}, True), ({"parameter": ""}, True),
+    ({"parameter": "mail"}, False), ({"cwe": "CWE-79", "title": "Reflected XSS"}, False),
+    ({"url": "https://shop.test/other"}, False), ({"url": "https://x.test/people"}, False)])
+def test_flaw_that_an_agent_saved_is_not_saved_again(change, saved):
+    from dast.proxy.session_store import SessionStore
+    store = SessionStore()
+    entry = store.get_entry(store.new_entry("GET", "https://shop.test/people?uid=a", {}, None))
+    entry.findings = [{"title": "LDAP Injection in 'uid'", "attack_type": "ldap", "cwe": "CWE-90",
+                       "parameter": "uid", "confirmed": True}]
+    args = {"title": "Filter injection", "url": "https://shop.test/people?uid=*", "cwe": "90", "parameter": "uid"}
+    assert already_saved(store, {**args, **change}) is saved
+    entry.findings[0]["confirmed"] = False
+    assert already_saved(store, {**args, **change}) is False
+
+
 def test_wrapup_prompt_says_that_the_announced_finding_is_not_saved():
     text = build_wrapup_user(lambda _t: "STEPS", [], "Vulnerable. I am recording it now.")
-    assert "I am recording it now." in text and "NOTHING is saved" in text and "STEPS" in text
-    assert "NOTHING is saved" not in build_wrapup_user(lambda _t: "STEPS", [])
+    assert "I am recording it now." in text and "NOTHING you proved by hand is saved" in text and "STEPS" in text
+    assert "ARE already saved" in text
+    assert "is saved" not in build_wrapup_user(lambda _t: "STEPS", [])
 
 
 @pytest.mark.asyncio

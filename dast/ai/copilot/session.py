@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 from dast.ai import bedrock_client
 from dast.ai.copilot.context_brief import build_context_brief
 from dast.ai.copilot.prompt_blocks import guidance_blocks
-from dast.ai.copilot.wrapup import WRAPUP_BLOCKED_REASONS, run_wrapup
+from dast.ai.copilot.wrapup import WRAPUP_BLOCKED_REASONS, already_saved, run_wrapup
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.authorization import AUTHORIZED_ENGAGEMENT_DIRECTIVE, is_full_authorization
 from dast.ai.schemas import COPILOT_STEP_SCHEMA
@@ -1581,6 +1581,8 @@ class CopilotSession:
                         return {"ok": False,
                                 "error": f"out of scope: host {host} is not in "
                                          "scope/focus for this run"}
+            if already_saved(getattr(tool_ctx, "store", None), args):
+                return {"ok": False, "error": "this flaw is already saved on this endpoint"}
             self._seen_calls.add(call_key)
             return await run_tool(tool_ctx, "record_finding", args)
 

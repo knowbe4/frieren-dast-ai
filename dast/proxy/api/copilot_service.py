@@ -137,6 +137,7 @@ _ATTACK_TYPE_DIMENSION = {
     # access control / authz / token / info-disclosure
     "idor": "access_control", "bfla": "access_control", "auth": "access_control",
     "auth_bypass": "access_control",
+    "type_juggling": "access_control",
     "mfa_bypass": "access_control", "jwt": "access_control", "sensitive_data": "access_control",
     "request_smuggling": "injection",
     # cross-tenant (multi-user replay) — only applicable with >=2 named sessions

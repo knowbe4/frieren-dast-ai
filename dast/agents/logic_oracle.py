@@ -54,17 +54,18 @@ class LogicProof:
     false_response: "httpx.Response"
 
 
-def _usable(resp: Optional["httpx.Response"]) -> bool:
+def usable(resp: Optional["httpx.Response"]) -> bool:
     return resp is not None and resp.status_code < 500 and resp.status_code not in _NOT_AN_ANSWER
 
 
-def _features(resp: "httpx.Response", payload: str) -> Set[str]:
+def features(resp: "httpx.Response", payload: str) -> Set[str]:
     """What the answer says, without the echo of the payload that caused it."""
     text = f"{resp.text[:_READ_CHARS]} {resp.headers.get('location', '')}"
     for echo in {payload, html.escape(payload), html.escape(payload, quote=False),
                  quote(payload), quote(payload, safe=""), quote_plus(payload)}:
         text = text.replace(echo, " ")
-    return set(_WORD_RE.findall(text)) | {f"HTTP status {resp.status_code}"}
+    cookies = {f"cookie {line.split('=', 1)[0].strip()}" for line in resp.headers.get_list("set-cookie")}
+    return set(_WORD_RE.findall(text)) | cookies | {f"HTTP status {resp.status_code}"}
 
 
 def _witnesses(true_side: list, false_side: list, ignore: FrozenSet[str]) -> Set[Tuple[str, bool]]:
@@ -83,16 +84,16 @@ async def prove_logic(send: SendValue, probe: LogicProbe) -> Optional[LogicProof
     seen = {}
     for payload in payloads:
         resp = await send(payload)
-        if not _usable(resp):
+        if not usable(resp):
             return None
         seen[payload] = resp
         if payload == probe.false_a and not _witnesses(
-                [_features(seen[probe.true_a], probe.true_a)], [_features(resp, payload)], ignore):
+                [features(seen[probe.true_a], probe.true_a)], [features(resp, payload)], ignore):
             return None
 
     def found(answers: dict) -> Set[Tuple[str, bool]]:
-        return _witnesses([_features(answers[p], p) for p in (probe.true_a, probe.true_b)],
-                          [_features(answers[p], p) for p in (probe.false_a, probe.false_b)], ignore)
+        return _witnesses([features(answers[p], p) for p in (probe.true_a, probe.true_b)],
+                          [features(answers[p], p) for p in (probe.false_a, probe.false_b)], ignore)
 
     witnesses = found(seen)
     if not witnesses:
@@ -100,7 +101,7 @@ async def prove_logic(send: SendValue, probe: LogicProbe) -> Optional[LogicProof
     again = {}
     for payload in reversed(payloads):
         resp = await send(payload)
-        if not _usable(resp):
+        if not usable(resp):
             return None
         again[payload] = resp
     witnesses &= found(again)
@@ -186,7 +187,7 @@ class QueryLogicAgent(VulnAgent):
 
         probes = self.probes(value, broad_match_allowed(
             target.method, [p.get("name") or "" for p in target.params]))
-        if _features(broken, breaking) == _features(control, harmless):
+        if features(broken, breaking) == features(control, harmless):
             probes = probes[:2]  # the syntax error changed nothing: two tries, in case it is hidden
         for probe in probes:
             proof = await prove_logic(send, probe)

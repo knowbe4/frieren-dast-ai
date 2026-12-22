@@ -51,6 +51,7 @@ _CLASS_METRICS = {
     "bfla": "L N U H L N",
     "authz_ladder": "L N U H N N",
     "auth_bypass": "L N U H N N",
+    "type_juggling": "L N U H H N",
     "mfa_bypass": "L N U H L N",
     "jwt": "L N U H H N",
     "password_reset": "H R U H H N",

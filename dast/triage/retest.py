@@ -47,7 +47,7 @@ _UNPROVEN_LABELS = frozenset({"copilot", "imported", "unvalidated", "passive", "
 _INCONCLUSIVE_WHEN_CLEAN = frozenset({"race_condition", "request_smuggling", "llm_injection"})
 # Classes whose ``parameter`` names the injected field. For the others it names a
 # technique or the request itself ("Origin", "(request)"), so the endpoint is the unit.
-_PER_PARAMETER = frozenset({"sqli", "nosql", "ldap", "xpath", "xss", "cmdi", "ssti", "xxe", "lfi", "ssrf",
+_PER_PARAMETER = frozenset({"sqli", "nosql", "ldap", "xpath", "type_juggling", "xss", "cmdi", "ssti", "xxe", "lfi", "ssrf",
                             "open_redirect", "ws_injection"})
 _BLOCKING_OBSERVATIONS = {"waf_block": "a WAF blocked the probes",
                           "rate_limit": "the target rate-limited the probes"}

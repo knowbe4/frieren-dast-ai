@@ -119,6 +119,10 @@ Selection rules:
   xpath: select when the application reads its data from XML (XML answers, SOAP, an XML error).
   Both agents prove the flaw from the logic of the answers, so no canary signal is needed.
 
+- TYPE JUGGLING (type_juggling):
+  Select when the request carries a password, one-time code, token or signature that the server
+  checks, most of all with a JSON body or a PHP application.
+
 - BUSINESS LOGIC (business_logic):
   Select when: the response returns fields the request did NOT send (mass assignment candidates),
   the endpoint handles prices/quantities/discounts/quotas/roles/permissions/status transitions,
@@ -1164,6 +1168,11 @@ def _select_attack_types_for_params(
     # MFA/OTP verification endpoints — dedicated agent for rate-limit and bypass tests
     if _is_mfa_endpoint(target.url):
         candidate_types.add("mfa_bypass")
+
+    # A request that carries a password, code or signature: is it compared by type?
+    from dast.agents.type_juggling_agent import secret_params
+    if secret_params(target):
+        candidate_types.add("type_juggling")
 
     # Always include secrets scanning — passive, low noise
     candidate_types.add("sensitive_data")

@@ -519,9 +519,10 @@ class CopilotService:
                     continue
                 if isinstance(value, list) and key in ("_seen_calls",
                                                        "_focus_hosts", "_context_hosts",
-                                                       "_denied_hosts", "_ok_endpoints",
-                                                       "_primed_subapps"):
-                    value = set(value)
+                                                       "_denied_hosts", "_primed_subapps"):
+                    value = {tuple(item) if isinstance(item, list) else item for item in value}
+                elif key == "_ok_endpoints" and isinstance(value, dict):
+                    value = {host: set(paths) for host, paths in value.items()}
                 setattr(engine, key, value)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("snapshot: engine field skipped", field=key, error=str(exc))

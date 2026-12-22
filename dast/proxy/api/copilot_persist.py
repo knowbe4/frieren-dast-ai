@@ -65,6 +65,15 @@ def _snapshot_path(sid: str) -> Path:
     return snapshots_dir() / f"{safe}.json"
 
 
+def _plain(value):
+    """Sets, also inside dicts, as sorted lists: one of them would lose the whole file."""
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    return value
+
+
 def build_snapshot(sid: str, session: dict) -> Dict:
     """A JSON-serializable snapshot of one session dict + its engine state.
     The session dict keys state by sid (session_id is only added at render
@@ -76,9 +85,7 @@ def build_snapshot(sid: str, session: dict) -> Dict:
             value = getattr(engine, key, None)
             if value is None:
                 continue
-            if isinstance(value, set):
-                value = sorted(value)
-            engine_state[key] = value
+            engine_state[key] = _plain(value)
     autonomous = session.get("autonomous")
     auto_state: Dict = {}
     if isinstance(autonomous, dict):

@@ -96,6 +96,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   carries a password or a refresh token is not a leak. Passwords, secrets and API keys there still are.
 - **GraphQL checks stopped when introspection is off** — a server that answers `__schema: null` crashed
   the GraphQL abuse agent, so batching, aliases, GET queries and nesting were never tested there.
+- **an unattended run waited for a login until its time ran out** — it still asks, but goes on after two
+  minutes with the captured session or with what needs no login.
 - **a login cookie was not used when the app runs on a port, or when only the browser had it** — cookies
   are kept by hostname now, and one that appears only in the operator's own requests (a login made before
   the proxy was on, a cookie written by the page's script) is learned from them. Tool probes never add one.

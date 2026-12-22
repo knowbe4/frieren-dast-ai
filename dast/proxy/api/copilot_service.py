@@ -177,6 +177,8 @@ _ESCALATE_REASONS = frozenset({
 # action and still pause immediately.
 _SOFT_ESCALATE_REASONS = frozenset({"need_human", "need_value", "need_authorization",
                                     "need_authorisation"})
+# How long an autonomous run waits for somebody to provide a login before it goes on.
+_LOGIN_ANSWER_WAIT_SECONDS = 120.0
 # Soft escalations auto-nudged before a real human pause, per no-progress streak.
 _MAX_AUTO_GUIDANCE_NUDGES = 3
 
@@ -382,6 +384,18 @@ _AUTONOMOUS_SELF_PROCEED = (
     "send_request). Reserve a blocked_reason for a TRUE blocker "
     "only I can resolve: a credential/value I hold, or an out-of-scope authorization decision — "
     "never to confirm a step you can already take. Progress: {progress}. Budget: {budget}.\n\n"
+    "{leads}\n\n"
+    "{router}"
+    "{coverage}"
+)
+
+_AUTONOMOUS_NO_LOGIN = (
+    "Original objective: {objective}\n\n"
+    "You asked for a login, and nobody is answering this run. Do not wait for it. First replay ONE "
+    "captured request that succeeded, unchanged, with send_request: the session in the proxy history "
+    "is attached for you. {sessions}If it works, go on with the objective. If it does not, test what needs "
+    "no login, and say at the end what stayed untested for lack of one. "
+    "Progress: {progress}. Budget: {budget}.\n\n"
     "{leads}\n\n"
     "{router}"
     "{coverage}"
@@ -2186,11 +2200,16 @@ class CopilotService:
             except Exception as exc:
                 logger.warning("match/replace cleanup failed", error=str(exc))
 
-    async def _guidance_pause(self, sid: str, session: dict, reply, deadline: float) -> dict:
+    async def _guidance_pause(self, sid: str, session: dict, reply, deadline: float,
+                              max_wait: Optional[float] = None) -> dict:
         """Turn a ``need_human`` escalation into an operator prompt on the pause
         channel and block for an answer (answer / pause / abort). Bounded by the
-        wall-clock deadline so a forgotten escalation cannot hang forever."""
+        wall-clock deadline so a forgotten escalation cannot hang forever. With ``max_wait``
+        it waits at most that long and answers ``no_answer`` instead of aborting the run."""
         remaining = max(30.0, deadline - time.time())
+        unanswered = "abort"
+        if max_wait is not None and max_wait < remaining:
+            remaining, unanswered = max_wait, "no_answer"
         await self._broadcast_autonomous(sid, "escalation", {
             "message": reply.message,
             "blocked_reason": reply.blocked_reason,
@@ -2198,7 +2217,7 @@ class CopilotService:
         result = await self._operator_wait(
             sid, session, "guidance",
             {"message": reply.message, "blocked_reason": reply.blocked_reason},
-            remaining, {"action": "abort", "answer": ""},
+            remaining, {"action": unanswered, "answer": ""},
         )
         return result if isinstance(result, dict) else {"action": "abort", "answer": ""}
 
@@ -3172,7 +3191,31 @@ class CopilotService:
                             coverage=self._coverage_block(self._surface_coverage(effective_hosts)),
                         )
                         continue
-                    guidance = await self._guidance_pause(sid, session, reply, deadline)
+                    ask_login = blocked_reason == "auth_required" and not auto.get("login_nudged")
+                    guidance = await self._guidance_pause(
+                        sid, session, reply, deadline,
+                        max_wait=_LOGIN_ANSWER_WAIT_SECONDS if ask_login else None)
+                    if guidance.get("action") == "no_answer" and not stop_event.is_set():
+                        # Once: the session is often already captured, and what needs no
+                        # login can be tested while nobody is there to answer.
+                        auto["login_nudged"] = True
+                        logger.info("autonomous run: nobody answered the login request, going on",
+                                    session_id=sid)
+                        await self._broadcast_autonomous(sid, "auto_nudge", {
+                            "blocked_reason": blocked_reason, "nudge": 1,
+                        })
+                        saved = getattr(self._ctx.store, "get_named_sessions", list)()
+                        names = [s.name for s in saved]
+                        prompt = _AUTONOMOUS_NO_LOGIN.format(
+                            objective=auto.get("objective", ""),
+                            sessions=f"Saved sessions: {', '.join(names)}. " if names else "",
+                            progress=self._progress_label(last_progress),
+                            budget=self._budget_label(auto, cfg, deadline),
+                            leads=self._leads_label(effective_hosts),
+                            router=self._router_block(effective_hosts),
+                            coverage=self._coverage_block(self._surface_coverage(effective_hosts)),
+                        )
+                        continue
                     if stop_event.is_set() or guidance.get("action") == "abort":
                         self._finish_autonomous(session, "stopped", "aborted at escalation")
                         await self._broadcast_autonomous(sid, "finished",

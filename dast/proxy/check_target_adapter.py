@@ -103,6 +103,17 @@ _MAX_HEADER_PARAMS = 12
 _MAX_COOKIE_PARAMS = 12
 
 
+_BUTTON_NAMES = frozenset({"submit", "button", "commit"})
+
+
+def _is_submit_button(param: dict) -> bool:
+    """A form's button (``Submit=Submit``, ``btnLogin=Login``) rather than a field the
+    user fills in. Only used to order the parameters; a button is still tested."""
+    name = str(param.get("name") or "").strip().lower()
+    value = str(param.get("value") or "").strip().lower()
+    return bool(name) and (name in _BUTTON_NAMES or name == value or name.startswith("btn"))
+
+
 def _extract_header_cookie_params(entry: "ProxyEntry") -> list:
     """
     Extract header and cookie injection entrypoints from a request.
@@ -394,6 +405,8 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
     # so static-asset GETs (no query/body params) are not resurrected into scans
     # just because they carry a User-Agent — header fuzzing augments endpoints
     # that already have a real parameter surface.
+    # Agents test parameters in order and may run out of time: buttons go last.
+    params.sort(key=_is_submit_button)
     params.extend(_extract_header_cookie_params(entry))
 
     # Build service context (Layer 2) from the service graph if available

@@ -89,6 +89,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **command injection missed behind another field** — each payload now goes to every field before the next
+  payload, and a form's button is tested after the fields.
 - **SQL injection that shows only valid or invalid SQL** — some queries answer the same for a true and a
   false condition. The SQL agent now also compares a valid function call with a misspelled and an
   unbalanced one, and reports the parameter when only the valid one is accepted.

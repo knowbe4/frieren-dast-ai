@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from dast.proxy.api.http_utils import strip_recomputed_headers
 from dast.proxy.api.context import DashboardContext, prune_jobs
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -41,6 +42,8 @@ def make_router(ctx: DashboardContext) -> APIRouter:
 
         if not url:
             return JSONResponse({"error": "url is required"}, status_code=400)
+        if not scan_window.is_open():
+            return JSONResponse({"error": scan_window.closed_reason()}, status_code=409)
 
         marker_match = _re.search(r'§([^§]*)§', body_template)
         param_name    = "injection_point"
@@ -158,6 +161,10 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 for idx, payload in enumerate(payloads):
                     if job["cancel"]:
                         job["status"] = "stopped"
+                        return
+                    if not scan_window.is_open():
+                        job["status"] = "stopped"
+                        job["error"] = scan_window.closed_reason()
                         return
 
                     if marker_match:

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from dast.triage.auth_wall import looks_like_auth_wall
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -152,7 +153,16 @@ def _restrict_to_parameter(target: Any, parameter: str) -> None:
         target.params = matching
 
 
-async def retest_finding(
+async def retest_finding(entry: Any, finding: Dict[str, Any], **options: Any) -> RetestResult:
+    """Prove ``finding`` again on ``entry``'s request (options: see ``_retest``), only
+    inside the authorised testing hours. Never raises for target-side failures."""
+    try:
+        return await scan_window.run_inside(_retest(entry, finding, **options))
+    except scan_window.WindowClosedError as exc:
+        return RetestResult(CANNOT_CONFIRM, str(exc))
+
+
+async def _retest(
     entry: Any,
     finding: Dict[str, Any],
     *,

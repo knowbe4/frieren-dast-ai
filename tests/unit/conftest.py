@@ -184,6 +184,16 @@ def _reset_noise_governor():
 
 
 @pytest.fixture(autouse=True)
+def _reset_scan_window():
+    """No authorised-hours limit around every test: a window left behind would
+    stop every later probe, depending on the time of day."""
+    from dast.utils import scan_window  # noqa: PLC0415
+    scan_window.reset()
+    yield
+    scan_window.reset()
+
+
+@pytest.fixture(autouse=True)
 def _reset_coverage_ledger():
     """Empty the coverage ledger around every test — the store is process-wide
     and the coordinator writes into it during scans; without the reset one

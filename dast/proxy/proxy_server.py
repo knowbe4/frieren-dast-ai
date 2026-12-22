@@ -31,6 +31,7 @@ from dast.proxy.session_store import SessionStore
 from dast.proxy.ws_capture import register_active
 from dast.proxy.ws_relay import is_websocket_upgrade, relay_websocket
 from dast.scanners.active_checks import is_relay_blocked_ip, relay_destination_verdict
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -353,6 +354,14 @@ class ProxyServer:
     # Plain HTTP
     # ------------------------------------------------------------------
 
+    async def _refuse_outside_window(self, writer: asyncio.StreamWriter, url: str) -> None:
+        logger.warning("Request refused: outside the authorised testing window", url=url[:200])
+        body = scan_window.closed_reason().encode("utf-8", "replace")
+        writer.write(b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\n"
+                     b"x-dast-window: closed\r\nconnection: close\r\ncontent-length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+        await writer.drain()
+
     async def _handle_http(
         self,
         reader: asyncio.StreamReader,
@@ -386,6 +395,15 @@ class ProxyServer:
                 _host, _port = "", 0
             if await self._refuse_local_target(writer, _host, _port):
                 return
+
+        # Outside the authorised hours nothing Frieren itself generates leaves. This
+        # is the last net: the queue, the tools and the runs stop on their own.
+        # "replay" is one request the operator sent by hand.
+        _tag = headers.get(_SOURCE_HEADER) or (
+            "crawler" if headers.get(_CRAWLER_HEADER) is not None else "")
+        if _tag not in ("", "replay") and not scan_window.is_open():
+            await self._refuse_outside_window(writer, url)
+            return
 
         # WebSocket handshakes are relayed as a raw upgraded socket — httpx
         # cannot speak WS and would strip the Upgrade header (hop-by-hop).

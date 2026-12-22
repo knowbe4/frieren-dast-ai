@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from dast.proxy.session_store import SessionStore
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -267,6 +268,10 @@ def _validate_settings_import(data: dict) -> str | None:
             return "hidden_extensions must be a list with at most 200 entries"
         if any(not isinstance(x, str) or len(x) > 20 for x in hidden):
             return "hidden_extensions contains invalid entries"
+    try:
+        scan_window.normalise(data.get("scan_window"))
+    except ValueError as exc:
+        return f"scan_window is invalid: {exc}"
     return None
 
 
@@ -277,6 +282,8 @@ def _apply_settings_data(settings, data: dict) -> None:
         with settings._lock:
             settings._scope_rules = list(saved_rules)
         settings._save()
+    if "scan_window" in data:
+        settings.set_scan_window(data["scan_window"])
     saved_bypass = data.get("bypass_domains")
     if saved_bypass is not None:
         saved_bypass_set = set(saved_bypass)

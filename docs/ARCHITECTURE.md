@@ -846,6 +846,22 @@ dast/
   on first run if absent. No code changes and nothing organization-specific committed.
 - Users can also create/edit scope rules directly from Settings > Scope & Rules without a preset file.
 
+### Testing hours
+
+Settings > Scope & Rules > Testing hours limits automated traffic to the hours the client
+authorised (`GET`/`POST /api/settings/scan-window`, saved with the scope settings). No window
+means no limit. Outside it:
+
+- the scan queue waits; a scan cut by the closing time is stopped and queued again, so half a
+  scan is never read as "nothing found";
+- agent tools that can reach the target are refused, autonomous runs wait without spending
+  their time budget, and the crawler, content discovery and Intruder stop;
+- the proxy answers 503 to any request tagged as the scanner's own (the last net).
+
+Your own browsing and single manual replays are not limited. A window that ends before it
+starts runs past midnight and belongs to the day it opens. A saved window that cannot be read
+blocks automated traffic until it is set again.
+
 ## GraphQL Subsystem
 
 ### Query Builder / Fuzzer

@@ -73,6 +73,24 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             settings.toggle_scope_rule(index, bool(body.get("enabled", True)))
         return {"ok": True}
 
+    @router.get("/api/settings/scan-window")
+    async def get_scan_window():
+        from dast.utils import scan_window
+        window = settings.to_dict().get("scan_window", {}) if settings else {}
+        return {"window": window, **scan_window.status()}
+
+    @router.post("/api/settings/scan-window")
+    async def set_scan_window(body: dict):
+        """Authorised testing hours; an empty ``window`` removes the limit."""
+        from dast.utils import scan_window
+        if settings is None:
+            return JSONResponse({"error": "settings not available"}, status_code=503)
+        try:
+            window = settings.set_scan_window(body.get("window"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return {"ok": True, "window": window, **scan_window.status()}
+
     @router.get("/api/projects")
     async def list_projects():
         if settings is None:

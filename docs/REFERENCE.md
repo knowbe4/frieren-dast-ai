@@ -99,5 +99,5 @@ YAML file. Seed payloads live in `dast/payloads/*.yaml`. `make check` prints bot
 | GraphQL | Schema Explorer, Fuzzer |
 | Plugins | enable or disable plugins |
 | Logs | recent system events |
-| Settings | AI & Models (provider, models, scan engine, budgets, OOB); Scope & Rules (scope, bypass, match and replace, setup) |
+| Settings | AI & Models (provider, models, scan engine, budgets, OOB); Scope & Rules (scope, testing hours, bypass, match and replace, setup) |
 | Extras | Code, FedRAMP, Interactions, Decoder, JWT |

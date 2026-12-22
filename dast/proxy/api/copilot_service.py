@@ -28,6 +28,7 @@ from dast.ai.prompt_safety import wrap_untrusted
 from dast.session.account_state import AuthProbeConfig
 from dast.tools.context import AgentToolContext
 from dast.ai.copilot import prompt_blocks
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -806,7 +807,7 @@ class CopilotService:
         refreshed Set-Cookie headers. Then ``refresh_session`` propagates the fresh
         cookies into the copilot engine. Returns True if cookies were refreshed."""
         auto = session.get("autonomous")
-        if not auto:
+        if not auto or not scan_window.is_open():
             return False
         hosts = auto.get("hosts") or []
         if not hosts:
@@ -2643,6 +2644,25 @@ class CopilotService:
                     break
                 prev = remaining
 
+    async def _wait_for_window(self, sid: str, session: dict, stop_event: asyncio.Event) -> float:
+        """Hold a run while the authorised testing window is closed. Returns the
+        seconds waited; a stop request ends the wait."""
+        if scan_window.is_open():
+            return 0.0
+        started = time.time()
+        logger.info("autonomous run waiting for the testing window", session_id=sid,
+                    reason=scan_window.closed_reason())
+        await self._broadcast_autonomous(sid, "paused", {"reason": scan_window.closed_reason()})
+        opening = asyncio.ensure_future(scan_window.wait_until_open())
+        stopping = asyncio.ensure_future(stop_event.wait())
+        try:
+            await asyncio.wait({opening, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            opening.cancel()
+            stopping.cancel()
+        await self._broadcast_autonomous(sid, "resumed")
+        return time.time() - started
+
     async def _drive_autonomous(self, sid: str) -> None:
         """The cross-turn autonomy loop: self-continue turns commanding the arsenal
         until a stop condition trips. A plain reply is a checkpoint, not a stop."""
@@ -2656,6 +2676,10 @@ class CopilotService:
         on_event = self._make_counting_on_event(sid, session, auto)
         wait_for_human = self._make_autonomous_wait(sid, session)
         mode = auto.get("mode", "bounded")
+
+        # Nothing before or between turns reaches the target outside the authorised
+        # hours; the time spent waiting does not count against the run's budget.
+        deadline += await self._wait_for_window(sid, session, stop_event)
 
         # Complete mode: force an exhaustive explore of each focus host up front so
         # the UI-route frontier is seeded and has_surface is True — this closes the
@@ -2772,6 +2796,7 @@ class CopilotService:
                         deadline += time.time() - auto["paused_at"]
                         auto["paused_at"] = None
                     await self._broadcast_autonomous(sid, "resumed")
+                deadline += await self._wait_for_window(sid, session, stop_event)
 
                 if stop_event.is_set():
                     self._finish_autonomous(session, "stopped", "stopped by operator")

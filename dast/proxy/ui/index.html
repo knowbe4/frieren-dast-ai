@@ -1356,6 +1356,7 @@
              hidden below the fold (Match & Replace used to be easy to miss). -->
         <div id="settings-nav">
           <button class="settings-nav-link" onclick="settingsJump('sec-scope')">Scope</button>
+          <button class="settings-nav-link" onclick="settingsJump('sec-window')">Testing hours</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-bypass')">Bypass &amp; Extensions</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-matchreplace')">Match &amp; Replace<span id="mr-active-badge" class="settings-nav-badge" style="display:none">0</span></button>
           <button class="settings-nav-link" onclick="settingsJump('sec-setup')">Setup</button>
@@ -1410,6 +1411,23 @@
           </table>
           <div id="empty-exclude" style="font-size:11px;color:var(--txt2);padding:5px 8px">No exclusions configured</div>
         </div>
+
+        <!-- Authorised testing hours -->
+        <h3 id="sec-window" style="scroll-margin-top:8px;margin:0 0 4px">Testing hours</h3>
+        <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">
+          Outside these hours no automated traffic is sent: scans wait in the queue and runs pause. Your own browsing and manual replays still work. A window that ends before it starts runs past midnight.
+        </p>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;font-size:11px">
+          <label><input type="checkbox" id="win-enabled"> Limit hours</label>
+          <span id="win-days" style="display:flex;gap:6px"></span>
+          <label for="win-start">from</label>
+          <input id="win-start" type="time" value="22:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:11px">
+          <label for="win-end">to</label>
+          <input id="win-end" type="time" value="06:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:11px">
+          <input id="win-tz" aria-label="Timezone" placeholder="America/Sao_Paulo (blank = this machine)" style="width:240px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:11px">
+          <button class="tbtn pri" style="font-size:10px;padding:3px 10px" onclick="saveScanWindow()">Save</button>
+        </div>
+        <div id="win-status" role="status" style="font-size:11px;color:var(--txt2);margin-bottom:18px"></div>
 
         <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:14px">
 

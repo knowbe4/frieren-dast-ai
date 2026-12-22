@@ -14,6 +14,7 @@ from dast.utils.destructive_paths import destructive_segment
 from dast.proxy.scan_support import detection_method, normalise_dedup_path, update_import_stubs
 from dast.proxy.session_store import is_identity_host
 from dast.proxy.suggestions import record_param_hit
+from dast.utils import scan_window
 from dast.utils.tasks import spawn_tracked
 
 from dast.utils.logger import get_logger
@@ -130,10 +131,33 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
     variant_hunter = VariantHunter(runner._store, runner._scan_queue, qs)
     runner.variant_hunter = variant_hunter  # shared, so its limits cover every caller
 
+    _scan_keys_by_entry: dict = {}
+
     async def _attack_one(entry_id: str) -> None:
+        """Run one queued scan inside the authorised hours. A scan stopped by the
+        closing time goes back to the queue: half a scan proves nothing."""
+        # Wait here if paused — enter admission only once we're ready to run
+        await qs.wait_if_paused()
+        await scan_window.wait_until_open()
+        entry = runner._store.get_entry(entry_id)
+        only = getattr(entry, "only_attack_types", None)
+        try:
+            await scan_window.run_inside(_attack_inside_window(entry_id))
+        except scan_window.WindowClosedError as exc:
+            if entry is None or qs.is_cancelled(entry_id):
+                return
+            from dast.proxy.plugin_manager import log_event
+            _scanned_keys.discard(_scan_keys_by_entry.pop(entry_id, None))
+            entry.only_attack_types = only
+            qs.enqueue(entry_id, entry.method, entry.url, entry.host)
+            log_event("scan-worker", "warn", f"Scan stopped and queued again: {exc}",
+                      url=entry.url, source="agent")
+            await runner._scan_queue.put(entry_id)
+
+    async def _attack_inside_window(entry_id: str) -> None:
         from dast.proxy.plugin_manager import log_event
 
-        # Wait here if paused — enter admission only once we're ready to run
+        # The queue may have been paused while this scan waited for the window.
         await qs.wait_if_paused()
 
         # Check cancellation before acquiring any slot
@@ -258,6 +282,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 qs.finish(entry_id, 0, "skipped", "Duplicate — same endpoint+operation already scanned this session")
                 return
             _scanned_keys.add(scan_key)
+            _scan_keys_by_entry[entry_id] = scan_key
 
             # Host circuit breaker: if this host was already confirmed
             # unreachable this session, skip immediately instead of spending a
@@ -354,6 +379,9 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 return
             except Exception as e:
                 from dast.ai.bedrock_client import AiUnavailableError
+                if isinstance(e, scan_window.WindowClosedError):
+                    qs.finish(entry_id, 0, "cancelled", str(e))
+                    return   # _attack_one queues it again
                 if isinstance(e, AiUnavailableError):
                     logger.warning("AI unavailable — pausing scan queue", error=str(e))
                     log_event("scan-worker", "warn",

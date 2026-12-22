@@ -199,7 +199,8 @@ async function loadScanQueue() {
     const summary = document.getElementById('scan-queue-summary');
     if (summary) {
       summary.textContent =
-        `${d.pending_count} pending · ${d.running_count} running · ${d.completed_count} completed`;
+        `${d.pending_count} pending · ${d.running_count} running · ${d.completed_count} completed` +
+        (d.window && !d.window.open ? ` · waiting: ${d.window.reason}` : '');
     }
 
     // Pause button label

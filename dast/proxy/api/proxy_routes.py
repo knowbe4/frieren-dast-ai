@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from dast.proxy.api.context import DashboardContext
 from dast.proxy.history_search import search_entries
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -698,7 +699,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if not scan_queue_state:
             return {"paused": False, "pending": [], "running": [], "completed": [],
                     "pending_count": 0, "running_count": 0, "completed_count": 0}
-        return scan_queue_state.to_dict()
+        return {**scan_queue_state.to_dict(), "window": scan_window.status()}
 
     @router.post("/api/scan-queue/pause")
     async def pause_scan_queue():

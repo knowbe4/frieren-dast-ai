@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List
 
 from dast.tools.context import ToolContext
-from dast.utils import read_only
+from dast.utils import read_only, scan_window
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -65,6 +65,10 @@ async def run_tool(ctx: ToolContext, name: str, arguments: Dict[str, Any]) -> Di
     if getattr(ctx, "read_only", False) and name in read_only.BLOCKED_TOOLS:
         logger.info("read-only mode: refused tool", tool=name)
         return read_only.blocked_tool_error(name)
+    refusal = scan_window.tool_refusal(name)
+    if refusal is not None:
+        logger.info("outside the testing window: refused tool", tool=name)
+        return refusal
     schema_props = set((tool.input_schema.get("properties") or {}).keys())
     if schema_props and arguments:
         extra = set(arguments.keys()) - schema_props

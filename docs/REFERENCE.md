@@ -13,7 +13,7 @@
 Run any of them with `uv run`, and `--help` for the options. `make help` lists the make
 targets.
 
-## Agents (43)
+## Agents (44)
 
 Registered in `dast/agents/__init__.py`. Deterministic selection and, when enabled, the
 LLM planner choose which run for each endpoint.
@@ -58,6 +58,7 @@ LLM planner choose which run for each endpoint.
 | `sqli` | `sqli_agent` | error, boolean and time-based SQL injection |
 | `ssrf` | `ssrf_agent` | OOB callbacks, internal and metadata targets, redirect chains |
 | `ssti` | `ssti_agent` | template injection with engine fingerprinting |
+| `subdomain_takeover` | `subdomain_takeover_agent` | DNS aliases to a provider or domain where the name is free, never claimed |
 | `type_juggling` | `type_juggling_agent` | `true`, `0` or a list accepted in place of a password, code or signature |
 | `ws_injection` | `ws_injection_agent` | SQLi and XSS in WebSocket JSON messages |
 | `xpath` | `xpath_agent` | XPath injection, proven by query logic or a syntax error |

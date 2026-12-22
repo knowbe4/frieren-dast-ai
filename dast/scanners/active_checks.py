@@ -119,6 +119,8 @@ class CheckTarget:
     # adapter: {"param", "location", "source_url"}; probe_common keeps the
     # runtime state ("state": unknown|rotating|static, "token") in it.
     csrf_form: Optional[Dict[str, str]] = None
+    # In-scope hosts the captured response refers to (subdomain takeover checks).
+    related_hosts: Optional[List[str]] = None
 
     @property
     def path(self) -> str:

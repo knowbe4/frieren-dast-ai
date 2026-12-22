@@ -253,6 +253,9 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # A restriction to given classes is for this one scan. Left on the entry,
             # every later scan of the endpoint would silently test only those.
             entry.only_attack_types = None
+            if target:
+                from dast.agents.subdomain_takeover_agent import related_hosts
+                target.related_hosts = related_hosts(entry, runner._settings.is_in_scope)
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:

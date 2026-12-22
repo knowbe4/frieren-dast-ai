@@ -1180,6 +1180,10 @@ def _select_attack_types_for_params(
     # Always include secrets scanning — passive, low noise
     candidate_types.add("sensitive_data")
 
+    # DNS aliases that nobody holds: each host is looked at once per run, and only DNS is
+    # asked unless the alias ends at a known provider.
+    candidate_types.add("subdomain_takeover")
+
     # CORS validation (4-A) — one crafted-Origin probe per endpoint; the agent
     # returns after the first probe unless an attacker origin is reflected.
     candidate_types.add("cors")

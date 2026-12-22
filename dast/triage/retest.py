@@ -191,6 +191,8 @@ async def _retest(
     _restrict_to_parameter(base, parameter)
     base.only_attack_types = [attack_type]
     base.focus_attack_types = None
+    if attack_type == "subdomain_takeover":  # the name may be one the page refers to
+        base.related_hosts = [str(finding.get("parameter") or "")]
     proxy_url = f"http://127.0.0.1:{proxy_port}" if proxy_port else None
 
     async def _control() -> Any:

@@ -2039,7 +2039,7 @@ class CopilotService:
         auto = session["autonomous"]
         if auto.get("read_only") or auto.get("validation_only") or self._ctx.store is None:
             return
-        from dast.triage.retest import CANNOT_CONFIRM, RetestResult, record_retest
+        from dast.triage.retest import CANNOT_CONFIRM, STILL_REPRODUCIBLE, RetestResult, record_retest
         from dast.triage.verifier import AlreadyRunning, retest_and_record, unverified
 
         budget = min(_VERIFY_PER_TURN, _VERIFY_PER_RUN - auto.get("verifications_run", 0))
@@ -2071,6 +2071,9 @@ class CopilotService:
                     CANNOT_CONFIRM, f"the check could not finish: {why[:160]}").as_state(entry.id))
                 logger.warning("verifier: could not check a finding", url=entry.url, error=why)
                 continue
+            hunter = getattr(runner, "variant_hunter", None)
+            if result.verdict == STILL_REPRODUCIBLE and hunter is not None and config.get("variant_hunt"):
+                await hunter.hunt(entry, finding, getattr(self._ctx.settings, "is_in_scope", None))
             await self._broadcast_autonomous(sid, "verification_result", {
                 "title": finding.get("title", ""), "url": entry.url,
                 "verdict": result.verdict, "reasoning": result.reason[:300],

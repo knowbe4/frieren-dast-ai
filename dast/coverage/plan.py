@@ -46,7 +46,7 @@ def _state(entry: ledger.CoverageEntry | None) -> str:
     return "tested"
 
 
-def _surface_key(host: str, method: str, path: str, op: str) -> tuple[str, str, str, str]:
+def surface_key(host: str, method: str, path: str, op: str) -> tuple[str, str, str, str]:
     """One key per logical endpoint. For plain routes the operation is just the last
     path segment, which would make every id its own endpoint; it is dropped there and
     kept where it is real information (a GraphQL operation, a body action)."""
@@ -68,7 +68,7 @@ def build_plan(store: Any, is_in_scope: Callable[[str], bool] | None = None,
     # Rows are matched on the normalised path: /users/1 tested covers /users/2.
     recorded: dict[tuple[str, str, str, str], dict[str, ledger.CoverageEntry]] = {}
     for row in sorted(ledger.current_rows(), key=lambda e: e.updated_at):
-        row_key = _surface_key(row.host, row.method, row.path, row.op)
+        row_key = surface_key(row.host, row.method, row.path, row.op)
         recorded.setdefault(row_key, {})[row.risk_area] = row
     seen: set[tuple[str, str, str, str]] = set()
     surfaces: list[dict[str, Any]] = []
@@ -89,7 +89,7 @@ def build_plan(store: Any, is_in_scope: Callable[[str], bool] | None = None,
                 continue
             path = urlsplit(target.url).path or "/"
             op = _extract_operation(target)
-            key = _surface_key(entry_host, target.method, path, op)
+            key = surface_key(entry_host, target.method, path, op)
             if key in seen:
                 continue
             seen.add(key)

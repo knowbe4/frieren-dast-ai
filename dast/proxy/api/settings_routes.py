@@ -295,6 +295,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             _ac.configure_host_scan_concurrency(n)
         for flag in ("passive_enabled", "passive_ai", "active_enabled", "llm_planner",
                      "llm_validator", "discovery_llm_classify", "probe_diff",
+                     "variant_hunt",
                      "coordinator_replan"):
             if flag in body:
                 _scan_config[flag] = bool(body[flag])

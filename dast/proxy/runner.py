@@ -154,6 +154,9 @@ class ProxyRunner:
             "llm_planner": True,
             "llm_validator": True,
             "probe_diff": False,
+            # After an oracle proves a finding, scan sibling endpoints for the same
+            # class (see dast/triage/variants.py).
+            "variant_hunt": False,
             "coordinator_replan": False,
             "model_id": ai_model_id or "",
             "confidence_threshold": 0.5,

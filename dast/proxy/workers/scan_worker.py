@@ -126,6 +126,10 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             if host:
                 await _ac.release_host_scan_slot(host)
 
+    from dast.triage.variants import VariantHunter
+    variant_hunter = VariantHunter(runner._store, runner._scan_queue, qs)
+    runner.variant_hunter = variant_hunter  # shared, so its limits cover every caller
+
     async def _attack_one(entry_id: str) -> None:
         from dast.proxy.plugin_manager import log_event
 
@@ -222,6 +226,9 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # move it after the worker started.
             target = _entry_to_check_target(entry, store=runner._store,
                                             proxy_port=runner._proxy_port)
+            # A restriction to given classes is for this one scan. Left on the entry,
+            # every later scan of the endpoint would silently test only those.
+            entry.only_attack_types = None
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:
@@ -493,6 +500,18 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                               url=entry.url, source="agent")
                 logger.warning("Active scan: VULNERABLE", url=entry.url,
                                confirmed=n_confirmed, needs_review=n_held)
+                # Before finish(), so the queue never looks drained in between.
+                if runner._engine_config.get("variant_hunt", False):
+                    for f in findings:
+                        if getattr(f, "needs_review", False):
+                            continue
+                        for variant in await variant_hunter.hunt(
+                                entry, {"attack_type": f.attack_type, "parameter": f.parameter},
+                                runner._settings.is_in_scope):
+                            log_event("scan-worker", "info",
+                                      f"Checking a similar endpoint for {variant.attack_type} "
+                                      f"({variant.why}): {variant.entry.method} {variant.entry.url}",
+                                      url=variant.entry.url, source="agent")
                 qs.finish(entry_id, len(findings), "vulnerable")
             else:
                 runner._store.add_finding(entry_id, {}, "safe")

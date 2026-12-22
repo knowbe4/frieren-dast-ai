@@ -1087,10 +1087,23 @@ def _invoke_raw(
     from dast.ai import purpose_gate
     if not purpose_gate.is_enabled(purpose):
         raise purpose_gate.AiPurposeDisabledError(purpose)
+
+    from dast.ai import llm_cassette, llm_recorder
+    _request = {"system": system, "user": user, "max_tokens": max_tokens,
+                "temperature": temperature, "schema": schema, "image_b64": image_b64}
+    try:
+        replayed = llm_cassette.replay(**_request)
+    except llm_cassette.SafetyBlockReplay as exc:
+        raise AiContentBlockedError(str(exc)) from exc
+    if replayed is not None:   # no provider, no cost, no budget
+        llm_recorder.record_call(purpose=purpose, provider="replay", model=str(model_id or ""),
+                                 outcome="cache_hit", cache_hit=True,
+                                 req_excerpt=f"{system}\n·\n{user}")
+        return replayed
+
     purpose_gate.consume_call(purpose)  # Per-run LLM call budget
 
     # ── LLM-call recorder (round 3-F): one record per attempt ──
-    from dast.ai import llm_recorder
     _started_ms = time.monotonic()
     _req_excerpt = f"{system}\n·\n{user}"
     _req_bytes = len(_req_excerpt.encode("utf-8", errors="replace"))
@@ -1136,6 +1149,7 @@ def _invoke_raw(
             # and failing over would only dodge safety classifiers. Surface it.
             _record(candidate_provider, None, "safety_block",
                     error_excerpt=llm_recorder._take_safety_block())
+            llm_cassette.record(None, purpose=purpose, model=model, **_request)
             raise
         except ValueError as exc:
             # Caller/config misuse (e.g. an unsupported input shape) — failing
@@ -1161,6 +1175,7 @@ def _invoke_raw(
         if candidate_provider != provider:
             _promote_active_provider(candidate_provider)
         _record(candidate_provider, result, "ok")
+        llm_cassette.record(result, purpose=purpose, model=model, **_request)
         return result
     # Unreachable (loop either returns or raises), but keeps type-checkers happy.
     if last_exc:

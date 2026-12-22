@@ -184,6 +184,15 @@ def _reset_noise_governor():
 
 
 @pytest.fixture(autouse=True)
+def _llm_cassette_off():
+    """Never record to, or answer from, a file set in the developer's .env."""
+    from dast.ai import llm_cassette  # noqa: PLC0415
+    llm_cassette.off()
+    yield
+    llm_cassette.off()
+
+
+@pytest.fixture(autouse=True)
 def _reset_scan_window():
     """No authorised-hours limit around every test: a window left behind would
     stop every later probe, depending on the time of day."""

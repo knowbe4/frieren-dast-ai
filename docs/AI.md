@@ -128,6 +128,20 @@ price, set `llm_prices` in dollars per million tokens: `my-model=0.60/2.20, loca
 (input/output, and optionally cached input). A model with no price is counted at the highest
 list price and named in the dashboard and in `GET /api/ai/usage`, never counted as free.
 
+## Record and replay LLM calls
+
+To turn a wrong decision into a test that is free and always gives the same result:
+
+1. Run once with `LLM_RECORD_FILE=calls.jsonl`. Every call is appended to that file.
+2. Run again with `LLM_REPLAY_FILE=calls.jsonl`. Answers come from the file: no key, no
+   network, no cost.
+
+Credentials, cookies and tokens are replaced by marks before anything is written, and the
+file is readable only by you. It still holds the prompts, with what the target answered, so
+treat it like a scan report. Record ids, times and local ports may differ between the two
+runs. Any other difference in a request is an error that says where the text changed;
+`LLM_REPLAY_STRICT=false` sends such a request to the provider instead.
+
 ## Test connection
 
 Settings > AI & Models > Test connection sends one tiny request to the applied provider

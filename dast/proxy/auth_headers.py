@@ -7,6 +7,7 @@ session snapshotting, suggestion scanning, and code-validation probing.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 from dast.utils.logger import get_logger
 
@@ -108,8 +109,8 @@ def host_matches_cookie_scope(entry_host: str, host: str) -> bool:
     domain-scoped, so besides an exact / parent-child match we also treat SIBLING
     subdomains that share an immediate parent domain as a match
     (``api.foo.example.com`` <-> ``settings-api.foo.example.com``)."""
-    eh = (entry_host or "").lower()
-    h = (host or "").lower()
+    # Cookies ignore the port; proxy entries carry it.
+    eh, h = (urlparse(f"//{value or ''}").hostname or "" for value in (entry_host, host))
     if not h or not eh:
         return False
     if eh == h or eh.endswith("." + h) or h.endswith("." + eh):

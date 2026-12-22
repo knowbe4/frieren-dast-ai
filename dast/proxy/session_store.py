@@ -281,6 +281,12 @@ def is_identity_host(host: str) -> bool:
 _TRANSIENT_COOKIE_MARKERS = ("openidconnect.nonce", ".correlation.", "oauth.nonce", "oauth.state")
 
 
+def _cookie_host(host: str) -> str:
+    """The host a cookie belongs to. Cookies ignore the port, but entries are recorded with it
+    ("127.0.0.1:3000") while most lookups are by hostname."""
+    return urlparse(f"//{host}").hostname or host
+
+
 def _is_transient_login_cookie(name: str) -> bool:
     """True for a single-use OIDC/OAuth handshake cookie safe to drop post-login."""
     lowered = (name or "").lower()
@@ -515,6 +521,8 @@ class SessionStore:
             return None
 
         with self._lock:
+            if source == "proxy":  # the operator's own traffic, never a tool's probe
+                self._learn_request_cookies(host, request_headers)
             self._counter += 1
             entry_id = f"{int(time.time() * 1000)}-{self._counter}"
             browse_sid = self.active_browse_session_id
@@ -606,7 +614,7 @@ class SessionStore:
             entry.content_type = response_headers.get("content-type", "")
             entry.duration_ms = duration_ms
             self._ingest_cookies(entry.host, response_headers)
-            host_cookies = dict(self._cookies.get(entry.host, {}))
+            host_cookies = dict(self._cookies.get(_cookie_host(entry.host), {}))
 
         # Notify dashboard immediately — response is already stored
         self._notify(entry)
@@ -683,6 +691,22 @@ class SessionStore:
         # Check if any pending imported findings now have a matching real entry
         self._drain_pending_findings(entry)
 
+    def _learn_request_cookies(self, host: str, request_headers: Dict[str, str]) -> None:
+        """Add the cookies the operator's client sends that no response has set here: a login
+        made before the proxy was on, or a cookie written by the page's own script. A cookie
+        that a response set keeps its value; only one learned this way follows the client."""
+        from dast.proxy.auth_headers import parse_cookie_header
+        header = next((str(v) for k, v in request_headers.items() if k.lower() == "cookie"), "")
+        if not header:
+            return
+        host = _cookie_host(host)
+        jar = self._cookies.setdefault(host, {})
+        for name, value in parse_cookie_header(header):
+            known = jar.get(name)
+            if known is None or known.get("fromRequest"):
+                jar[name] = {"name": name, "value": value, "domain": host, "path": "/",
+                             "secure": False, "httpOnly": False, "fromRequest": True}
+
     def _ingest_cookies(self, host: str, response_headers: Dict[str, str]) -> None:
         """Parse set-cookie headers and update the per-host cookie jar."""
         # response_headers may have a single collapsed set-cookie (proxy dict)
@@ -691,6 +715,7 @@ class SessionStore:
         if not raw:
             return
         values = raw if isinstance(raw, list) else [raw]
+        host = _cookie_host(host)
         jar = self._cookies.setdefault(host, {})
         for cookie_str in values:
             sc = SimpleCookie()
@@ -762,11 +787,13 @@ class SessionStore:
 
     def get_cookies_for_host(self, host: str) -> List[dict]:
         """Return Playwright-compatible cookie dicts for the given host."""
+        host = _cookie_host(host)
         with self._lock:
             # Collect cookies from the exact host and its parent domains. A
             # subdomain's cookies are never sent to its parent (browser semantics).
             result = {}
             for h, jar in self._cookies.items():
+                h = _cookie_host(h)  # a session saved by an older version keeps the port
                 if h == host or host.endswith("." + h):
                     result.update(jar)
             # Also exact host
@@ -796,6 +823,7 @@ class SessionStore:
         single named session so a copilot run reads only its own account's cookies
         instead of the shared global jar (per-session isolation).
         """
+        host = _cookie_host(host)
         with self._lock:
             session = self.named_sessions.get(name)
             if session is None:

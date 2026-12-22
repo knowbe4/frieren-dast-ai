@@ -371,6 +371,7 @@ async function saveScanConfig() {
     }
     // Refresh the badge so an updated model/tier shows without a manual reload.
     if (r.ok && typeof loadAiStatus === 'function') loadAiStatus();
+    if (r.ok) refreshLlmBudgetStatus();  // the line under the caps still showed the old ones
   } catch(e) {
     console.error('saveScanConfig:', e);
   }

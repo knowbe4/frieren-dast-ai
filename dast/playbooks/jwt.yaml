@@ -1,0 +1,21 @@
+attack_type: jwt
+title: JSON web tokens
+use_when: Requests carry a token with three parts separated by dots.
+steps:
+- Run the jwt agent.
+- 'Read the claims: user, role, tenant, expiry, issuer.'
+- 'Change one claim and keep the old signature: it must be refused.'
+- Use an expired token and a token of another environment.
+- Check that sign-out and a password change end the token.
+proof: A changed or unsigned token gets data that belongs to the changed claim.
+not_proof:
+- The endpoint answers without any token
+- The changed claim is ignored
+tools:
+- dispatch_agents
+- token_inventory
+- send_request
+- test_unauth
+related:
+- auth_bypass
+- oauth

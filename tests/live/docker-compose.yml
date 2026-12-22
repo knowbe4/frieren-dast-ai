@@ -11,26 +11,41 @@
 #   DVWA        http://127.0.0.1:8081    ground_truth/dvwa.yaml   (visit once to build the DB)
 #   VAmPI       http://127.0.0.1:5001    ground_truth/vampi.yaml  (curl .../createdb to seed)
 #
+#   VAmPI fixed http://127.0.0.1:5002    ground_truth/vampi_fixed.yaml  (curl .../createdb to seed)
+#
+# Images are pinned by digest, so two runs measure the same target. To move to a newer one,
+# change the digest here and run the benchmark before and after.
+#
 # All bound to 127.0.0.1 so the targets are never reachable off-host.
 
 services:
   juiceshop:
-    image: bkimminich/juice-shop:latest
+    image: bkimminich/juice-shop@sha256:bf5cb00387fe6dee800d8171cd99ede78a9096d59aa88875d39ad48e9558148f
     container_name: frieren-juiceshop
     ports:
       - "127.0.0.1:3000:3000"
     restart: unless-stopped
 
   dvwa:
-    image: vulnerables/web-dvwa:latest
+    image: vulnerables/web-dvwa@sha256:dae203fe11646a86937bf04db0079adef295f426da68a92b40e3b181f337daa7
     container_name: frieren-dvwa
     ports:
       - "127.0.0.1:8081:80"
     restart: unless-stopped
 
   vampi:
-    image: erev0s/vampi:latest
+    image: &vampi erev0s/vampi@sha256:0a5a224b6e14ae7da6a6ea265178ff71286ff903aec74adee98f660bb0e4ca12
     container_name: frieren-vampi
     ports:
       - "127.0.0.1:5001:5000"
+    restart: unless-stopped
+
+  # The same API with its flaws fixed: anything confirmed here is a false positive.
+  vampi-fixed:
+    image: *vampi
+    container_name: frieren-vampi-fixed
+    environment:
+      vulnerable: "0"
+    ports:
+      - "127.0.0.1:5002:5000"
     restart: unless-stopped

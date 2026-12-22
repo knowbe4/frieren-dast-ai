@@ -5,7 +5,78 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **retest proves the finding again (`dast/triage/retest.py`)** — a retest runs the class's own agent
+  on the same request, with a control request before and after, and answers `still_reproducible`, `fixed` or
+  `cannot_confirm`. `fixed` also requires that the same agent had proven the finding before.
+- **independent check of model-reported findings (`dast/triage/verifier.py`)** — findings recorded by
+  the copilot are tested by the class's deterministic agent, which can raise their proof level.
+- **variant search (`dast/triage/variants.py`)** — after a proven finding, sibling endpoints with the
+  same shape are scanned for that class only. Off by default (`variant_hunt`).
+- **coverage plan (`dast/coverage/plan.py`, Coverage tab)** — lists endpoint and class pairs that were
+  not tested, is kept across restarts, and lets the operator waive a pair with a reason.
+- **CVSS 3.1 (`dast/report/cvss.py`)** — score and vector for proven findings, set by code from the
+  class and the proof, in reports and SARIF.
+- **dollar cap for LLM spend** — a run stops calling the provider when the estimated cost reaches the
+  limit; a model without a known price is charged at the highest known one.
+- **testing hours (`dast/utils/scan_window.py`, Settings › Scope & Rules)** — automated traffic is sent
+  only inside the authorised hours and waits outside them.
+- **LLM record and replay (`dast/ai/llm_cassette.py`)** — `LLM_RECORD_FILE` writes calls with secrets
+  removed to a 0600 file; `LLM_REPLAY_FILE` answers from it without a provider.
+- **five agents** — `ldap` (CWE-90) and `xpath` (CWE-643) prove the injection by the logic of the
+  query, `type_juggling` (CWE-1024) finds secrets compared by a loose operator, `dom_clobbering`
+  proves the gadget in a browser, and `subdomain_takeover` (CWE-350) reports DNS aliases to a name
+  that is free. It never claims the name.
+- **vulnerable JavaScript libraries (`dast/plugins/vulnerable_components.py`)** — compares library
+  versions with osv.dev. Off by default because it sends library names and versions to that service.
+- **sign-in forms (`dast/ai/sign_in.py`)** — routes such as `/login` were skipped without a word. The
+  scan now says so, and `test_sign_in` (off by default) tests the user name for query injection with
+  the captured password, and the password for loose comparison.
+- **class playbooks (`dast/playbooks/`, tool `get_playbook`)** — the copilot reads a short method for a
+  class when it needs it: what to try beyond the agent, what is proof, and what only looks like it.
+- **benchmark (`tests/live/`)** — images pinned by digest, fixed twins of the targets to measure false
+  positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
+
+### Changed
+- **last step of a copilot run (`dast/ai/copilot/wrapup.py`)** — it was always shown an empty turn, so it could
+  not know what had been proven. It now gets the real steps, its decision goes to the log, and it
+  does not save again a flaw that an agent already saved on that endpoint.
+- **copilot refusals** — a run that reported results and said "I will not send any writes" was taken for a
+  refusal and paused until the operator answered. Only the opening of a reply counts now.
+- **copilot steps without a comment (`dast/ai/copilot/session.py`)** — a step that named its tool but left
+  out the explanatory `thought` was thrown away; a finding being recorded was lost with it.
+- **copilot validation runs** — the copilot runs the automatic agent for the class first and tests by hand
+  only what that agent did not settle.
+- **recording a bypass (`dast/tools/record_finding_tools.py`)** — a proven bypass was refused when its
+  evidence also described the refused control (wrong password: 401). It is accepted when it cites two
+  captured successful responses of the same route; claims about tokens stay as strict as before.
+- **copilot autonomous runs (`dast/proxy/api/copilot_service.py`)** — healthy runs were stopped with "no
+  successful (2xx) responses" because the count read a field that does not exist.
+- **copilot sessions (`dast/proxy/api/copilot_persist.py`)** — a session that had reached an endpoint was
+  not saved, so it could not be resumed after a restart.
+- **copilot endings (`dast/ai/copilot/`)** — a run that ends saying it proved a flaw, without having
+  recorded it, gets one last step to record it, through the same checks.
+- **scan tools (`dast/tools/scan_tools.py`)** — a scan that was skipped, cancelled or failed is reported
+  to the copilot as "not tested"; it was reported as "safe".
+- **refused requests (`dast/ai/providers.py`)** — when a current Claude model declines a request, the API's
+  own fallback answers with another model. The activity log says when the planner was refused.
+- **planner (`dast/ai/coordinator.py`)** — with the LLM planner on, a check was dropped when its single
+  canary request showed nothing, so a scan could find less than without the LLM. SQL, NoSQL, LDAP, XPath
+  and command injection, file inclusion, SSRF and open redirect now always run when the endpoint fits them.
+- **copilot on local targets (`dast/utils/local_target.py`)** — `localhost` and `127.0.0.1` were always
+  taken for a stand-in address, so the copilot could not test an application on the same machine and a
+  finding there was saved on the wrong route. An address seen in the captured traffic is now real.
+- **direct Claude API with current models (`dast/ai/providers.py`)** — newer models reject `temperature`
+  and a forced tool, so every structured call failed. The request is now adapted to the model, with room
+  for its thinking, and a refusal is reported as a safety block.
+- **proof level is capped by who produced the evidence (`dast/report/poc.py`)** — text written by a
+  model no longer counts as proof of impact, so reports may show fewer findings as validated.
+
 ### Security
+- **proxy: CA key and saved sessions are owner-only** — written as 0600, and older files are corrected
+  when opened.
+- **hidden text and control tokens in target content** — invisible Unicode and chat-template tokens are
+  neutralised in what the model reads; the stored evidence is unchanged.
 - **proxy: internal headers are honoured only with proof (`dast/proxy/internal_auth.py`,
   `proxy_server.py`)** — a request carrying `x-dast-source` or `x-dast-crawler` skipped intercept
   and match & replace and was labelled by its tag, and page JavaScript on a target could set those
@@ -18,6 +89,38 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **SQL injection that shows only valid or invalid SQL** — some queries answer the same for a true and a
+  false condition. The SQL agent now also compares a valid function call with a misspelled and an
+  unbalanced one, and reports the parameter when only the valid one is accepted.
+- **a login's own token was reported as an exposed credential** — a token in the answer to a request that
+  carries a password or a refresh token is not a leak. Passwords, secrets and API keys there still are.
+- **GraphQL checks stopped when introspection is off** — a server that answers `__schema: null` crashed
+  the GraphQL abuse agent, so batching, aliases, GET queries and nesting were never tested there.
+- **the assistant could act as the previous account** — after a login change in the browser, the session
+  now follows it. A value that the server already replaced is still ignored.
+- **CSRF missed in APIs that accept JSON by the Accept header** — the forged request now sends the Accept that a
+  cross-site page can set.
+- **the assistant asked for a second login that was already saved** — it only saw login profiles. Saved sessions
+  are now listed too, by name and role.
+- **CSRF missed in apps that send X-Requested-With** — dropping that header proves nothing by itself, and the
+  cross-site replay was skipped. The replay, which cannot carry it, now decides.
+- **false NoSQL injection when a server repeats the rejected value** — an error that only echoes `$where` back
+  is no longer a database error.
+- **false "Plaintext Credential" for share links** — a field named only `token` counts from 16 characters on.
+- **a hidden GraphQL schema looked like an empty one** — `graphql_introspect` now says that it is disabled and
+  returns the captured operations to replay.
+- **an unattended run waited for a login until its time ran out** — it still asks, but goes on after two
+  minutes with the captured session or with what needs no login.
+- **a login cookie was not used when the app runs on a port, or when only the browser had it** — cookies
+  are kept by hostname now, and one that appears only in the operator's own requests (a login made before
+  the proxy was on, a cookie written by the page's script) is learned from them. Tool probes never add one.
+- **a login token was not used when the app runs on a port** — the token was stored under
+  `127.0.0.1:3000` and looked up under `127.0.0.1`, so requests went out without it. It is stored by
+  hostname now, and `idor_probe` and `authz_differential_probe` send it too, only to its own host.
+- **numeric parameters with the value 0 or 1 (`dast/ai/coordinator.py`)** — `?id=1` was read as an
+  on/off switch, so a request with that parameter alone was not tested for SQL injection or IDOR.
+- **coverage: one host could overwrite another (`dast/coverage/ledger.py`)** — the key ignored the host.
+  A test blocked by sign-in now stays open instead of counting as not applicable.
 - **session import rejected files Frieren itself exported (`dast/proxy/dashboard_server.py`,
   `session_routes.py`)** — 1.0.0 checks every imported entry, but against fixed lists of methods and
   sources that lacked values Frieren records (`source: "discovery"`, `param-mining`, `probe-diff`,

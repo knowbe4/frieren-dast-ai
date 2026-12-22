@@ -1,0 +1,20 @@
+attack_type: bfla
+title: Actions reserved to another role
+use_when: There are roles, and the interface hides functions from some of them.
+steps:
+- List the requests that only the privileged account makes.
+- Repeat reads with the low-privilege session.
+- For changes, use objects made for the test and check the effect with the privileged account.
+- 'Change the method on allowed paths: GET to PUT, POST or DELETE.'
+proof: The low-privilege session gets privileged data, or its change is visible to the privileged account.
+not_proof:
+- A 200 with no effect
+- A button that is hidden but whose request is refused
+tools:
+- authz_differential_probe
+- run_multiuser_idor
+- get_history
+- send_request
+related:
+- idor
+- auth_bypass

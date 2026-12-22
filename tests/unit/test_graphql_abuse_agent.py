@@ -157,3 +157,21 @@ def test_registered_and_dispatch_sibling():
     assert "graphql_abuse" in Coordinator._registry
     # the IDOR sibling must still exist — the two agents OWN complementary halves
     assert "graphql_idor" in Coordinator._registry
+
+
+@pytest.mark.asyncio
+async def test_null_schema_does_not_stop_the_other_checks(monkeypatch):
+    # gqlgen with introspection off answers __schema: null; the agent used to crash there
+    # and skip batching, aliases, GET queries and nesting.
+    def responder(body, url, method, n):
+        if "__schema" in body:
+            return _resp({"errors": [{"message": "introspection disabled"}], "data": {"__schema": None}})
+        return _default_responder(body, url, method, n)
+
+    _install(monkeypatch, responder)
+    agent = Coordinator._registry["graphql_abuse"]
+    agent = agent() if isinstance(agent, type) else agent
+    findings = await agent.run(_target(), MagicMock())
+    titles = " ".join(f.title.lower() for f in findings)
+    assert "introspection" not in titles
+    assert "batch" in titles and "alias" in titles

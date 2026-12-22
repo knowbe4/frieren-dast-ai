@@ -27,12 +27,13 @@ from dast.scanners.active_checks import CheckTarget
 
 
 def _target(url="https://example.com/api", method="GET", params=None, body=None):
+    # An on/off parameter: no built-in injection check starts beside the test's own agents.
     return CheckTarget(
         method=method,
         url=url,
         headers={"content-type": "application/json"},
         body=body,
-        params=params or [{"name": "id", "location": "query", "value": "1"}],
+        params=params or [{"name": "active", "location": "query", "value": "1"}],
     )
 
 
@@ -190,6 +191,46 @@ async def test_run_streams_fast_agent_finding_while_slow_agent_blocks():
 
     assert len(result) == 1
     assert result[0].title == "Reflected XSS"
+
+
+def _fake_agent(kind, events, work):
+    class _Agent(VulnAgent):
+        name = kind
+        attack_type = kind
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            self.probe_count = 1
+            events.append(f"{kind} start")
+            await asyncio.sleep(work)
+            events.append(f"{kind} end")
+            return []
+    return _Agent
+
+
+async def _run_agents(target, budget_seconds, **work):
+    events = []
+    with _Registry():
+        for kind, seconds in work.items():
+            Coordinator.register(_fake_agent(kind, events, seconds))
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(list(work), "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), budget_seconds=budget_seconds)
+    return events
+
+
+@pytest.mark.asyncio
+async def test_agents_with_many_requests_wait_for_the_short_ones_only():
+    events = await _run_agents(_target(), 5, xpath=0, ldap=0, sqli=0.3, cors=0.05)
+    assert events.index("cors end") < min(events.index("xpath start"), events.index("ldap start"))
+    assert events.index("ldap end") < events.index("sqli end")
+    assert await _run_agents(_target(), 5, xpath=0) == ["xpath start", "xpath end"]
+
+
+@pytest.mark.asyncio
+async def test_agent_cut_off_before_its_first_request_is_not_reported_as_tested():
+    target = _target()
+    assert await _run_agents(target, 0.5, xpath=0, cors=10) == ["cors start"]
+    assert target.attempted_attack_types == ["cors"]
 
 
 # ── early aborts ─────────────────────────────────────────────────────────
@@ -538,6 +579,25 @@ async def test_run_forces_csrf_agent_when_planner_drops_it_on_post():
     assert ran["csrf"] is True
     assert len(_activity_log) == 1
     assert "csrf" in _activity_log[0]["agents_selected"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only,value,expected", [
+    (None, "abc", {"xss", "nosql", "sqli"}), (["xss"], "abc", {"xss"}),
+    (None, "https://shop.test/a", {"xss", "nosql", "open_redirect"})])
+async def test_planner_does_not_drop_what_a_canary_cannot_rule_out(only, value, expected):
+    name = "id" if value == "abc" else "redirect"
+    target = _target(method="PATCH", body=f'{{"{name}": "{value}"}}',
+                     params=[{"name": name, "location": "body", "value": value}])
+    target.only_attack_types = only
+    events = []
+    with _Registry():
+        for kind in ("xss", "nosql", "sqli", "ssti", "open_redirect"):
+            Coordinator.register(_fake_agent(kind, events, 0))
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["xss"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), budget_seconds=5)
+    assert {e.split()[0] for e in events} == expected
 
 
 @pytest.mark.asyncio
@@ -1010,3 +1070,13 @@ async def test_agent_flagged_review_finding_survives_judge_rejection(monkeypatch
     assert len(result) == 1
     assert result[0] is finding
     assert result[0].needs_review is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_planner_says_when_the_model_refused(blocked):
+    from dast.ai.bedrock_client import AiContentBlockedError
+    error = AiContentBlockedError("refused") if blocked else RuntimeError("down")
+    with patch("dast.ai.bedrock_client.invoke_json", side_effect=error):
+        _, reason, _ = await Coordinator._plan(_target(), model_id="m", candidate_types=["sqli"])
+    assert ("refused this request" in reason) is blocked

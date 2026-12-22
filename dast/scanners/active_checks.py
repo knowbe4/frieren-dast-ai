@@ -36,6 +36,7 @@ import httpx
 
 from dast.proxy.internal_auth import with_proxy_auth as _with_proxy_auth
 from dast.scanners import noise_governor
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -118,6 +119,11 @@ class CheckTarget:
     # adapter: {"param", "location", "source_url"}; probe_common keeps the
     # runtime state ("state": unknown|rotating|static, "token") in it.
     csrf_form: Optional[Dict[str, str]] = None
+    # In-scope hosts the captured response refers to (subdomain takeover checks).
+    related_hosts: Optional[List[str]] = None
+    # Test the application's own sign-in form (see dast/ai/sign_in.py); part = one of its scans.
+    test_sign_in: bool = False
+    sign_in_part: bool = False
 
     @property
     def path(self) -> str:
@@ -1056,6 +1062,11 @@ async def _send(
         logger.warning("Blocked self-targeting probe", url=url)
         return None
 
+    # Outside the authorised hours nothing is sent; whoever is running the scan
+    # stops it and discards the result (scan_window.run_inside).
+    if not scan_window.is_open():
+        return None
+
     # Circuit breaker: once a host is confirmed unreachable, stop probing it —
     # every further request would just fail and flood the history.
     if is_host_dead(hostname):
@@ -1860,6 +1871,9 @@ async def run_active_checks(
     import dast.agents  # noqa: F401 — triggers all Coordinator.register() calls
     from dast.scanners.oob_backend import open_collaborator
     from dast.ai.coordinator import Coordinator, ScanOutcome
+
+    if not scan_window.is_open():
+        raise scan_window.WindowClosedError()
 
     # Skip the entire pipeline (canary probes, LLM planner, agents) if this host
     # was already confirmed unreachable — no point spending a scan slot or LLM

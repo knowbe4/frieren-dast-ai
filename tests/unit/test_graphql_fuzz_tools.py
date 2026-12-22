@@ -161,3 +161,20 @@ def test_auto_test_graphql_noop_in_read_only(monkeypatch):
     session = {"autonomous": {"read_only": True, "stop_event": asyncio.Event()}}
     asyncio.run(service._auto_test_graphql(session, ctx=None, hosts={"api.example.com"}))
     assert calls == []  # active GraphQL traffic is blocked in read-only
+
+
+async def test_hidden_schema_answers_with_the_captured_operations(monkeypatch):
+    import httpx
+
+    url = "https://api.example.com/graphql"
+    store = _Store([_gql_entry(url, "mutation share($id:ID!){share(albumId:$id){token}}", {"id": "2"}, "share")])
+    hidden = {"errors": [{"message": "introspection disabled"}], "data": {"__schema": None}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=hidden))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client(transport=transport))
+    ctx = ToolContext(store=store)
+    monkeypatch.setattr(ctx, "is_in_scope", lambda _url: True, raising=False)
+    out = await run_tool(ctx, "graphql_introspect", {"url": url})
+    assert out["ok"] is False and "disabled" in out["error"]
+    assert [(op["operation"], op["variables"]) for op in out["captured_operations"]] == [("share", ["id"])]
+    assert url not in store.graphql_schemas

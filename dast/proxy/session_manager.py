@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from dast.utils.logger import get_logger
+from dast.utils.private_files import ensure_private_dir, tighten, write_private
 
 logger = get_logger(__name__)
 
@@ -24,7 +25,7 @@ _SESSIONS_DIR = Path.home() / ".dast-ai" / "sessions"
 
 
 def _sessions_dir() -> Path:
-    _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(_SESSIONS_DIR)  # cookies, auth headers and captured bodies
     return _SESSIONS_DIR
 
 
@@ -90,6 +91,9 @@ def save_session(
         "cookies": getattr(store, "_cookies", {}),
     }
 
+    from dast.coverage import ledger as coverage_ledger
+    data["coverage"] = coverage_ledger.export_rows()
+
     si = getattr(store, "session_intelligence", None)
     if si is not None:
         data["session_intelligence"] = _serialize_session_intelligence(si)
@@ -139,7 +143,7 @@ def save_session(
         except Exception as exc:
             logger.debug("failed to serialize event log for session save", error=str(exc))
 
-    path.write_text(json.dumps(data, indent=2, default=str))
+    write_private(path, json.dumps(data, indent=2, default=str))
     return _meta(data, path)
 
 
@@ -147,6 +151,7 @@ def list_sessions() -> list[dict]:
     """Return metadata for all saved sessions, newest first."""
     result = []
     for f in _sessions_dir().glob("*.json"):
+        tighten(f)  # files saved by an older version used the umask default
         try:
             raw = json.loads(f.read_text())
             result.append(_meta(raw))

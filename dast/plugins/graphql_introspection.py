@@ -295,7 +295,7 @@ async def _introspect(
             return error
 
         data = resp.json()
-        if "errors" in data and not data.get("data"):
+        if "errors" in data and not (data.get("data") or {}).get("__schema"):
             server_message = ""
             errors_list = data.get("errors") or []
             if errors_list and isinstance(errors_list[0], dict):

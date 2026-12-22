@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Optional
 
 from dast.proxy.suggestions import classify_discovery_hit_with_llm, record_discovery_hit
 
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ async def run_crawl_worker(runner: "ProxyRunner", crawl_queue: asyncio.Queue) ->
             if exhaustive:
                 from dast.proxy.spa_explorer import SpaExplorer
                 explorer = SpaExplorer(runner._store, log_cb, stop_event, proxy_port=runner._proxy_port)
-                await explorer.run(
+                await scan_window.run_inside(explorer.run(
                     target_url=target_url,
                     read_only=bool(job.get("read_only", False)),
                     submit_forms=bool(job.get("submit_forms", False)),
@@ -54,10 +55,10 @@ async def run_crawl_worker(runner: "ProxyRunner", crawl_queue: asyncio.Queue) ->
                     vision=bool(job.get("vision", False)),
                     bypass_auth=bool(job.get("bypass_auth", False)),
                     session_name=job.get("session_name"),
-                )
+                ))
             else:
                 crawler = SpaCrawler(runner._store, log_cb, stop_event, proxy_port=runner._proxy_port)
-                await crawler.run(
+                await scan_window.run_inside(crawler.run(
                     target_url=target_url,
                     auth_cookies=job.get("cookies"),
                     max_clicks=job.get("max_clicks", 200),
@@ -65,7 +66,7 @@ async def run_crawl_worker(runner: "ProxyRunner", crawl_queue: asyncio.Queue) ->
                     extra_seeds=job.get("extra_seeds"),
                     read_only=bool(job.get("read_only", False)),
                     session_name=job.get("session_name"),
-                )
+                ))
             log_event("crawler", "info", "Explore finished" if exhaustive else "Crawl finished",
                       url=target_url, source="crawler")
         except Exception as e:
@@ -112,7 +113,7 @@ async def run_discovery_worker(runner: "ProxyRunner", discovery_queue: asyncio.Q
                   url=base_url, source="crawler")
 
         try:
-            hits = await run_content_discovery(
+            hits = await scan_window.run_inside(run_content_discovery(
                 base_url=base_url,
                 headers=headers,
                 settings=runner._settings,
@@ -122,7 +123,7 @@ async def run_discovery_worker(runner: "ProxyRunner", discovery_queue: asyncio.Q
                 include_files=job.get("files", True),
                 include_graphql=job.get("graphql", True),
                 should_cancel=lambda: cancel["stop"],
-            )
+            ))
         except Exception as e:
             logger.error("Content discovery failed", url=base_url, error=str(e))
             log_event("content-discovery", "error", f"Content discovery error: {e}",

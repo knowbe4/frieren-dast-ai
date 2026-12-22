@@ -304,6 +304,12 @@ class Settings(BaseSettings):
     noise_profile: str = "off"          # off | quiet | balanced | aggressive
     noise_user_agent: str = ""          # probe UA override (empty = keep as-is)
 
+    # Record LLM calls to a file, or answer from one without a network
+    # (dast/ai/llm_cassette.py). Set at most one.
+    llm_record_file: str = ""
+    llm_replay_file: str = ""
+    llm_replay_strict: bool = True
+
     # Attack engine
     max_attack_iterations: int = 3
     confidence_threshold: float = 0.7

@@ -262,3 +262,16 @@ async def test_large_identical_page_is_not_possible_query_manipulation():
         findings = await NosqlAgent().run(target, MagicMock())
 
     assert findings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,found", [
+    ('{"errors":[{"message":"cannot parse {\\"$where\\": 1} as String"}]}', False),
+    ("MongoError: $where is not allowed in this context", True),
+])
+async def test_payload_repeated_in_an_error_is_not_a_database_error(error, found):
+    async def fake_send(client, method, url, headers, body, payload=None):
+        return _resp(400, error) if body and "$where" in body else _resp(200, '{"data": []}')
+
+    with patch("dast.agents.nosql_agent._send", side_effect=fake_send):
+        assert bool(await NosqlAgent().run(_target(), MagicMock())) is found

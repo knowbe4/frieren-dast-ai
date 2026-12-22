@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from dast.proxy.internal_auth import with_proxy_auth
+from dast.session.auth_provider import session_token_headers
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -116,10 +117,12 @@ async def _idor_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
 
     host = urlparse(write_url).hostname or ""
     cookie = _cookie_header(ctx, host)
+    token_headers = await session_token_headers(ctx, write_url, write_method)
     source_label = getattr(ctx, "source_label", None)
 
-    def _headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        h: Dict[str, str] = {}
+    def _headers(url: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        # The token goes only to the host it was captured for.
+        h: Dict[str, str] = dict(token_headers) if (urlparse(url).hostname or "") == host else {}
         if cookie:
             h["cookie"] = cookie
         if source_label:
@@ -137,14 +140,14 @@ async def _idor_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
         ) as client:
             # (a) foreign-write
             w = await client.request(write_method, write_url,
-                                     headers=_headers({"content-type": content_type}),
+                                     headers=_headers(write_url, {"content-type": content_type}),
                                      content=write_body.encode("utf-8"))
             steps.append({"label": "foreign-write", "method": write_method, "url": write_url,
                           "status": w.status_code,
                           "note": "stored data under an id not owned by the session"})
 
             # (b) foreign-read — exact value match
-            r = await client.request("GET", read_url, headers=_headers())
+            r = await client.request("GET", read_url, headers=_headers(read_url))
             read_text = r.text
             marker_in_read = marker in read_text
             steps.append({"label": "foreign-read", "method": "GET", "url": read_url,
@@ -155,7 +158,7 @@ async def _idor_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
             # (c) control — never-written id should error
             control_ok_for_safety = True  # True = control behaves as expected (errors)
             if control_url:
-                c = await client.request("GET", control_url, headers=_headers())
+                c = await client.request("GET", control_url, headers=_headers(control_url))
                 marker_in_control = marker in c.text
                 control_ok_for_safety = not (_is_2xx(c.status_code) and marker_in_control)
                 steps.append({"label": "control", "method": "GET", "url": control_url,
@@ -166,11 +169,11 @@ async def _idor_probe(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
 
             # (d/e) delete then confirm destruction (also cleans up our test write)
             if delete_url:
-                d = await client.request("DELETE", delete_url, headers=_headers())
+                d = await client.request("DELETE", delete_url, headers=_headers(delete_url))
                 steps.append({"label": "delete", "method": "DELETE", "url": delete_url,
                               "status": d.status_code, "note": "foreign delete accepted"
                               if _is_2xx(d.status_code) else "foreign delete rejected"})
-                r2 = await client.request("GET", read_url, headers=_headers())
+                r2 = await client.request("GET", read_url, headers=_headers(read_url))
                 steps.append({"label": "post-delete read", "method": "GET", "url": read_url,
                               "status": r2.status_code,
                               "note": "destruction confirmed; test data cleaned up"

@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 from dast.ai import bedrock_client
 from dast.ai.copilot.context_brief import build_context_brief
 from dast.ai.copilot.prompt_blocks import guidance_blocks
-from dast.ai.copilot.wrapup import WRAPUP_BLOCKED_REASONS, run_wrapup
+from dast.ai.copilot.wrapup import WRAPUP_BLOCKED_REASONS, already_saved, run_wrapup
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.authorization import AUTHORIZED_ENGAGEMENT_DIRECTIVE, is_full_authorization
 from dast.ai.schemas import COPILOT_STEP_SCHEMA
@@ -35,6 +35,7 @@ from dast.session.auth_provider import (
     rec_is_fresh,
     select_bearer,
 )
+from dast.utils.local_target import is_captured_local_target
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -523,6 +524,8 @@ Operational notes:
   request from get_history or send_request), then issue the MODIFIED request (swapped id,
   added field, removed auth), and COMPARE the two. Report the specific difference as
   evidence — do not just say "it returned 200".
+- Before you test a class by hand, read its get_playbook entry once: what the agent does not
+  cover, what counts as proof, and what only looks like it.
 - Stored-object IDOR/BOLA: prefer the idor_probe tool over issuing the
   write/read/control/delete chain by hand — one call proves the differential and
   records the finding. Only ever target an object id you created yourself.
@@ -652,15 +655,18 @@ _PLACEHOLDER_FINDING_HOSTS = frozenset({
 })
 
 
-def _is_placeholder_url(url: str) -> bool:
-    """True when a finding URL is missing or carries a stand-in host (so it should be defaulted)."""
+def _is_placeholder_url(url: str, store: Any = None) -> bool:
+    """True when a finding URL is missing or carries a stand-in host (so it should be defaulted).
+    With ``store``, an application on this machine that was captured is a real host."""
     u = (url or "").strip()
     if not u:
         return True
     host = (urlparse(u).hostname or "").lower().strip("<>")
     if not host:
         return True
-    return host in _PLACEHOLDER_FINDING_HOSTS or host.startswith("unknown")
+    if host in _PLACEHOLDER_FINDING_HOSTS or host.startswith("unknown"):
+        return not is_captured_local_target(store, u)
+    return False
 
 
 def _cookie_in_host_scope(cookie: Dict[str, Any], host: str) -> bool:
@@ -754,7 +760,7 @@ _TOOL_PHASES: Dict[str, set] = {
              "list_login_profiles", "list_login_sessions", "save_login_session",
              "prime_session", "get_bearer_token", "get_app_token", "token_inventory",
              "get_transport_capability", "record_transport_capability"},
-    "scan": {"run_scan", "scan_surface", "dispatch_agents", "sqli_probe", "xss_probe",
+    "scan": {"get_playbook", "run_scan", "scan_surface", "dispatch_agents", "sqli_probe", "xss_probe",
              "idor_probe", "run_multiuser_idor", "authz_differential_probe",
              "prototype_pollution_probe", "web_cache_deception_probe", "race_condition_probe",
              "graphql_introspect", "graphql_type_info", "graphql_find_sensitive",
@@ -763,7 +769,7 @@ _TOOL_PHASES: Dict[str, set] = {
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
                  "match_replace", "browser_fill", "browser_click", "browser_fetch",
                  "browser_wait_for", "attack_finding", "invent_chain", "validate_chain",
-                 "get_findings", "url_encode", "url_decode", "base64_encode",
+                 "get_findings", "get_playbook", "url_encode", "url_decode", "base64_encode",
                  "base64_decode", "html_encode", "html_decode"},
     "report": {"record_finding", "record_coverage", "triage_report",
                "record_app_knowledge", "get_findings", "test_unauth"},
@@ -1000,6 +1006,12 @@ async def _llm_step(system: str, user: str,
         # Content-based refusal — re-raise so the turn loop can surface a distinct
         # message instead of counting it as a generic decision-model failure.
         raise
+    except bedrock_client.MissingFieldsError as exc:
+        # `thought` only explains the step: a call or a message without it is still usable.
+        if exc.missing == ["thought"] and (exc.answer.get("tool_name") or exc.answer.get("message")):
+            return {"thought": "", **exc.answer}
+        logger.warning("Copilot: step LLM call failed", error=str(exc))
+        return None
     except Exception as exc:
         logger.warning("Copilot: step LLM call failed", error=str(exc))
         return None
@@ -1196,8 +1208,10 @@ class CopilotSession:
         record = collect_host_bearer(store, host, exclude_source="copilot")
         if record:
             # Key by the actual matched entry host (a request to a family host like
-            # "app.example" can match an entry on "api.app.example").
-            self._bearer_tokens[record.get("matched_host") or host] = record
+            # "app.example" can match an entry on "api.app.example"), without the port:
+            # entries carry it ("127.0.0.1:3000") and every lookup is by hostname.
+            matched = urlparse(f"//{record.get('matched_host') or host}").hostname
+            self._bearer_tokens[matched or host] = record
 
     @staticmethod
     def _rec_is_fresh(rec: Optional[Dict[str, Any]]) -> bool:
@@ -1552,7 +1566,7 @@ class CopilotSession:
             outright, since the operator pause makes no sense in a salvage pass
             that must finish before the forced ending lands."""
             url = str(args.get("url", "")).strip()
-            if url and _is_placeholder_url(url):
+            if url and _is_placeholder_url(url, getattr(tool_ctx, "store", None)):
                 backfill = _last_in_scope_url(tool_ctx, self._focus_hosts)
                 if backfill:
                     args["url"] = backfill
@@ -1569,17 +1583,19 @@ class CopilotSession:
                         return {"ok": False,
                                 "error": f"out of scope: host {host} is not in "
                                          "scope/focus for this run"}
+            if already_saved(getattr(tool_ctx, "store", None), args):
+                return {"ok": False, "error": "this flaw is already saved on this endpoint"}
             self._seen_calls.add(call_key)
             return await run_tool(tool_ctx, "record_finding", args)
 
-        async def _finalize_forced(message: str, blocked_reason: str) -> CopilotReply:
+        async def _finalize_forced(message: str, blocked_reason: str, salvage: bool = False) -> CopilotReply:
             """Finalize a SUPERVISOR-forced ending — watchdog kill, failure
             breaker, or the tool-call ceiling. Before the ending lands, one
             bounded wrap-up pass (``dast/ai/copilot/wrapup.py``) lets the model
             record any finding it proved but never committed, so the kill cannot
             discard proven work. The pass is fail-open: any error leaves the
             reply exactly as it would have been without it."""
-            if blocked_reason in WRAPUP_BLOCKED_REASONS:
+            if salvage or blocked_reason in WRAPUP_BLOCKED_REASONS:
                 note = await run_wrapup(
                     llm_step=_llm_step,
                     model=bedrock_client.get_fast_model()
@@ -1589,6 +1605,7 @@ class CopilotSession:
                     transcript=turn_transcript,
                     on_event=on_event,
                     base_step=len(turn_transcript) + 1,
+                    conclusion=message if salvage else "",
                 )
                 if note:
                     message = message + note
@@ -1848,6 +1865,11 @@ class CopilotSession:
                         else:
                             message = "(the copilot produced an empty reply)"
                     blocked_reason = str(decision.get("blocked_reason", "") or "").strip()
+                    # The run ends here, and models announce a finding ("recording it now")
+                    # without the call that saves it.
+                    tools_used = {entry.get("tool_name") for entry in turn_transcript}
+                    if blocked_reason == "complete" and tools_used and "record_finding" not in tools_used:
+                        return await _finalize_forced(message, blocked_reason, salvage=True)
                     reply = _finalize(message, blocked_reason)
                     await on_event({"type": "reply", "message": reply.message,
                                     "blocked_reason": reply.blocked_reason})
@@ -1879,7 +1901,8 @@ class CopilotSession:
                     # request so the pre-dispatch scope gate sees a real target (instead of pausing
                     # "out of scope") and the finding is attributed to the right host.
                     if (tool_name == "record_finding"
-                            and _is_placeholder_url(str(tool_args.get("url", "")))):
+                            and _is_placeholder_url(str(tool_args.get("url", "")),
+                                                    getattr(tool_ctx, "store", None))):
                         backfill = _last_in_scope_url(tool_ctx, self._focus_hosts)
                         if backfill:
                             tool_args["url"] = backfill
@@ -2583,7 +2606,7 @@ class CopilotSession:
                 except Exception:
                     candidates = []
         for candidate in candidates:
-            if _is_placeholder_url(candidate):
+            if _is_placeholder_url(candidate, getattr(tool_ctx, "store", None)):
                 return (
                     "Your tool call's URL was a truncation placeholder "
                     f"({candidate!r}) — your arguments were cut off before the real URL was "

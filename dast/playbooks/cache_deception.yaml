@@ -1,0 +1,18 @@
+attack_type: cache_deception
+title: Web cache deception
+use_when: A cache sits in front of private pages.
+steps:
+- 'Find how the cache shows itself: Age, X-Cache, or a faster equal answer.'
+- Run web_cache_deception_probe on a private page.
+- 'Add a static ending: `/account/x.css`, `/account;x.js`, `/account%2fx.css`.'
+- Ask for the same address without a session.
+proof: The private data of the first request in the answer to a request without a session.
+not_proof:
+- A cached page without private data
+- A cache that also uses the cookie as key
+tools:
+- web_cache_deception_probe
+- send_request
+- test_unauth
+related:
+- cache_poisoning

@@ -1,0 +1,19 @@
+attack_type: xpath
+title: XPath injection
+use_when: 'The application reads its data from XML: XML answers, SOAP, configuration or catalogue files.'
+steps:
+- Run the xpath agent on the endpoint.
+- 'Test values inside functions: close with `'')` as well as with a quote.'
+- Compare `' or count(/*)=1 or '1'='2` with the same text and `=2`.
+- Repeat with `not(…)` around both.
+proof: The answers follow the truth of the four conditions. `count(/*)` is not SQL, so a database cannot
+  do it.
+not_proof:
+- 'An XML parser error for a malformed document: that is not a query'
+tools:
+- dispatch_agents
+- send_request
+- diff_responses
+related:
+- sqli
+- xxe

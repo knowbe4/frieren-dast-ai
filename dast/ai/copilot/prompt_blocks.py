@@ -115,6 +115,18 @@ def coverage_block(store: Any, hosts: Sequence[str]) -> str:
                 "  open follow-ups (finish these): "
                 + wrap_untrusted(", ".join(follow_ups[:_MAX_FOLLOW_UP_LINES]),
                                  "coverage_follow_ups"))
+    try:
+        from dast.coverage.plan import build_plan, open_items
+        plan = build_plan(store)
+        plan["surfaces"] = [s for s in plan["surfaces"]
+                            if not focus or s["host"].split(":")[0] in focus]
+        missing = open_items(plan, _MAX_FOLLOW_UP_LINES)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("coverage plan unavailable", error=str(exc))
+        missing = []
+    if missing:
+        lines.append("Endpoints with most classes still not examined:\n"
+                     + wrap_untrusted("\n".join(missing), "coverage_plan"))
     return "\n".join(lines)
 
 

@@ -28,6 +28,7 @@ from dast.ai.prompt_safety import wrap_untrusted
 from dast.session.account_state import AuthProbeConfig
 from dast.tools.context import AgentToolContext
 from dast.ai.copilot import prompt_blocks
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
 
@@ -113,6 +114,12 @@ _MAX_STUCK_LOOPS = 3
 # marker so a later turn retries it; past this many attempts it is parked.
 _ESCALATE_MAX_ATTEMPTS = 2
 
+# Oracle checks of model-reported findings (see dast/triage/verifier.py): each one is
+# a one-class scan of a single request, so the run spends a bounded amount on them.
+_VERIFY_PER_TURN = 2
+_VERIFY_PER_RUN = 8
+_VERIFY_TIMEOUT = 420.0
+
 # GraphQL schema buckets, matching the compact schema stored by graphql_introspection.
 _GQL_BUCKETS = {"query": "queries", "mutation": "mutations"}
 
@@ -122,13 +129,17 @@ _GQL_BUCKETS = {"query": "queries", "mutation": "mutations"}
 _ATTACK_TYPE_DIMENSION = {
     # injection family
     "xss": "injection", "sqli": "injection", "cmdi": "injection", "ssti": "injection",
-    "nosql": "injection", "xxe": "injection", "lfi": "injection", "file_read": "injection",
+    "nosql": "injection", "ldap": "injection", "xpath": "injection",
+    "xxe": "injection", "lfi": "injection", "file_read": "injection",
     "ssrf": "injection", "prototype_pollution": "injection", "host_header": "injection",
     "open_redirect": "injection", "cache_poisoning": "injection", "blazor": "injection",
+    "dom_clobbering": "injection",
+    "subdomain_takeover": "access_control",
     "graphql": "injection", "oob_headers": "injection",
     # access control / authz / token / info-disclosure
     "idor": "access_control", "bfla": "access_control", "auth": "access_control",
     "auth_bypass": "access_control",
+    "type_juggling": "access_control",
     "mfa_bypass": "access_control", "jwt": "access_control", "sensitive_data": "access_control",
     "request_smuggling": "injection",
     # cross-tenant (multi-user replay) — only applicable with >=2 named sessions
@@ -166,6 +177,8 @@ _ESCALATE_REASONS = frozenset({
 # action and still pause immediately.
 _SOFT_ESCALATE_REASONS = frozenset({"need_human", "need_value", "need_authorization",
                                     "need_authorisation"})
+# How long an autonomous run waits for somebody to provide a login before it goes on.
+_LOGIN_ANSWER_WAIT_SECONDS = 120.0
 # Soft escalations auto-nudged before a real human pause, per no-progress streak.
 _MAX_AUTO_GUIDANCE_NUDGES = 3
 
@@ -179,11 +192,13 @@ _REFUSAL_MARKERS = (
     "i'm not able to help", "i am not able to help", "against policy",
     "cannot comply", "can't comply", "not something i can help", "decline to",
 )
+_REFUSAL_OPENING_CHARS = 300
 
 
 def _looks_like_refusal(message: str) -> bool:
-    """True when a plain reply reads as the model declining the objective on safety grounds."""
-    low = (message or "").strip().lower()
+    """True when a plain reply reads as the model declining the objective on safety grounds.
+    A refusal opens the reply; further down, "I will not send any writes" is only a plan."""
+    low = (message or "").strip().lower()[:_REFUSAL_OPENING_CHARS]
     if not low:
         return False
     return any(marker in low for marker in _REFUSAL_MARKERS)
@@ -224,6 +239,8 @@ _AUTONOMOUS_START = (
     "- sqli_probe to validate a suspected SQL injection in one parameter or GraphQL variable "
     "DETERMINISTICALLY (static payloads, no model) — use it to confirm a SQLi and extract a "
     "read-only version() proof, and especially when the LLM payload path will not produce payloads.\n"
+    "- get_playbook ONCE before you test a class by hand: what the agent does not cover, what "
+    "counts as proof, and what only looks like it.\n"
     "- validate_chain ONLY for a targeted check no dedicated tool covers.\n"
     "- code_list / code_lookup_path / code_search / code_file — IF the target's source is loaded "
     "(call code_list; non-empty means it is), read the handler for an endpoint (code_lookup_path on "
@@ -372,6 +389,18 @@ _AUTONOMOUS_SELF_PROCEED = (
     "{coverage}"
 )
 
+_AUTONOMOUS_NO_LOGIN = (
+    "Original objective: {objective}\n\n"
+    "You asked for a login, and nobody is answering this run. Do not wait for it. First replay ONE "
+    "captured request that succeeded, unchanged, with send_request: the session in the proxy history "
+    "is attached for you. {sessions}If it works, go on with the objective. If it does not, test what needs "
+    "no login, and say at the end what stayed untested for lack of one. "
+    "Progress: {progress}. Budget: {budget}.\n\n"
+    "{leads}\n\n"
+    "{router}"
+    "{coverage}"
+)
+
 _AUTONOMOUS_COVERAGE_GATE = (
     "Original objective: {objective}\n\n"
     "You set 'complete', but you have NOT tested the whole attack surface — that is premature. "
@@ -414,6 +443,10 @@ _AUTONOMOUS_VALIDATION_PLAYBOOK = (
     "3. SWAP the id to another tenant and COMPARE RESPONSE BODIES. Confirmed only when you get the "
     "OTHER tenant's actual data, not merely a non-403 status. Read the body, never judge by status "
     "alone (a 403 can be infra/SigV4; a 404 {} is the app's not-found = request reached the handler).\n\n"
+    "When the objective names a class that has an automatic agent (sqli, nosql, ldap, xpath, cmdi, "
+    "lfi, ssti, ssrf, xss, open_redirect, type_juggling, ...), call dispatch_agents with that one agent "
+    "on the exact endpoint right after step 1: it repeats a fixed proof and records what it proves. "
+    "Test by hand only what it did not settle; its silence is not proof that the endpoint is safe.\n\n"
     "FOCUSED EXECUTION — this is a targeted validation, NOT a breadth sweep. It OVERRIDES the "
     "'cover the whole surface / sweep everything' guidance further down: do ONLY what the objective "
     "specifies. Do NOT crawl, scan_surface, graphql_sweep, content_discovery, param_mining, or run_scan "
@@ -506,9 +539,10 @@ class CopilotService:
                     continue
                 if isinstance(value, list) and key in ("_seen_calls",
                                                        "_focus_hosts", "_context_hosts",
-                                                       "_denied_hosts", "_ok_endpoints",
-                                                       "_primed_subapps"):
-                    value = set(value)
+                                                       "_denied_hosts", "_primed_subapps"):
+                    value = {tuple(item) if isinstance(item, list) else item for item in value}
+                elif key == "_ok_endpoints" and isinstance(value, dict):
+                    value = {host: set(paths) for host, paths in value.items()}
                 setattr(engine, key, value)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("snapshot: engine field skipped", field=key, error=str(exc))
@@ -800,7 +834,7 @@ class CopilotService:
         refreshed Set-Cookie headers. Then ``refresh_session`` propagates the fresh
         cookies into the copilot engine. Returns True if cookies were refreshed."""
         auto = session.get("autonomous")
-        if not auto:
+        if not auto or not scan_window.is_open():
             return False
         hosts = auto.get("hosts") or []
         if not hosts:
@@ -1922,8 +1956,8 @@ class CopilotService:
         except Exception:
             return (0, 0)
         ok = sum(1 for entry in entries
-                 if isinstance(getattr(entry, "status", None), int)
-                 and 200 <= entry.status < 300)
+                 if isinstance(getattr(entry, "response_status", None), int)
+                 and 200 <= entry.response_status < 300)
         return (len(entries), ok)
 
     async def _broadcast_autonomous(self, sid: str, event: str,
@@ -2025,6 +2059,55 @@ class CopilotService:
         if auto.get("escalations_run", 0) >= run_cap and todo is not None:
             todo.mark("escalate", "done", detail="run escalation cap reached")
 
+    async def _verify_reported(self, sid: str, session: dict, ctx: Any, hosts: set) -> None:
+        """Have the class's own oracle check what the model reported, so the reporter
+        never approves its own finding. Bounded per turn and per run, respects stop,
+        scope and the restricted modes, and never raises: a finding the oracle cannot
+        confirm stays exactly as reported, with the reason recorded."""
+        auto = session["autonomous"]
+        if auto.get("read_only") or auto.get("validation_only") or self._ctx.store is None:
+            return
+        from dast.triage.retest import CANNOT_CONFIRM, STILL_REPRODUCIBLE, RetestResult, record_retest
+        from dast.triage.verifier import AlreadyRunning, retest_and_record, unverified
+
+        budget = min(_VERIFY_PER_TURN, _VERIFY_PER_RUN - auto.get("verifications_run", 0))
+        if budget <= 0:
+            return
+        runner = getattr(self._ctx, "runner", None)
+        config = getattr(runner, "_engine_config", None) or {}
+        store = self._ctx.store
+        try:
+            pending = unverified(store, hosts, getattr(self._ctx.settings, "is_in_scope", None))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("verifier: could not list findings", error=str(exc))
+            return
+        for entry, finding in pending[:budget]:
+            if auto["stop_event"].is_set():
+                return
+            auto["verifications_run"] = auto.get("verifications_run", 0) + 1
+            try:
+                _, result = await asyncio.wait_for(retest_and_record(
+                    store, entry, finding, proxy_port=getattr(ctx, "proxy_port", None),
+                    model_id=config.get("model_id") or None,
+                    use_llm_validator=bool(config.get("llm_validator", True))), timeout=_VERIFY_TIMEOUT)
+            except AlreadyRunning:
+                continue
+            except Exception as exc:  # noqa: BLE001 — unverified is a valid final state
+                # Recorded, so the next turn moves on to another finding.
+                why = str(exc) or type(exc).__name__
+                record_retest(finding, RetestResult(
+                    CANNOT_CONFIRM, f"the check could not finish: {why[:160]}").as_state(entry.id))
+                logger.warning("verifier: could not check a finding", url=entry.url, error=why)
+                continue
+            hunter = getattr(runner, "variant_hunter", None)
+            if result.verdict == STILL_REPRODUCIBLE and hunter is not None and config.get("variant_hunt"):
+                await hunter.hunt(entry, finding, getattr(self._ctx.settings, "is_in_scope", None))
+            await self._broadcast_autonomous(sid, "verification_result", {
+                "title": finding.get("title", ""), "url": entry.url,
+                "verdict": result.verdict, "reasoning": result.reason[:300],
+                "run_total": auto["verifications_run"],
+            })
+
     async def _auto_invent_chains(self, sid: str, session: dict) -> None:
         """5-B-4: at the accepted end of an autonomous run with >=2 findings on a
         host, run the chain inventor once — one attempt, small budget, before
@@ -2117,11 +2200,16 @@ class CopilotService:
             except Exception as exc:
                 logger.warning("match/replace cleanup failed", error=str(exc))
 
-    async def _guidance_pause(self, sid: str, session: dict, reply, deadline: float) -> dict:
+    async def _guidance_pause(self, sid: str, session: dict, reply, deadline: float,
+                              max_wait: Optional[float] = None) -> dict:
         """Turn a ``need_human`` escalation into an operator prompt on the pause
         channel and block for an answer (answer / pause / abort). Bounded by the
-        wall-clock deadline so a forgotten escalation cannot hang forever."""
+        wall-clock deadline so a forgotten escalation cannot hang forever. With ``max_wait``
+        it waits at most that long and answers ``no_answer`` instead of aborting the run."""
         remaining = max(30.0, deadline - time.time())
+        unanswered = "abort"
+        if max_wait is not None and max_wait < remaining:
+            remaining, unanswered = max_wait, "no_answer"
         await self._broadcast_autonomous(sid, "escalation", {
             "message": reply.message,
             "blocked_reason": reply.blocked_reason,
@@ -2129,7 +2217,7 @@ class CopilotService:
         result = await self._operator_wait(
             sid, session, "guidance",
             {"message": reply.message, "blocked_reason": reply.blocked_reason},
-            remaining, {"action": "abort", "answer": ""},
+            remaining, {"action": unanswered, "answer": ""},
         )
         return result if isinstance(result, dict) else {"action": "abort", "answer": ""}
 
@@ -2588,6 +2676,25 @@ class CopilotService:
                     break
                 prev = remaining
 
+    async def _wait_for_window(self, sid: str, session: dict, stop_event: asyncio.Event) -> float:
+        """Hold a run while the authorised testing window is closed. Returns the
+        seconds waited; a stop request ends the wait."""
+        if scan_window.is_open():
+            return 0.0
+        started = time.time()
+        logger.info("autonomous run waiting for the testing window", session_id=sid,
+                    reason=scan_window.closed_reason())
+        await self._broadcast_autonomous(sid, "paused", {"reason": scan_window.closed_reason()})
+        opening = asyncio.ensure_future(scan_window.wait_until_open())
+        stopping = asyncio.ensure_future(stop_event.wait())
+        try:
+            await asyncio.wait({opening, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            opening.cancel()
+            stopping.cancel()
+        await self._broadcast_autonomous(sid, "resumed")
+        return time.time() - started
+
     async def _drive_autonomous(self, sid: str) -> None:
         """The cross-turn autonomy loop: self-continue turns commanding the arsenal
         until a stop condition trips. A plain reply is a checkpoint, not a stop."""
@@ -2601,6 +2708,10 @@ class CopilotService:
         on_event = self._make_counting_on_event(sid, session, auto)
         wait_for_human = self._make_autonomous_wait(sid, session)
         mode = auto.get("mode", "bounded")
+
+        # Nothing before or between turns reaches the target outside the authorised
+        # hours; the time spent waiting does not count against the run's budget.
+        deadline += await self._wait_for_window(sid, session, stop_event)
 
         # Complete mode: force an exhaustive explore of each focus host up front so
         # the UI-route frontier is seeded and has_surface is True — this closes the
@@ -2717,6 +2828,7 @@ class CopilotService:
                         deadline += time.time() - auto["paused_at"]
                         auto["paused_at"] = None
                     await self._broadcast_autonomous(sid, "resumed")
+                deadline += await self._wait_for_window(sid, session, stop_event)
 
                 if stop_event.is_set():
                     self._finish_autonomous(session, "stopped", "stopped by operator")
@@ -2842,6 +2954,8 @@ class CopilotService:
                         todo.mark("map", "in_progress")
                     await self._escalate_candidates(sid, session, turn_ctx,
                                                     set(effective_hosts))
+                    await self._verify_reported(sid, session, turn_ctx,
+                                                set(effective_hosts))
 
                 # ── Progress / stuck accounting ──────────────────────────────────
                 progress = self._progress_snapshot(scope_hosts)
@@ -3077,7 +3191,31 @@ class CopilotService:
                             coverage=self._coverage_block(self._surface_coverage(effective_hosts)),
                         )
                         continue
-                    guidance = await self._guidance_pause(sid, session, reply, deadline)
+                    ask_login = blocked_reason == "auth_required" and not auto.get("login_nudged")
+                    guidance = await self._guidance_pause(
+                        sid, session, reply, deadline,
+                        max_wait=_LOGIN_ANSWER_WAIT_SECONDS if ask_login else None)
+                    if guidance.get("action") == "no_answer" and not stop_event.is_set():
+                        # Once: the session is often already captured, and what needs no
+                        # login can be tested while nobody is there to answer.
+                        auto["login_nudged"] = True
+                        logger.info("autonomous run: nobody answered the login request, going on",
+                                    session_id=sid)
+                        await self._broadcast_autonomous(sid, "auto_nudge", {
+                            "blocked_reason": blocked_reason, "nudge": 1,
+                        })
+                        saved = getattr(self._ctx.store, "get_named_sessions", list)()
+                        names = [s.name for s in saved]
+                        prompt = _AUTONOMOUS_NO_LOGIN.format(
+                            objective=auto.get("objective", ""),
+                            sessions=f"Saved sessions: {', '.join(names)}. " if names else "",
+                            progress=self._progress_label(last_progress),
+                            budget=self._budget_label(auto, cfg, deadline),
+                            leads=self._leads_label(effective_hosts),
+                            router=self._router_block(effective_hosts),
+                            coverage=self._coverage_block(self._surface_coverage(effective_hosts)),
+                        )
+                        continue
                     if stop_event.is_set() or guidance.get("action") == "abort":
                         self._finish_autonomous(session, "stopped", "aborted at escalation")
                         await self._broadcast_autonomous(sid, "finished",

@@ -1,0 +1,21 @@
+attack_type: ssrf
+title: Server-side request forgery
+use_when: 'The server fetches an address it receives: webhooks, previews, imports, image URLs, PDF export.'
+steps:
+- Run the ssrf agent.
+- Use an address from oob_generate and check oob_poll for the token.
+- Compare a closed and an open internal port by answer, not by time alone.
+- Test redirects from an allowed host, and other spellings of an internal address.
+proof: A callback whose source is the server, or internal content in the answer.
+not_proof:
+- A callback from your own browser
+- The address is only stored
+- 'A DNS lookup alone: report it as weak evidence'
+tools:
+- dispatch_agents
+- oob_generate
+- oob_poll
+- send_request
+related:
+- open_redirect
+- xxe

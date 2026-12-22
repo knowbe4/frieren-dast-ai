@@ -1,0 +1,21 @@
+attack_type: business_logic
+title: Business logic
+use_when: Prices, quantities, credits, coupons, limits, or steps that must happen in order.
+steps:
+- Write down the rule that the application must keep, in one sentence.
+- 'Test values at its limits: zero, negative, very large, fractions, another currency.'
+- Skip a step, repeat it, or do it after the end.
+- Add fields that the answer shows and the request does not, such as price, role or status.
+- Read the final state in a separate request.
+proof: The final state breaks the written rule, seen in a separate read.
+not_proof:
+- The answer repeats the value that was sent
+- The interface shows it but the server corrects it later
+tools:
+- send_request
+- dispatch_agents
+- get_history
+- diff_responses
+related:
+- race_condition
+- idor

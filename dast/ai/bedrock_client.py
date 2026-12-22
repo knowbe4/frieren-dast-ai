@@ -974,6 +974,10 @@ def _provider_candidates(provider: str, model: str) -> List[str]:
 _refused_models: set = set()
 
 
+# The chain member that answered this thread's last call (its price applies).
+_served = threading.local()
+
+
 def _mark_model_refused(provider: str, model: str) -> None:
     """Record that ``model`` was refused by ``provider``'s safety classifier."""
     _refused_models.add((provider, model))
@@ -1002,7 +1006,9 @@ def _invoke_provider(provider: str, body: Dict[str, Any], model: str) -> Dict[st
     last_exc: Optional[Exception] = None
     for index, candidate in enumerate(candidates):
         try:
-            return _invoke_one(provider, body, candidate)
+            result = _invoke_one(provider, body, candidate)
+            _served.model = candidate
+            return result
         except AiUnavailableError:
             # Credential/SSO exhaustion is not model-specific — every model fails
             # the same way, so do not burn the rest of the chain on it.
@@ -1081,10 +1087,23 @@ def _invoke_raw(
     from dast.ai import purpose_gate
     if not purpose_gate.is_enabled(purpose):
         raise purpose_gate.AiPurposeDisabledError(purpose)
+
+    from dast.ai import llm_cassette, llm_recorder
+    _request = {"system": system, "user": user, "max_tokens": max_tokens,
+                "temperature": temperature, "schema": schema, "image_b64": image_b64}
+    try:
+        replayed = llm_cassette.replay(**_request)
+    except llm_cassette.SafetyBlockReplay as exc:
+        raise AiContentBlockedError(str(exc)) from exc
+    if replayed is not None:   # no provider, no cost, no budget
+        llm_recorder.record_call(purpose=purpose, provider="replay", model=str(model_id or ""),
+                                 outcome="cache_hit", cache_hit=True,
+                                 req_excerpt=f"{system}\n·\n{user}")
+        return replayed
+
     purpose_gate.consume_call(purpose)  # Per-run LLM call budget
 
     # ── LLM-call recorder (round 3-F): one record per attempt ──
-    from dast.ai import llm_recorder
     _started_ms = time.monotonic()
     _req_excerpt = f"{system}\n·\n{user}"
     _req_bytes = len(_req_excerpt.encode("utf-8", errors="replace"))
@@ -1093,6 +1112,8 @@ def _invoke_raw(
                 outcome: str, error_excerpt: str = "") -> None:
         llm_recorder.record_call(
             purpose=purpose, provider=provider_name, model=model,
+            # The provider's own word for who answered, else the chain member.
+            served_model=str(result.get("model") or getattr(_served, "model", "")) if result else "",
             usage=(result or {}).get("usage"),
             latency_ms=(time.monotonic() - _started_ms) * 1000.0,
             outcome=outcome, error_excerpt=error_excerpt,
@@ -1128,6 +1149,7 @@ def _invoke_raw(
             # and failing over would only dodge safety classifiers. Surface it.
             _record(candidate_provider, None, "safety_block",
                     error_excerpt=llm_recorder._take_safety_block())
+            llm_cassette.record(None, purpose=purpose, model=model, **_request)
             raise
         except ValueError as exc:
             # Caller/config misuse (e.g. an unsupported input shape) — failing
@@ -1153,6 +1175,7 @@ def _invoke_raw(
         if candidate_provider != provider:
             _promote_active_provider(candidate_provider)
         _record(candidate_provider, result, "ok")
+        llm_cassette.record(result, purpose=purpose, model=model, **_request)
         return result
     # Unreachable (loop either returns or raises), but keeps type-checkers happy.
     if last_exc:
@@ -1263,6 +1286,14 @@ def _parse_json_or_repair(
 _TOOL_CALL_ARGUMENT_KEYS = ("arguments", "parameters")
 
 
+class MissingFieldsError(ValueError):
+    """The structured answer lacks required fields; ``answer`` is what did arrive."""
+
+    def __init__(self, missing: list, answer: Dict[str, Any]) -> None:
+        super().__init__(f"Structured output missing required field(s): {', '.join(missing)}")
+        self.missing, self.answer = missing, answer
+
+
 def _require_fields(structured: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
     """Fail when ``structured`` lacks a key the schema marks required.
 
@@ -1271,7 +1302,7 @@ def _require_fields(structured: Dict[str, Any], schema: Dict[str, Any]) -> Dict[
     """
     missing = [key for key in schema.get("required", []) if key not in structured]
     if missing:
-        raise ValueError(f"Structured output missing required field(s): {', '.join(missing)}")
+        raise MissingFieldsError(missing, _decode_stringified_containers(structured, schema))
     return _decode_stringified_containers(structured, schema)
 
 

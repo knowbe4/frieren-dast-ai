@@ -9,6 +9,7 @@ import asyncio
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from dast.coverage import ledger as coverage_ledger
 from dast.proxy.api.context import DashboardContext
 from dast.utils.logger import get_logger
 
@@ -83,6 +84,16 @@ def _restore_extra(store, data: dict, ctx: "DashboardContext") -> None:
                     logger.debug("failed to restore threat model from session", host=host, error=str(exc))
 
 
+def _restore_coverage(data: dict, entries: list) -> None:
+    """Replace the coverage ledger along with the history it describes. A file saved
+    before coverage was stored still has the rows copied onto each scanned entry."""
+    rows = data.get("coverage")
+    if rows is None:
+        rows = [row for e in entries for row in (e.get("coverage_ledger") or [])
+                if isinstance(e.get("coverage_ledger"), list)]
+    coverage_ledger.load_rows(rows)
+
+
 def _filter_session_entries(entries: list, kind: str) -> tuple[list, dict, list, JSONResponse | None]:
     """Drop invalid entries before the store is touched (loading clears it first).
 
@@ -149,6 +160,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             "settings": settings.to_dict() if settings else {},
             "entries": entries,
             "cookies": getattr(store, "_cookies", {}),
+            "coverage": coverage_ledger.export_rows(),
         }
         return Response(
             content=_json.dumps(data, indent=2, default=str),
@@ -173,6 +185,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if rejection is not None:
             return rejection
         entry_count = store.load_from_session_data(valid, data.get("cookies", {}), settings=settings)
+        _restore_coverage(data, valid)
         si_data = data.get("session_intelligence")
         if si_data:
             store.load_session_intelligence(si_data)
@@ -210,6 +223,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         if rejection is not None:
             return rejection
         entry_count = store.load_from_session_data(valid, body.get("cookies", {}))
+        _restore_coverage(body, valid)
         si_data = body.get("session_intelligence")
         if si_data:
             store.load_session_intelligence(si_data)

@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from dast.ai.copilot.session import CopilotSession
-from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, run_wrapup
+from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, already_saved, build_wrapup_user, run_wrapup
 from tests.unit.test_copilot_session import (
     _TOOLS,
     _FakeCtx,
@@ -231,6 +231,61 @@ async def test_model_initiated_reply_does_not_wrap_up():
             "go", _FakeCtx(), on_event=on_event, wait_for_human=_deny_human())
     assert reply.blocked_reason == ""
     assert llm_step.await_count == 1  # the reply — no wrap-up call after it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_recorded", [False, True])
+async def test_finished_run_saves_what_it_announced_but_did_not_record(already_recorded):
+    steps = [_same_probe(1), *([_RECORD_DECISION] if already_recorded else []),
+             {"action": "reply", "thought": "t", "message": "Vulnerable. I am recording it now.",
+              "blocked_reason": "complete"},
+             *([] if already_recorded else [_RECORD_DECISION, _DONE_DECISION])]
+    run_tool = AsyncMock(side_effect=lambda _ctx, name, _args:
+                         {"ok": True, "status": 200, "text": "A"} if name == "send_request" else _record_result())
+    reply, _ = await _send(CopilotSession("s-done"), _jar_ctx(), steps, run_tool)
+    assert reply.blocked_reason == "complete"
+    assert [c.args[1] for c in run_tool.await_args_list].count("record_finding") == 1
+
+
+@pytest.mark.asyncio
+async def test_wrapup_sees_what_the_turn_did():
+    # It used to be shown an empty turn, and answered that nothing was pending.
+    prompts = []
+
+    async def _step(_system, user, **_kw):
+        prompts.append(user)
+        return _RECORD_DECISION if len(prompts) == 1 else _DONE_DECISION
+    from dast.ai.copilot.session import _render_turn_transcript
+    transcript = [{"step": 1, "thought": "t", "action": "call_tool", "tool_name": "send_request",
+                   "tool_args": {"url": "https://shop.test/a"}, "observation": "200 other user's order"}]
+    await run_wrapup(llm_step=_step, model="m", execute_record=AsyncMock(return_value=_record_result()),
+                     render_transcript=_render_turn_transcript, transcript=transcript,
+                     on_event=_wrapup_events()[1], base_step=2)
+    assert "other user's order" in prompts[0]
+    assert "record_finding" in prompts[1] and "Recorded: " in prompts[1]
+
+
+@pytest.mark.parametrize("change,saved", [
+    ({}, True), ({"cwe": "", "title": "LDAP injection in uid"}, True), ({"parameter": ""}, True),
+    ({"parameter": "mail"}, False), ({"cwe": "CWE-79", "title": "Reflected XSS"}, False),
+    ({"url": "https://shop.test/other"}, False), ({"url": "https://x.test/people"}, False)])
+def test_flaw_that_an_agent_saved_is_not_saved_again(change, saved):
+    from dast.proxy.session_store import SessionStore
+    store = SessionStore()
+    entry = store.get_entry(store.new_entry("GET", "https://shop.test/people?uid=a", {}, None))
+    entry.findings = [{"title": "LDAP Injection in 'uid'", "attack_type": "ldap", "cwe": "CWE-90",
+                       "parameter": "uid", "confirmed": True}]
+    args = {"title": "Filter injection", "url": "https://shop.test/people?uid=*", "cwe": "90", "parameter": "uid"}
+    assert already_saved(store, {**args, **change}) is saved
+    entry.findings[0]["confirmed"] = False
+    assert already_saved(store, {**args, **change}) is False
+
+
+def test_wrapup_prompt_says_that_the_announced_finding_is_not_saved():
+    text = build_wrapup_user(lambda _t: "STEPS", [], "Vulnerable. I am recording it now.")
+    assert "I am recording it now." in text and "NOTHING you proved by hand is saved" in text and "STEPS" in text
+    assert "ARE already saved" in text
+    assert "is saved" not in build_wrapup_user(lambda _t: "STEPS", [])
 
 
 @pytest.mark.asyncio

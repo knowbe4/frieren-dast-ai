@@ -90,6 +90,24 @@ def _named_sessions_block() -> str:
     return "Named login profiles available:\n" + "\n".join(lines)
 
 
+def _saved_sessions_block(store: Any) -> str:
+    """List the sessions saved in this project (name and role, never a secret). They exist
+    apart from the login profiles, and each one is an identity to compare access with."""
+    try:
+        sessions = list(store.get_named_sessions())
+    except Exception as exc:
+        logger.debug("context brief: no saved sessions", error=str(exc))
+        return ""
+    if not sessions:
+        return ""
+    lines = [f"  - {s.name} (role={s.role or 'unset'})" for s in sessions[:20]]
+    block = "Saved sessions, already logged in:\n" + "\n".join(lines)
+    if len(sessions) > 1:
+        block += ("\nThese are different users: compare them with run_multiuser_idor. "
+                  "Do not ask for a second login.")
+    return block
+
+
 def _scope_hosts_block(store: Any) -> str:
     """List the in-scope hosts from proxy settings so the copilot knows which
     targets to use without being told explicitly each session."""
@@ -248,6 +266,10 @@ def build_context_brief(
     sessions_block = _named_sessions_block()
     if sessions_block:
         blocks.append(sessions_block)
+
+    saved_block = _saved_sessions_block(store)
+    if saved_block:
+        blocks.append(saved_block)
 
     ordered: List[str] = []
     for raw in hosts:

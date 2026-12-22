@@ -81,7 +81,16 @@ async def _graphql_introspect(ctx: ToolContext, args: Dict[str, Any]) -> Dict[st
                 proxy_url=ctx.proxy_url,
             )
             if error:
-                return {"ok": False, "error": error, "url": url}
+                from dast.tools.graphql_fuzz_tools import _captured_operations
+                seen = [{"operation": key, "query": str(body.get("query"))[:600],
+                         "variables": sorted(body.get("variables") or {})}
+                        for key, body, _ in _captured_operations(ctx.store, url)[:40]]
+                out: Dict[str, Any] = {"ok": False, "error": error, "url": url}
+                if seen:
+                    out["captured_operations"] = seen
+                    out["next_step"] = ("The schema is hidden, but these operations were captured. Replay each "
+                                        "one with send_request, changing the ids to another user's objects.")
+                return out
             schema = ctx.store.graphql_schemas.get(url)
             if not schema or not schema.get("introspected"):
                 return {"ok": False, "error": "introspection did not return a usable schema", "url": url}

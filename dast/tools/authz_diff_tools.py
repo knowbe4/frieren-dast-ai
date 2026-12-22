@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 
 from dast.proxy.internal_auth import with_proxy_auth
 from dast.proxy.auth_headers import freshest_cookie_header_for_host
+from dast.session.auth_provider import session_token_headers
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
 from dast.utils.logger import get_logger
@@ -144,11 +145,16 @@ async def _authz_differential_probe(ctx: ToolContext, args: Dict[str, Any]) -> D
 
     host = urlparse(target_url).hostname or ""
     cookie = _live_cookie_header(ctx, host)
+    token_headers = await session_token_headers(ctx, target_url, method)
     source_label = getattr(ctx, "source_label", None)
 
-    def _headers(cookie_override: Optional[str] = None,
+    def _headers(url: str, cookie_override: Optional[str] = None,
                  with_body: bool = False) -> Dict[str, str]:
-        h: Dict[str, str] = {}
+        # The token goes only to the host it was captured for, and never along with the
+        # victim's cookie: that request must be the victim's alone.
+        own_session = not (cookie_override and cookie_override != cookie)
+        h: Dict[str, str] = (dict(token_headers)
+                             if own_session and (urlparse(url).hostname or "") == host else {})
         ck = cookie_override if cookie_override is not None else cookie
         if ck:
             h["cookie"] = ck
@@ -168,7 +174,7 @@ async def _authz_differential_probe(ctx: ToolContext, args: Dict[str, Any]) -> D
             # (a) control — same operation on a resource the caller OWNS (baseline)
             is_write = method not in _SAFE_METHODS
             c = await client.request(
-                method, control_url, headers=_headers(with_body=is_write),
+                method, control_url, headers=_headers(control_url, with_body=is_write),
                 content=(str(control_body).encode("utf-8") if (is_write and control_body is not None) else None))
             control_2xx = _is_2xx(c.status_code)
             steps.append({"label": "control (own resource)", "method": method, "url": control_url,
@@ -179,7 +185,7 @@ async def _authz_differential_probe(ctx: ToolContext, args: Dict[str, Any]) -> D
 
             # (b) target — same operation on ANOTHER tenant's resource
             t = await client.request(
-                method, target_url, headers=_headers(with_body=is_write),
+                method, target_url, headers=_headers(target_url, with_body=is_write),
                 content=(str(body).encode("utf-8") if (is_write and body is not None) else None))
             target_text = t.text
             target_2xx = _is_2xx(t.status_code)
@@ -193,7 +199,8 @@ async def _authz_differential_probe(ctx: ToolContext, args: Dict[str, Any]) -> D
             readback_hit = False
             if readback_url and target_2xx and not victim_hit and not own_hit:
                 rb_cookie = victim_cookie or cookie
-                rb = await client.request("GET", readback_url, headers=_headers(cookie_override=rb_cookie))
+                rb = await client.request("GET", readback_url,
+                                          headers=_headers(readback_url, cookie_override=rb_cookie))
                 readback_hit = bool(readback_marker) and readback_marker in rb.text
                 steps.append({"label": "victim read-back", "method": "GET", "url": readback_url,
                               "status": rb.status_code,

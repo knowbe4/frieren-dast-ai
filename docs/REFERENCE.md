@@ -13,7 +13,7 @@
 Run any of them with `uv run`, and `--help` for the options. `make help` lists the make
 targets.
 
-## Agents (39)
+## Agents (44)
 
 Registered in `dast/agents/__init__.py`. Deterministic selection and, when enabled, the
 LLM planner choose which run for each endpoint.
@@ -34,6 +34,7 @@ LLM planner choose which run for each endpoint.
 | `cswsh` | `cswsh_agent` | cross-site WebSocket hijacking |
 | `deserialization` | `deserialization_agent` | insecure deserialization sinks, URLDNS callback |
 | `discovery` | `discovery_agent` | CRLF injection, TRACE/TRACK |
+| `dom_clobbering` | `dom_clobbering_agent` | page scripts that take a URL from a global an HTML element can replace, proven in a browser |
 | `graphql_abuse` | `graphql_abuse_agent` | introspection, alias overload, batching, GET queries |
 | `graphql_idor` | `graphql_agent` | object IDs in GraphQL variables |
 | `host_header` | `host_header_agent` | Host / X-Forwarded-Host injection, reset poisoning |
@@ -41,6 +42,7 @@ LLM planner choose which run for each endpoint.
 | `http2` | `http2_agent` | HTTP/2 support and CL/DATA desync |
 | `idor` | `idor_agent` | object references in query, body, GraphQL, path |
 | `jwt` | `jwt_agent` | alg none, weak secrets, claim escalation, kid, key confusion |
+| `ldap` | `ldap_agent` | LDAP filter injection, proven by filter logic or a syntax error |
 | `lfi` | `file_read_agent` | path traversal, LFI, PHP wrappers |
 | `llm_injection` | `llm_injection_agent` | prompt injection, jailbreak, system prompt leaks |
 | `mfa_bypass` | `mfa_agent` | OTP rate limits, OTP reuse, parameter removal |
@@ -56,7 +58,10 @@ LLM planner choose which run for each endpoint.
 | `sqli` | `sqli_agent` | error, boolean and time-based SQL injection |
 | `ssrf` | `ssrf_agent` | OOB callbacks, internal and metadata targets, redirect chains |
 | `ssti` | `ssti_agent` | template injection with engine fingerprinting |
+| `subdomain_takeover` | `subdomain_takeover_agent` | DNS aliases to a provider or domain where the name is free, never claimed |
+| `type_juggling` | `type_juggling_agent` | `true`, `0` or a list accepted in place of a password, code or signature |
 | `ws_injection` | `ws_injection_agent` | SQLi and XSS in WebSocket JSON messages |
+| `xpath` | `xpath_agent` | XPath injection, proven by query logic or a syntax error |
 | `xss` | `xss_agent` | reflected, stored, DOM XSS, browser-confirmed |
 | `xxe` | `xxe_agent` | XML external entities: file read, OOB, SSRF |
 
@@ -65,9 +70,13 @@ LLM planner choose which run for each endpoint.
 91 YAML rules in `dast/passive_rules/` run on every response; a new rule needs only a new
 YAML file. Seed payloads live in `dast/payloads/*.yaml`. `make check` prints both counts.
 
+The `vulnerable-components` plugin compares JavaScript library versions with the public OSV
+database. It is off by default because it sends library names and versions to osv.dev; turn
+it on under Plugins.
+
 ## MCP tools
 
-`dast-ai mcp` serves 72 tools, each with its own JSON schema.
+`dast-ai mcp` serves 73 tools, each with its own JSON schema.
 
 | Group | Tools |
 |---|---|
@@ -78,7 +87,7 @@ YAML file. Seed payloads live in `dast/payloads/*.yaml`. `make check` prints bot
 | Probes | `sqli_probe`, `xss_probe`, `idor_probe`, `authz_differential_probe`, `run_multiuser_idor`, `prototype_pollution_probe`, `web_cache_deception_probe` |
 | GraphQL | `graphql_introspect`, `graphql_type_info`, `graphql_find_sensitive`, `graphql_fuzz`, `graphql_sweep`, `graphql_scope_probe`, `graphql_mutation_probe` |
 | Scans | `run_scan`, `scan_surface`, `dispatch_agents`, `attack_finding`, `invent_chain` |
-| Findings and knowledge | `get_findings`, `record_finding`, `record_app_knowledge`, `record_coverage`, `triage_report` |
+| Findings and knowledge | `get_playbook`, `get_findings`, `record_finding`, `record_app_knowledge`, `record_coverage`, `triage_report` |
 | Source code | `code_list`, `code_search`, `code_file`, `code_lookup_path` |
 | Out-of-band | `oob_generate`, `oob_poll` |
 | Encoding | `url_encode`, `url_decode`, `base64_encode`, `base64_decode`, `html_encode`, `html_decode` |
@@ -99,5 +108,5 @@ YAML file. Seed payloads live in `dast/payloads/*.yaml`. `make check` prints bot
 | GraphQL | Schema Explorer, Fuzzer |
 | Plugins | enable or disable plugins |
 | Logs | recent system events |
-| Settings | AI & Models (provider, models, scan engine, budgets, OOB); Scope & Rules (scope, bypass, match and replace, setup) |
+| Settings | AI & Models (provider, models, scan engine, budgets, OOB); Scope & Rules (scope, testing hours, bypass, match and replace, setup) |
 | Extras | Code, FedRAMP, Interactions, Decoder, JWT |

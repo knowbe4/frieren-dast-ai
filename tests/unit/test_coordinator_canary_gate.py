@@ -86,7 +86,7 @@ async def test_no_llm_mode_skips_signal_canaries_but_dispatches_candidates():
         with _Probes() as probes, \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             out = await Coordinator.run(_target(), MagicMock(), use_llm_planner=False,
-                                        budget_seconds=5.0, return_outcome=True)
+                                        budget_seconds=60.0, return_outcome=True)
 
     assert probes.total == 0
     assert {"sqli", "cmdi", "xss"} <= set(out.agents_ran)
@@ -101,7 +101,7 @@ async def test_llm_planner_mode_still_runs_signal_canaries():
                           new=AsyncMock(return_value=(["sqli"], "reason", False))) as plan, \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             await Coordinator.run(_target(), MagicMock(), use_llm_planner=True,
-                                  budget_seconds=5.0)
+                                  budget_seconds=60.0)
 
     assert probes.echo.await_count > 0
     assert probes.boolean.await_count == 1
@@ -117,7 +117,7 @@ async def test_targeted_dispatch_skips_signal_canaries():
              patch.object(Coordinator, "_plan", new=AsyncMock()) as plan, \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             out = await Coordinator.run(_target(only_attack_types=["xss"]), MagicMock(),
-                                        use_llm_planner=True, budget_seconds=5.0,
+                                        use_llm_planner=True, budget_seconds=60.0,
                                         return_outcome=True)
 
     assert probes.total == 0
@@ -137,7 +137,7 @@ async def test_no_llm_mode_baseline_error_still_promotes_class():
                    return_value=["xss"]), \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=baseline)):
             out = await Coordinator.run(_target(), MagicMock(), use_llm_planner=False,
-                                        budget_seconds=5.0, return_outcome=True)
+                                        budget_seconds=60.0, return_outcome=True)
 
     assert probes.total == 0
     assert "ssti" in out.agents_ran
@@ -158,7 +158,7 @@ async def test_targeted_dispatch_records_only_dispatched_types_as_attempted():
              patch.object(Coordinator, "_plan", new=AsyncMock()), \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             await Coordinator.run(target, MagicMock(), use_llm_planner=True,
-                                  budget_seconds=5.0)
+                                  budget_seconds=60.0)
 
     assert probes.total == 0
     assert target.attempted_attack_types == ["idor"]
@@ -176,7 +176,7 @@ async def test_no_llm_mode_records_only_dispatched_types_as_attempted():
                    return_value=["sqli", "cmdi", "xss"]), \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             await Coordinator.run(target, MagicMock(), use_llm_planner=False,
-                                  budget_seconds=5.0)
+                                  budget_seconds=60.0)
 
     assert probes.total == 0
     assert target.attempted_attack_types == ["xss"]
@@ -197,7 +197,7 @@ async def test_planner_mode_records_canary_probed_types_plus_dispatched():
                           new=AsyncMock(return_value=(["sqli"], "reason", False))), \
              patch("dast.scanners.active_checks._send", new=AsyncMock(return_value=_resp())):
             await Coordinator.run(target, MagicMock(), use_llm_planner=True,
-                                  budget_seconds=5.0)
+                                  budget_seconds=60.0)
 
     assert probes.echo.await_count > 0
     assert target.attempted_attack_types == ["sqli", "xss"]

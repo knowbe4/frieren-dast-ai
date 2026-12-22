@@ -23,9 +23,10 @@ errors are raised to the gateway, which handles retry/backoff uniformly.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -39,6 +40,8 @@ logger = get_logger(__name__)
 _STRUCTURED_TOOL_NAME = "emit_result"
 
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=60.0)
+# The answer arrives only when the model has finished thinking.
+_THINKING_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=240.0, write=60.0, pool=60.0)
 # Local / self-hosted servers run on consumer hardware: a 14B model can take well
 # over a minute to prefill a large scanner prompt, so 60s read timeouts fired on
 # healthy calls and the retry re-queued the same expensive work.
@@ -130,6 +133,45 @@ def _system_to_text(system: Any) -> str:
 
 # ── Anthropic Messages API ───────────────────────────────────────────────────
 
+_CLAUDE_RE = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)")
+# First version of each family that answers 400 to a sampling parameter, that thinks unless
+# told not to, and that answers 400 to a forced tool.
+_NO_SAMPLING = {"opus": (4, 7), "sonnet": (5, 0), "haiku": (5, 5), "fable": (5, 0), "mythos": (5, 0)}
+_THINKS_BY_DEFAULT = {**_NO_SAMPLING, "opus": (5, 0)}
+_NO_FORCED_TOOL = {"opus": (5, 5), "sonnet": (5, 5), "fable": (5, 1), "mythos": (5, 1)}
+# Models whose safety classifier may decline, and that take the API's own fallback: the
+# service then answers with the model it recommends for that kind of request.
+_SERVER_FALLBACK = {"opus": (5, 0), "sonnet": (5, 5), "fable": (5, 0)}
+_SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# max_tokens limits thinking plus answer, and callers size it for the answer.
+_THINKING_HEADROOM = 8000
+
+
+def _version_since(model_id: str, table: Dict[str, Tuple[int, int]]) -> bool:
+    match = _CLAUDE_RE.search(model_id)
+    if not match or match.group(1) not in table:
+        return False
+    return (int(match.group(2)), int(match.group(3) or 0)) >= table[match.group(1)]
+
+
+def _adapt_to_claude_model(payload: Dict[str, Any], model_id: str) -> httpx.Timeout:
+    """Change what the named Claude model would reject and return the HTTP timeout it needs.
+    Unknown names are left alone."""
+    if _version_since(model_id, _NO_SAMPLING):
+        payload.pop("temperature", None)
+    thinks = _version_since(model_id, _THINKS_BY_DEFAULT) and "thinking" not in payload
+    if thinks:
+        payload["max_tokens"] = payload.get("max_tokens", 0) + _THINKING_HEADROOM
+    forced = _forced_tool(payload)
+    if forced and _version_since(model_id, _NO_FORCED_TOOL):
+        payload["tool_choice"] = {"type": "auto"}
+        ask = {"type": "text", "text": f"Answer only by calling the {forced['name']} tool, once."}
+        system = payload.get("system") or []
+        # After the cached block, so the cached prefix stays the same.
+        payload["system"] = ([{"type": "text", "text": system}] if isinstance(system, str) else list(system)) + [ask]
+    return _THINKING_HTTP_TIMEOUT if thinks else _HTTP_TIMEOUT
+
+
 def invoke_anthropic(
     body: Dict[str, Any],
     model_id: str,
@@ -151,6 +193,7 @@ def invoke_anthropic(
 
     payload = {key: value for key, value in body.items() if key != "anthropic_version"}
     payload["model"] = model_id
+    http_timeout = _adapt_to_claude_model(payload, model_id)
 
     url = base_url.rstrip("/") + "/v1/messages"
     headers = {
@@ -158,7 +201,11 @@ def invoke_anthropic(
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
-    with httpx.Client(timeout=httpx.Timeout(timeout) if timeout else _HTTP_TIMEOUT) as client:
+    # Only the real API: a proxy in front of it may reject the field.
+    if urlparse(base_url).hostname == "api.anthropic.com" and _version_since(model_id, _SERVER_FALLBACK):
+        payload["fallbacks"] = "default"
+        headers["anthropic-beta"] = _SERVER_FALLBACK_BETA
+    with httpx.Client(timeout=httpx.Timeout(timeout) if timeout else http_timeout) as client:
         response = client.post(url, headers=headers, json=payload)
     if response.status_code >= 400:
         raise ProviderError(
@@ -167,7 +214,11 @@ def invoke_anthropic(
         )
     # The Messages API response is already {"content": [...], "usage": {...}} —
     # exactly what _extract_text/_extract_tool_input read.
-    return response.json()
+    result = response.json()
+    if result.get("stop_reason") == "refusal":      # a refusal comes as HTTP 200
+        category = (result.get("stop_details") or {}).get("category") or "no category"
+        raise ProviderError(f"Anthropic API: blocked by the safety classifier ({category})", status_code=400)
+    return result
 
 
 # ── Model discovery (list available models per provider) ────────────────────

@@ -80,6 +80,17 @@ _BOOLEAN_DIFF_ATTRS = frozenset({"status", "length", "structure", "error_signatu
 _BOOLEAN_CONTEXT_PREFIXES = ("'", "'))", "')", '"))', '")')
 
 
+# Grammar oracle: (valid SQL, the same text calling a function that does not exist, the same
+# text left unbalanced). COALESCE exists in every SQL engine and in no other query or script
+# language the agents meet. ``{v}`` is the captured value.
+_GRAMMAR_CONTEXTS = (
+    ("{v} AND coalesce(1,1)=1", "{v} AND coalesci(1,1)=1", "{v} AND coalesce(1,1=1"),
+    ("{v}' AND coalesce(1,1)=1 AND '1'='1", "{v}' AND coalesci(1,1)=1 AND '1'='1",
+     "{v}' AND coalesce(1,1=1 AND '1'='1"),
+    ("coalesce(1,1)", "coalesci(1,1)", "coalesce(1,1"),
+)
+
+
 def _boolean_content_diffs(a, b) -> List[str]:
     """Meaningful response differences, ignoring payload reflection."""
     return [d for d in a.differs_from(b) if d in _BOOLEAN_DIFF_ATTRS]
@@ -117,6 +128,13 @@ def _boolean_relation_text(direction: tuple) -> str:
     if kind == "error":
         return "SQL error on only one branch"
     return kind
+
+
+def _grammar_relation_text(direction: tuple) -> str:
+    if direction[0] == "status":
+        return f"HTTP {direction[1]} on valid vs HTTP {direction[2]} on invalid"
+    return {"length": "different response length", "structure": "different page structure",
+            "error": "SQL error only on invalid"}[direction[0]]
 
 
 def _derive_alt_boolean_pair(
@@ -196,6 +214,9 @@ class SqliAgent(VulnAgent):
             if finding:
                 return [finding]
             finding = await self._probe_boolean_based(target, client, param)
+            if finding:
+                return [finding]
+            finding = await self._probe_grammar(target, client, param)
             if finding:
                 return [finding]
             finding = await self._probe_time_based(target, client, param, time_threshold, tech_context)
@@ -453,6 +474,80 @@ class SqliAgent(VulnAgent):
                 false_resp2,
             )
 
+        return None
+
+    async def _probe_grammar(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        param: dict,
+    ) -> Optional[AgentFinding]:
+        """Tell valid SQL from invalid SQL when true and false look the same.
+
+        Some queries give no true/false difference (the row is discarded, or an access check
+        answers the same either way), yet a statement that does not compile is answered
+        differently. A call to COALESCE must behave as valid while the misspelled call AND the
+        unbalanced one behave alike as invalid, twice, in mixed order. A filter that reacts to
+        the function name fails this: it treats the unbalanced call like the valid one."""
+        from dast.agents.probe_diff import _extract_attrs
+
+        async def _attrs(payload: str):
+            try:
+                resp = await self._send_probe(target, client, param, payload)
+            except Exception as exc:
+                logger.debug("SQLi grammar probe: send failed", payload=payload[:40], error=str(exc))
+                return None, None
+            return resp, (_extract_attrs(resp, payload) if resp is not None else None)
+
+        value = str(param.get("value", "") or "1")
+        safe_method = (target.method or "GET").upper() in ("GET", "HEAD", "OPTIONS")
+        for context in _GRAMMAR_CONTEXTS:
+            if "{v}" not in context[0] and not safe_method:
+                continue  # replacing the value could make a write act on another record
+            valid, misspelled, unbalanced = (text.replace("{v}", value) for text in context)
+            valid_resp, ok = await _attrs(valid)
+            _, bad = await _attrs(misspelled)
+            if ok is None or bad is None:
+                continue
+            direction = _boolean_oracle_direction(ok, bad)
+            # A plain 403 is not a block here: it can be the app's own answer to a valid query.
+            block = detect_block(valid_resp.status_code, valid_resp.text)
+            if direction is None or block.is_rate_limit or block.reason == "content":
+                continue
+            stable = True
+            for payload, expected in ((unbalanced, bad), (misspelled, bad), (valid, ok),
+                                      (unbalanced, bad), (valid, ok)):
+                last_resp, seen = await _attrs(payload)
+                if seen is None or _boolean_content_diffs(seen, expected):
+                    stable = False
+                    break
+            if not stable:
+                continue
+            raw_req, raw_resp = _fmt_http_pair(valid_resp)
+            log_event("agent", "finding",
+                      f"SQLi (valid/invalid SQL) confirmed on {target.url} ({param['name']})",
+                      url=target.url, finding="Blind SQLi", source="agent")
+            return AgentFinding(
+                title="SQL Injection — Blind (valid vs invalid SQL)",
+                severity="high",
+                cwe="CWE-89",
+                attack_type="sqli",
+                evidence=(
+                    f"Parameter '{param['name']}' is compiled as SQL: '{valid}' is accepted, while the "
+                    f"same text with a function that does not exist ('{misspelled}') and with a missing "
+                    f"parenthesis ('{unbalanced}') both fail the same way "
+                    f"({_grammar_relation_text(direction)}). Reproduced in mixed order.\n\n"
+                    f"Request:\n{raw_req}\n\nResponse:\n{raw_resp[:2000]}"
+                ),
+                confirmed=True,
+                payload=valid,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_request=raw_req,
+                raw_response=raw_resp[:2000],
+            )
         return None
 
     async def _probe_error_based(

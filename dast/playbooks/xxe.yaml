@@ -1,0 +1,19 @@
+attack_type: xxe
+title: XML external entities
+use_when: The endpoint reads XML, SOAP, SVG, office documents or SAML.
+steps:
+- Run the xxe agent.
+- 'Change a JSON request to an XML content type and body: some frameworks accept both.'
+- Test an internal entity first, to see whether entities are read at all.
+- With no output, use an external entity that points at an address from oob_generate.
+proof: File content in the answer, or a callback with the token.
+not_proof:
+- 'A parser error about DOCTYPE: that usually means it is refused'
+tools:
+- dispatch_agents
+- send_request
+- oob_generate
+- oob_poll
+related:
+- ssrf
+- lfi

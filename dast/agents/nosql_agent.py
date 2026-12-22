@@ -315,8 +315,13 @@ class NosqlAgent(VulnAgent):
         # unambiguous engine errors bypass validation; soft errors such as
         # Mongoose CastError (schema rejecting an operator) or generic
         # JSON.parse "Unexpected token" must go through the red-team validator.
-        det_error_match = _DETERMINISTIC_NOSQL_ERROR_RE.search(body)
-        error_match = det_error_match or _SOFT_NOSQL_ERROR_RE.search(body)
+        # A server that only repeats the rejected value ("$where") is not an engine error.
+        def _signature(pattern: "re.Pattern[str]") -> "Optional[re.Match[str]]":
+            return next((m for m in pattern.finditer(body)
+                         if m.group(0).lower() not in payload.lower()), None)
+
+        det_error_match = _signature(_DETERMINISTIC_NOSQL_ERROR_RE)
+        error_match = det_error_match or _signature(_SOFT_NOSQL_ERROR_RE)
         if error_match and not baseline_has_error:
             raw_req, raw_resp = _fmt_http_pair(resp)
             log_event("agent", "finding",

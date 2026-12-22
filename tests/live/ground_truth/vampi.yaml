@@ -14,6 +14,7 @@
 target:
   name: vampi
   base_url: http://127.0.0.1:5001
+  container: frieren-vampi
   # The SQLi endpoint is unauthenticated, so no login flow is needed to reach it.
   auth:
     type: none

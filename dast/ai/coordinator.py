@@ -37,6 +37,16 @@ logger = get_logger(__name__)
 
 
 @dataclass
+class AgentRun:
+    """One agent's completed run, as observed by the coordinator."""
+
+    attack_type: str
+    probes: int = 0
+    raw_findings: List[AgentFinding] = field(default_factory=list)    # before validation
+    error: str = ""                                                   # non-empty = crashed
+
+
+@dataclass
 class ScanOutcome:
     """Structured result of one ``Coordinator.run`` — for a driver that dispatches agents and
     re-plans on the result (the copilot acting as the coordinator). Assembled entirely from data
@@ -49,6 +59,9 @@ class ScanOutcome:
     suggested_followups: List[str] = field(default_factory=list)      # evidence_router implications
     blockers: List[str] = field(default_factory=list)                 # stable codes (below)
     needs: List[str] = field(default_factory=list)                    # e.g. "auth-refresh"
+    # What each dispatched agent did, before validation. Lets a caller tell "tested and
+    # clean" apart from "never tested", "crashed" or "signal seen but not confirmed".
+    agent_runs: List["AgentRun"] = field(default_factory=list)
 
 
 @dataclass
@@ -62,6 +75,7 @@ class _OutcomeSink:
     suggested_followups: List[str] = field(default_factory=list)
     blockers: List[str] = field(default_factory=list)
     needs: List[str] = field(default_factory=list)
+    agent_runs: List[AgentRun] = field(default_factory=list)
 
 
 # ── Activity log ───────────────────────────────────────────────────────────
@@ -99,6 +113,15 @@ Selection rules:
   Select only when canary probes showed signal OR the response reveals evidence of the relevant
   backend (DB errors → sqli, file paths → lfi, template rendering → ssti, XML/SOAP → xxe).
   Never select injection types just because the param name sounds injectable.
+
+- OTHER QUERY LANGUAGES (ldap, xpath):
+  ldap: select for sign-in forms and for searches of people, groups or contacts.
+  xpath: select when the application reads its data from XML (XML answers, SOAP, an XML error).
+  Both agents prove the flaw from the logic of the answers, so no canary signal is needed.
+
+- TYPE JUGGLING (type_juggling):
+  Select when the request carries a password, one-time code, token or signature that the server
+  checks, most of all with a JSON body or a PHP application.
 
 - BUSINESS LOGIC (business_logic):
   Select when: the response returns fields the request did NOT send (mass assignment candidates),
@@ -351,6 +374,25 @@ _LONG_TOKEN_RE = _re.compile(r'^[A-Za-z0-9\-_]{32,}$')
 _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 
 
+# All agents share one queue per host. On a target that answers one slow request at a
+# time, agents that need a few requests can lose their turn until the scan budget ends,
+# so the ones that queue many requests for a less common flaw wait for them.
+_SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "sensitive_data"})
+_STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
+
+# Classes that one canary request cannot rule out: a blind flaw shows nothing in the answer,
+# and a filter or an allow-list that stops the canary may still let another form through.
+# The planner sees only "no signal", so it may add checks but not drop these.
+_CANARY_CANNOT_RULE_OUT = ("sqli", "nosql", "ldap", "xpath", "open_redirect", "cmdi", "lfi", "ssrf")
+
+# Names of on/off parameters. Any other name with the value 0 or 1 is a number: "?id=1" is
+# the most common injection point there is.
+_FLAG_NAME_RE = _re.compile(
+    r"^(?:is|has|can|show|hide|allow|use|with|no|enable|disable|include|exclude|want)(?:[_-]|[A-Z]|$)|"
+    r"(?i:enabled|disabled|active|flag|debug|verbose|checked|visible|hidden|public|private|"
+    r"confirm|agree|accept|remember|submit|preview|draft|force|dry_?run|async|bool)")
+
+
 def _classify_param(name: str, value: str) -> str:
     """
     Classify a parameter by its name and value into a semantic type.
@@ -363,7 +405,7 @@ def _classify_param(name: str, value: str) -> str:
 
     if not val:
         return "empty"
-    if val in ("true", "false", "1", "0"):
+    if val in ("true", "false") or (val in ("1", "0") and _FLAG_NAME_RE.search(name)):
         return "boolean"
     if _NUMERIC_RE.match(val):
         return "numeric_id"
@@ -403,11 +445,11 @@ _ADMIN_PATH_RE_BFLA = _re.compile(r"/(?:admin|manage|console|backoffice|internal
 _VERSION_RE_BFLA = _re.compile(r"^(.*?)/v(\d+)(/.*|$)", _re.IGNORECASE)
 
 _PARAM_ATTACK_MAP: Dict[str, List[str]] = {
-    "numeric_id": ["sqli", "idor", "business_logic"],
+    "numeric_id": ["sqli", "idor", "business_logic", "xpath"],
     "uuid":       ["idor", "business_logic"],
     "path":       ["lfi", "ssrf", "cmdi", "open_redirect"],
-    "search":     ["sqli", "xss", "ssrf", "lfi", "open_redirect"],
-    "string":     ["sqli", "xss", "ssrf", "lfi", "ssti", "cmdi", "open_redirect"],
+    "search":     ["sqli", "xss", "ssrf", "lfi", "open_redirect", "ldap", "xpath"],
+    "string":     ["sqli", "xss", "ssrf", "lfi", "ssti", "cmdi", "open_redirect", "ldap", "xpath"],
     "json":       ["sqli", "nosql", "business_logic", "prototype_pollution"],
     "token":      ["jwt"],  # cryptographic token — the JWT VulnAgent (round 3-E)
                             # tests verification bypasses on `?token=<jwt>` params;
@@ -415,7 +457,7 @@ _PARAM_ATTACK_MAP: Dict[str, List[str]] = {
     "boolean":    ["prototype_pollution"],  # value flips ARE the pollution surface —
                         # injection classes genuinely don't apply, but flipping a
                         # boolean while polluting Object.prototype is a real pattern
-    "empty":      ["sqli", "xss"],  # try basic canaries on empty params
+    "empty":      ["sqli", "xss", "ldap", "xpath"],  # try basic canaries on empty params
 }
 
 # Canary payloads for the pre-probe pass — 1 fast payload per attack type.
@@ -1012,6 +1054,10 @@ def _select_attack_types_for_params(
         ptype = _classify_param(pname, pval)
         for at in _PARAM_ATTACK_MAP.get(ptype, []):
             candidate_types.add(at)
+        # A name such as "uid" reads as a numeric id, but with text in it, it is how a
+        # directory is searched.
+        if ptype == "numeric_id" and pval and not str(pval).isdigit():
+            candidate_types.add("ldap")
 
     # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
     # A body param named `id` holding an opaque seed string classifies as
@@ -1141,13 +1187,25 @@ def _select_attack_types_for_params(
         # each self-gating) and Blazor (the agent probes base-URL assets and bails
         # fast when the app is not Blazor) are cheap GET-side additions.
         candidate_types.update(["discovery", "blazor"])
+        # Opens a browser only when a page script reads a global that HTML can replace.
+        if "text/html" in {k.lower(): v for k, v in (target.headers or {}).items()}.get("accept", ""):
+            candidate_types.add("dom_clobbering")
 
     # MFA/OTP verification endpoints — dedicated agent for rate-limit and bypass tests
     if _is_mfa_endpoint(target.url):
         candidate_types.add("mfa_bypass")
 
+    # A request that carries a password, code or signature: is it compared by type?
+    from dast.agents.type_juggling_agent import secret_params
+    if secret_params(target):
+        candidate_types.add("type_juggling")
+
     # Always include secrets scanning — passive, low noise
     candidate_types.add("sensitive_data")
+
+    # DNS aliases that nobody holds: each host is looked at once per run, and only DNS is
+    # asked unless the alias ends at a known provider.
+    candidate_types.add("subdomain_takeover")
 
     # CORS validation (4-A) — one crafted-Origin probe per endpoint; the agent
     # returns after the first probe unless an attacker origin is reflected.
@@ -1422,6 +1480,7 @@ class Coordinator:
             suggested_followups=list(sink.suggested_followups),
             blockers=list(sink.blockers),
             needs=list(sink.needs),
+            agent_runs=list(sink.agent_runs),
         )
 
     @classmethod
@@ -1436,7 +1495,7 @@ class Coordinator:
         ledger is what later makes "ran and found nothing" readable as EXAMINED
         instead of silently implying clean."""
         from urllib.parse import urlparse as _up
-        _host = _up(target.url).hostname or ""
+        _host = coverage_ledger.host_key(target.url)
         _path = _up(target.url).path or "/"
         _operation = _extract_operation(target)
         for agent in agents:
@@ -1505,8 +1564,25 @@ class Coordinator:
         # These endpoints process cryptographic tokens (SAML assertions, OIDC codes,
         # session cookies) that are validated before any business logic runs.
         # Injecting SQL/LFI/XSS payloads into them produces only 302/400 noise.
-        if _is_auth_endpoint(target.url):
+        # The application's own user and password form is the exception: see sign_in.py.
+        _sign_in = _is_auth_endpoint(target.url) and not target.sign_in_part
+        if _sign_in and (target.test_sign_in or target.only_attack_types):
+            from dast.ai.sign_in import parts as _sign_in_parts
+            _parts = _sign_in_parts(target, target.only_attack_types)
+            _found: List[AgentFinding] = []
+            for _part in _parts:
+                _found += await cls._run_inner(
+                    _part, client, collaborator, use_llm_planner=use_llm_planner, model_id=model_id,
+                    confidence_threshold=confidence_threshold, session_intelligence=session_intelligence,
+                    collected=collected, outcome_sink=outcome_sink, use_llm_validator=use_llm_validator)
+            if _parts:
+                return _found
+        if _sign_in:
             _log_reason = "Skipping scan — auth/SSO endpoint detected by path"
+            from dast.ai.sign_in import parts as _sign_in_parts
+            if _sign_in_parts(target):
+                _log_reason = ("Sign-in form NOT tested. To test its user name for injection, turn on "
+                               "'Test sign-in forms' in the scan settings")
             from dast.proxy.plugin_manager import log_event as _le_auth
             _le_auth("coordinator", "info", _log_reason, url=target.url, source="agent")
             logger.debug("Coordinator early abort: auth endpoint by path", url=target.url)
@@ -1777,6 +1853,9 @@ class Coordinator:
             baseline_abort, baseline_response_summary = await cls._baseline_check(
                 target, client, model_id=model_id or _get_fast()
             )
+            if (target.sign_in_part and baseline_abort
+                    and baseline_abort.startswith(_AUTH_WALL_REASON_PREFIX)):
+                baseline_abort = None  # a sign-in captured with a wrong password is still a query
             if baseline_abort and baseline_abort.startswith(_AUTH_WALL_REASON_PREFIX):
                 # An auth wall is not a structural error (it is session state and
                 # must not blacklist the path), and it is exactly where header-based
@@ -1840,7 +1919,8 @@ class Coordinator:
             from urllib.parse import urlparse as _cov_up
             _cov_gap_lines = coverage_ledger.planner_gap_lines(
                 target.method, _cov_up(target.url).path or "/",
-                _extract_operation(target), candidate_classes=candidate_types)
+                _extract_operation(target), candidate_classes=candidate_types,
+                host=coverage_ledger.host_key(target.url))
             if _cov_gap_lines:
                 coverage_summary = "\n".join(
                     "- " + (wrap_untrusted(line, "coverage_gap", 200) or line)
@@ -1887,6 +1967,11 @@ class Coordinator:
         if not _restricted and "csrf" in candidate_types and "csrf" in cls._registry \
                 and "csrf" not in selected_types:
             selected_types = [*selected_types, "csrf"]
+
+        if not _restricted:
+            selected_types = [*selected_types, *(
+                t for t in _CANARY_CANNOT_RULE_OUT
+                if t in candidate_types and t in cls._registry and t not in selected_types)]
 
         # Caller-requested attack focus (e.g. run_scan recommended by the evidence
         # router for an LLM endpoint -> guarantee llm_injection runs). Additive, so
@@ -1987,6 +2072,10 @@ class Coordinator:
         dispatch_started = time.monotonic()
 
         async def _run_and_tag(agent: VulnAgent) -> Tuple[VulnAgent, List[AgentFinding]]:
+            if agent.attack_type in _STARTS_AFTER_SHORT_AGENTS:
+                short = [t for a, t in zip(agents, agent_tasks) if a.attack_type in _SHORT_AGENTS]
+                if short:
+                    await asyncio.wait(short)
             result = await agent.run_safe(target, client, collaborator)
             findings_out = result if isinstance(result, list) else []
             logger.info("Agent finished", url=target.url, agent=agent.attack_type,
@@ -2009,6 +2098,13 @@ class Coordinator:
                 agent, findings = await completed
                 agent_raw[agent.attack_type] = findings
                 raw_findings.extend(findings)
+                if outcome_sink is not None:
+                    outcome_sink.agent_runs.append(AgentRun(
+                        attack_type=agent.attack_type,
+                        probes=int(getattr(agent, "probe_count", 0) or 0),
+                        raw_findings=list(findings),
+                        error=str(getattr(agent, "error", "") or ""),
+                    ))
 
                 # Deterministic findings (time-based SQLi, LFI match, secrets)
                 # bypass LLM validation; all others go through the 3-stage
@@ -2062,6 +2158,10 @@ class Coordinator:
                                 elapsed_s=round(time.monotonic() - dispatch_started, 1),
                                 probes=int(getattr(agent, "probe_count", 0) or 0))
                     task.cancel()
+                    # Cut off before its first request: not tested.
+                    if (not getattr(agent, "probe_count", 0) and agent.attack_type not in canary_probed_types
+                            and agent.attack_type in (target.attempted_attack_types or [])):
+                        target.attempted_attack_types.remove(agent.attack_type)
 
         # Write back scan results to session intelligence
         if host_intel is not None and session_intelligence is not None:
@@ -2801,7 +2901,10 @@ class Coordinator:
             # Agents still have to prove each finding, so breadth costs time, not
             # precision. Mining stays OFF: it is an LLM decision.
             fallback = _no_llm_fallback_types(signal_attack_types, candidate_types)
-            return fallback or list(cls._registry.keys()), "LLM failed — full candidate fallback", False
+            from dast.ai.bedrock_client import AiContentBlockedError
+            why = ("the AI model refused this request (safety classifier); use another model"
+                   if isinstance(e, AiContentBlockedError) else "LLM failed")
+            return fallback or list(cls._registry.keys()), f"{why} — full candidate fallback", False
 
         # Reached only if invoke_json succeeded but returned no "agents" key.
         # Fall back to the full candidate set rather than a narrow signal subset.

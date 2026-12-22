@@ -60,6 +60,33 @@ uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa.yaml 
 LLM validator is off (not scored as confirmed TP or FP). False positives are scored per
 endpoint against that endpoint's `expect` set.
 
+## Fixed twins
+
+A scanner that reports everything has perfect recall, so the flaws are measured next to the
+same routes without them. In these specs every `expect` is empty and any confirmed finding
+is a false positive:
+
+| Spec | Target |
+|---|---|
+| `ground_truth/dvwa_fixed.yaml` | DVWA at level `impossible`, same container |
+| `ground_truth/vampi_fixed.yaml` | VAmPI started with `vulnerable=0`: `docker compose -f tests/live/docker-compose.yml up -d vampi-fixed` |
+| `ground_truth/lab.yaml` | `uv run python -m tests.live.lab_app`: LDAP, XPath, SQL, loose comparison and DOM clobbering, each with its fixed twin |
+
+`ground_truth/juiceshop_sign_in.yaml` measures the optional test of sign-in forms. A spec
+turns on options that are off by default with `scan_config`.
+
+```bash
+uv run python -m tests.live.vuln_bench --spec tests/live/ground_truth/dvwa_fixed.yaml \
+  --deterministic --max-false-positives 0
+```
+
+## Comparing two runs
+
+The images are pinned by digest, and the JSON result records under `provenance` the commit,
+whether there were uncommitted changes, the target's image, and the models, calls and cost
+of the LLM. `--same-as earlier.json` makes the run fail when its outcome differs from an
+earlier one; duration and provenance are not compared.
+
 ## Use a fresh proxy
 
 The harness disables auto-scan so the scan queue holds only the entries it

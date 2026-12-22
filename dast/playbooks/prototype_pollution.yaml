@@ -1,0 +1,19 @@
+attack_type: prototype_pollution
+title: Prototype pollution
+use_when: JSON is merged into objects in Node.js, or the address is parsed into an object in the browser.
+steps:
+- Run prototype_pollution_probe.
+- Use a harmless property that changes something visible, such as the JSON indentation or the status of
+  an error.
+- Test `__proto__` and `constructor.prototype`, in the body and in the query.
+- 'Undo the change: send the original value, and tell the operator if it stays.'
+proof: A later request that did not send the property shows its effect.
+not_proof:
+- The property comes back in the same object
+tools:
+- prototype_pollution_probe
+- dispatch_agents
+- send_request
+related:
+- business_logic
+- xss

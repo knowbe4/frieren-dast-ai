@@ -637,3 +637,44 @@ def test_header_parsers_keep_a_header_named_proto(make_dashboard):
     assert keys["gql"] == ["__proto__", "X-A"]
     assert keys["json"] == '{"__proto__":"a"}'
     assert errors == []
+
+
+def test_coverage_plan_waive_and_undo_with_hostile_rows(make_dashboard):
+    """The list of untested classes escapes captured text, and a waiver is saved
+    with the operator's reason and can be undone from the same button."""
+    from playwright.sync_api import sync_playwright
+
+    from dast.coverage import ledger
+    from dast.proxy.session_store import SessionStore
+
+    store = SessionStore()
+    eid = store.new_entry("GET", "https://app.test/search?q=shoes", {}, None)
+    store.complete_entry(eid, 200, {"content-type": "text/html"}, b"<html>ok</html>", 1.0)
+    bad = store.new_entry("GET", "https://app.test/p" + _js_breakout("path") + "?q=shoes", {}, None)
+    store.complete_entry(bad, 200, {"content-type": "text/html"}, b"<html>ok</html>", 1.0)
+    ledger.reset()
+    ledger.record("GET", "app.test", "/search", "search", _ATTR_BREAKOUT[:60], "needs_follow_up",
+                  reason=_marker("coverage_reason"))
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            errors: list = []
+            page.on("pageerror", lambda exc: errors.append(str(exc)))
+            page.on("dialog", lambda d: d.accept("agreed with the client"))
+            page.goto(make_dashboard(store), wait_until="load")
+            page.evaluate("loadCoveragePlan()")
+            page.wait_for_function("document.querySelectorAll('#ai-coverage-plan button').length > 3")
+            assert page.evaluate(_BROKEN_HANDLERS_JS) == []
+            page.evaluate("""() => { const i = _covPlan.findIndex(s => s.path === '/search');
+                return waiveCoverage(i, _covPlan[i].classes.findIndex(c => c.risk_area === 'xss')); }""")
+            (row,) = [r for r in ledger.current_rows() if r.outcome == ledger.WAIVED]
+            assert (row.risk_area, row.reason) == ("xss", "agreed with the client")
+            page.evaluate("""() => { const i = _covPlan.findIndex(s => s.path === '/search');
+                return waiveCoverage(i, _covPlan[i].classes.findIndex(c => c.risk_area === 'xss')); }""")
+            assert not [r for r in ledger.current_rows() if r.outcome == ledger.WAIVED]
+            assert page.evaluate("[window.__pwned || null, window.__pwn || null]") == [None, None]
+            browser.close()
+            assert errors == []
+    finally:
+        ledger.reset()

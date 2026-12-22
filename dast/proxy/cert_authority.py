@@ -22,6 +22,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
+from dast.utils.logger import get_logger
+from dast.utils.private_files import tighten, write_private
+
+logger = get_logger(__name__)
+
 _CA_DIR = Path.home() / ".dast-ai"
 _CA_KEY_PATH = _CA_DIR / "ca.key"
 _CA_CERT_PATH = _CA_DIR / "ca.crt"
@@ -56,6 +61,11 @@ class CertAuthority:
         _CA_DIR.mkdir(parents=True, exist_ok=True)
 
         if _CA_KEY_PATH.exists() and _CA_CERT_PATH.exists():
+            if tighten(_CA_KEY_PATH):
+                logger.warning("CA private key was accessible to other accounts on this machine; "
+                               "access is now restricted. If the machine is shared, delete ca.key "
+                               "and ca.crt, restart, and trust the new certificate instead",
+                               path=str(_CA_KEY_PATH))
             self._ca_key_pem = _CA_KEY_PATH.read_bytes()
             self._ca_cert_pem = _CA_CERT_PATH.read_bytes()
             self._ca_key = serialization.load_pem_private_key(self._ca_key_pem, password=None)
@@ -97,7 +107,7 @@ class CertAuthority:
         )
         cert_pem = cert.public_bytes(serialization.Encoding.PEM)
 
-        _CA_KEY_PATH.write_bytes(key_pem)
+        write_private(_CA_KEY_PATH, key_pem)
         _CA_CERT_PATH.write_bytes(cert_pem)
 
         self._ca_key = key

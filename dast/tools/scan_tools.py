@@ -122,6 +122,15 @@ async def _enqueue_and_wait(store, scan_queue, scan_queue_state, entry,
         raw_findings = [f for f in (scanned.findings or []) if f.get("title")]
         outcome = getattr(scanned, "scan_outcome", None)
 
+    queue_item = next((i for i in list(getattr(scan_queue_state, "completed", None) or [])
+                       if i.get("id") == entry.id), {})
+    if (completed and not scan_result and not raw_findings
+            and queue_item.get("status") in ("skipped", "cancelled", "error")):
+        # Nothing was tested: "safe" here would close an endpoint nobody looked at.
+        return {"ok": False, "url": entry.url, "method": entry.method, "entry_id": entry.id,
+                "status": f"not tested ({queue_item['status']})",
+                "error": str(queue_item.get("reason") or "the scan did not run")[:300]}
+
     findings = [_compact_finding(f) for f in raw_findings[:_MAX_FINDINGS_RETURNED]]
     result: Dict[str, Any] = {
         "ok": True,

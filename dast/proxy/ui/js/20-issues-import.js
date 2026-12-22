@@ -216,7 +216,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'AI validated',passive:'Passive',imported:'Imported',
     browser:'Browser confirmed',time_based:'Time-based',oob_callback:'OOB callback',
     error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',
-    response_diff:'Response diff',pattern:'Pattern match',unvalidated:'Needs review',
+    response_diff:'Response diff',pattern:'Pattern match',unvalidated:'Needs review',copilot:'AI reported',
     // legacy single-string values
     'passive+ai':'Passive+AI',
   };
@@ -224,7 +224,7 @@ function _buildIssueCard(host, f, globalIdx) {
     ai:'vbdg-ai',passive:'vbdg-passive',imported:'vbdg-imported',
     browser:'vbdg-browser',time_based:'vbdg-time_based',oob_callback:'vbdg-oob_callback',
     error_pattern:'vbdg-error_pattern',file_match:'vbdg-file_match',secret_pattern:'vbdg-secret_pattern',
-    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',unvalidated:'vbdg-unvalidated',
+    response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',unvalidated:'vbdg-unvalidated',copilot:'vbdg-unvalidated',
     'passive+ai':'vbdg-pai',
   };
   const vBadge = _vbyList.map(v => {
@@ -242,13 +242,13 @@ function _buildIssueCard(host, f, globalIdx) {
   // 5-B-5: POE proof level + retest verdict badges (server computes `poe` on
   // every /api/findings row; retest_state arrives after a retest runs).
   const poeBadge = (f.poe != null && f.poe >= 2)
-    ? `<span class="vbdg vbdg-imported" title="Proof-of-Exploit level: 2 evidence linked · 3 validated · 4 impact demonstrated">POE-${f.poe}</span>`
+    ? `<span class="vbdg vbdg-imported" title="Proof-of-Exploit level: 2 evidence linked, not independently verified · 3 validated · 4 impact demonstrated">POE-${f.poe}</span>`
     : '';
   const _rt = f.retest_state;
   const _rtLabel = { still_reproducible: 'Still-reproducible', fixed: 'Fixed (retest)', cannot_confirm: 'Cannot-confirm' };
   const retestBadge = (_rt && _rt.verdict)
     ? `<span class="vbdg ${_rt.verdict === 'fixed' ? 'vbdg-dismissed' : (_rt.verdict === 'still_reproducible' ? 'vbdg-oob_callback' : 'vbdg-pattern')}"
-        title="Retest ${esc(_rt.at || '')}: proof request replayed — ${esc(_rt.verdict)}${_rt.status ? ' (HTTP ' + esc(_rt.status) + ')' : ''}">${_rtLabel[_rt.verdict] || esc(_rt.verdict)}</span>`
+        title="Retest ${esc(_rt.at || '')}: ${esc(_rt.reason || _rt.verdict)}${_rt.status ? ' (HTTP ' + esc(_rt.status) + ')' : ''}">${_rtLabel[_rt.verdict] || esc(_rt.verdict)}</span>`
     : '';
   const importStatus = f.import_status;
   const _importTip = esc(f.reasoning || '');
@@ -367,7 +367,7 @@ function _buildIssueCard(host, f, globalIdx) {
     : '';
   const retestBtn = (hasRealEntry && !f.dismissed)
     ? `<button class="tbtn" id="rtbtn-${uid}" style="font-size:9px;padding:1px 7px;flex-shrink:0;color:var(--acc2,var(--acc))"
-        title="Replay the proof request against the live target — verdict: Still-reproducible / Fixed / Cannot-confirm (original evidence preserved)"
+        title="Run this finding's attack class again on the live target, with controls — verdict: Still-reproducible / Fixed / Cannot-confirm (original evidence preserved). Can take a few minutes."
         onclick="event.stopPropagation();retestFinding(${jsArg(entryId)},${fidx},${jsArg(uid)})">Retest</button>`
     : '';
   const dismissBtn = f.dismissed
@@ -473,7 +473,7 @@ async function retestFinding(entryId, fidx, uid) {
     const d = await r.json();
     if (!r.ok) { showToast(d.error || 'Retest failed', 'error'); return; }
     const label = { still_reproducible: 'Still-reproducible', fixed: 'Fixed', cannot_confirm: 'Cannot-confirm' }[d.verdict] || d.verdict;
-    showToast('Retest: ' + label);
+    showToast('Retest: ' + label + (d.reason ? ' — ' + d.reason : ''));
     _buildIssuesList();
     _renderIssuesPage();
   } catch (e) {

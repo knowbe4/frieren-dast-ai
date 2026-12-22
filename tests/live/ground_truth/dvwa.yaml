@@ -17,6 +17,7 @@
 target:
   name: dvwa
   base_url: http://127.0.0.1:8081
+  container: frieren-dvwa
   # Named auth flow implemented in vuln_bench.py (_authenticate_dvwa):
   # GET login.php -> extract user_token -> POST credentials -> set security cookie.
   auth:

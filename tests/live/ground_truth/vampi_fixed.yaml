@@ -1,0 +1,24 @@
+# The route of vampi.yaml with VAmPI started in its fixed mode (vulnerable=0): the name is
+# a bound parameter there, so every confirmed finding is a false positive.
+#
+#   docker compose -f tests/live/docker-compose.yml up -d vampi-fixed
+#   curl http://127.0.0.1:5002/createdb
+
+target:
+  name: vampi-fixed
+  base_url: http://127.0.0.1:5002
+  container: frieren-vampi-fixed
+  auth:
+    type: none
+
+scope:
+  host: 127.0.0.1
+  port: "5002"
+
+ignore_attack_types:
+  - passive
+
+endpoints:
+  - path: /users/v1/name1
+    method: GET
+    expect: []

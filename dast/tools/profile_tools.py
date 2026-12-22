@@ -32,9 +32,17 @@ async def _list_login_profiles(ctx: ToolContext, args: Dict[str, Any]) -> Dict[s
         if host:
             from dast.profiles.store import resolve_for_host
             profile = resolve_for_host(host)
-            return {"ok": True, "profiles": [profile.to_public_dict()] if profile else []}
-        from dast.profiles.store import list_profiles
-        return {"ok": True, "profiles": [p.to_public_dict() for p in list_profiles()]}
+            profiles = [profile] if profile else []
+        else:
+            from dast.profiles.store import list_profiles
+            profiles = list_profiles()
+        out: Dict[str, Any] = {"ok": True, "profiles": [p.to_public_dict() for p in profiles]}
+        get_sessions = getattr(getattr(ctx, "store", None), "get_named_sessions", None)
+        saved = [s.name for s in get_sessions()] if get_sessions else []
+        if saved:  # an empty profile list does not mean that nobody is logged in
+            out["saved_sessions"] = saved
+            out["note"] = "saved_sessions are already logged in; list_login_sessions shows their hosts."
+        return out
     except Exception as exc:
         return {"ok": False, "error": f"listing profiles failed: {str(exc)[:200]}"}
 

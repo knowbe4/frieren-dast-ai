@@ -136,6 +136,18 @@ def test_service_restores_and_resumes(monkeypatch):
     assert service.get("abc123def456")["_restored"] is False
 
 
+def test_session_that_reached_an_endpoint_is_saved_and_restored():
+    # A set inside a dict used to make the whole file fail to save.
+    from dast.proxy.api.copilot_service import CopilotService
+    session = _fake_session()
+    session["engine"]._ok_endpoints = {"shop.test": {"/a", "/b"}}
+    session["engine"]._primed_subapps = {("shop.test", "/app")}
+    assert copilot_persist.save_snapshot("abc123def456", session) is True
+    engine = CopilotService(SimpleNamespace(store=None)).get("abc123def456")["engine"]
+    assert engine._ok_endpoints == {"shop.test": {"/a", "/b"}}
+    assert engine._primed_subapps == {("shop.test", "/app")}
+
+
 def test_service_resume_interactive_and_unknown():
     from dast.proxy.api.copilot_service import CopilotService
     ctx = SimpleNamespace(store=None, settings=None)

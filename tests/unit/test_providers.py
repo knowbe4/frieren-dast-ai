@@ -87,6 +87,56 @@ def test_anthropic_passthrough_strips_version_and_sets_headers(patch_http):
     assert call["json"]["model"] == "claude-opus-4-8"
 
 
+def _forced_body():
+    return {"max_tokens": 500, "temperature": 0, "system": "sys", "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "emit_result", "input_schema": {}}],
+            "tool_choice": {"type": "tool", "name": "emit_result"}}
+
+
+def _sent(patch_http, model):
+    fake = patch_http(_FakeResponse(200, {"content": [], "stop_reason": "end_turn"}))
+    body = _forced_body()
+    providers.invoke_anthropic(body, model_id=model, api_key="k", base_url="https://x")
+    assert body == _forced_body()       # a fallback model gets the original request
+    return fake.calls[0]["json"]
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-sonnet-4-20250514",
+                                   "claude-3-5-sonnet-20241022", "my-proxy-model"])
+def test_models_that_accept_the_request_get_it_unchanged(patch_http, model):
+    assert _sent(patch_http, model) == {**_forced_body(), "model": model}
+
+
+def test_newer_models_get_only_what_they_accept(patch_http):
+    sent = _sent(patch_http, "claude-opus-4-8")         # no sampling; does not think unless asked
+    assert "temperature" not in sent and sent["max_tokens"] == 500 and sent["tool_choice"]["type"] == "tool"
+    sent = _sent(patch_http, "claude-sonnet-5")         # also thinks inside max_tokens
+    assert "temperature" not in sent and sent["max_tokens"] > 4000 and sent["tool_choice"]["type"] == "tool"
+    for model in ("claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"):      # and no forced tool
+        sent = _sent(patch_http, model)
+        assert "temperature" not in sent and sent["tool_choice"] == {"type": "auto"}
+        assert sent["system"][0]["text"] == "sys" and "emit_result" in sent["system"][-1]["text"]
+
+
+@pytest.mark.parametrize("model,url,asked", [
+    ("claude-opus-5-6", "https://api.anthropic.com", True), ("claude-sonnet-5-6", "https://api.anthropic.com/", True),
+    ("claude-sonnet-5", "https://api.anthropic.com", False), ("claude-haiku-5-5", "https://api.anthropic.com", False),
+    ("claude-opus-5-6", "https://proxy.example", False)])
+def test_declined_requests_use_the_api_fallback_where_it_exists(patch_http, model, url, asked):
+    fake = patch_http(_FakeResponse(200, {"content": []}))
+    providers.invoke_anthropic(_forced_body(), model_id=model, api_key="k", base_url=url)
+    call = fake.calls[0]
+    assert (call["json"].get("fallbacks") == "default") == asked == ("anthropic-beta" in call["headers"])
+
+
+def test_refusal_with_http_200_is_a_safety_block(patch_http):
+    from dast.ai.bedrock_client import _is_safety_classifier_block
+    patch_http(_FakeResponse(200, {"content": [], "stop_reason": "refusal", "stop_details": {"category": "cyber"}}))
+    with pytest.raises(providers.ProviderError, match="cyber") as error:
+        providers.invoke_anthropic(_forced_body(), model_id="claude-opus-5-6", api_key="k", base_url="https://x")
+    assert _is_safety_classifier_block(error.value.status_code, str(error.value))
+
+
 def test_anthropic_missing_key_raises(patch_http):
     with pytest.raises(providers.ProviderError):
         providers.invoke_anthropic({}, model_id="m", api_key="", base_url="https://x")

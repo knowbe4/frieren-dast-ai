@@ -109,6 +109,16 @@ Choose it in Settings > AI & Models > Out-of-band Collaborator:
 Extras > Interactions tab and the `oob_generate` tool always use interactsh:
 `INTERACTSH_SERVER` first, then the public servers.
 
+## Checks that are off by default
+
+| Check | Turn it on | Why it is off |
+|---|---|---|
+| Sign-in forms | Settings > AI & Models > Test sign-in forms | Every probe is a sign-in attempt. The user name is tested with the captured password; at most a few wrong passwords are sent for the captured user. An application that allows one session per user may sign you out. Single sign-on routes are never tested. |
+| Same flaw on similar endpoints | Settings > AI & Models > After a proven finding... | Sends more requests |
+| Vulnerable JavaScript libraries | Plugins > `vulnerable-components` | Sends library names and versions to osv.dev |
+
+When a sign-in form is skipped, the log says so. Skipped means not tested, not safe.
+
 ## Match and replace
 
 Settings > Scope & Rules > Match & Replace rewrites requests and responses. Rules are

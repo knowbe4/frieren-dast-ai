@@ -131,3 +131,29 @@ async def test_no_response_returns_no_findings():
         findings = await SecretsAgent().run(target, MagicMock())
 
     assert findings == []
+
+
+_JWT = "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_body,response,found", [
+    ('{"email": "a@b.test", "password": "x"}', '{"token": "0123456789abcdef"}', False),
+    ('{"email": "a@b.test", "password": "x"}', '{"access_token": "%s"}' % _JWT, False),
+    ('{"query": "mutation($p:String!){login(user:\\"a\\",password:$p){token}}"}', '{"token": "0123456789abcdef"}', False),
+    ("grant_type=refresh_token&refresh_token=x", '{"access_token": "0123456789"}', False),
+    ('{"email": "a@b.test", "password": "x"}', '{"token": "0123456789abcdef", "password": "hunter22"}', True),
+    ('{"email": "a@b.test", "password": "x"}', '{"api_key": "0123456789"}', True),
+    ('{"id": 4}', '{"token": "0123456789abcdef"}', True),
+    (None, '{"token": "0123456789abcdef"}', True),
+    (None, '{"shares": [{"token": "ONDykpzg", "hasPassword": true}]}', False),
+])
+async def test_token_that_a_login_answers_with_is_not_a_leak(request_body, response, found):
+    target = _target("https://example.com/login", "POST")
+    target.body = request_body
+
+    async def fake_send(client, method, url, headers, body):
+        return _resp(200, response)
+
+    with patch("dast.agents.secrets_agent._send", side_effect=fake_send):
+        assert bool(await SecretsAgent().run(target, MagicMock())) is found

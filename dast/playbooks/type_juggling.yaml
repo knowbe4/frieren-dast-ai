@@ -1,0 +1,19 @@
+attack_type: type_juggling
+title: Loose comparison
+use_when: A password, code, token or signature is compared, above all in PHP or with a JSON body.
+steps:
+- Run the type_juggling agent on a captured request that was accepted.
+- Send `true`, `0`, an empty list and an object in place of the text.
+- In a form, turn `code=x` into `code[]=x`.
+- 'Send a wrong text and `false` as controls: both must be refused.'
+proof: The other type is accepted like the valid value, while the controls are refused.
+not_proof:
+- 'Every value is accepted: the check is missing, which is another flaw'
+- An error about the type
+tools:
+- dispatch_agents
+- send_request
+- diff_responses
+related:
+- auth_bypass
+- nosql

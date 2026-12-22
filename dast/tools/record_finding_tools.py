@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
+from dast.utils.local_target import is_captured_local_target
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -33,14 +34,16 @@ _PLACEHOLDER_HOSTS = frozenset({
 })
 
 
-def _is_placeholder_url(url: str) -> bool:
+def _is_placeholder_url(url: str, store: Any = None) -> bool:
     u = (url or "").strip()
     if not u:
         return True
     host = (urlparse(u).hostname or "").lower().strip("<>")
     if not host:
         return True
-    return host in _PLACEHOLDER_HOSTS or host.startswith("unknown")
+    if host in _PLACEHOLDER_HOSTS or host.startswith("unknown"):
+        return not is_captured_local_target(store, u)
+    return False
 
 
 def _default_url_from_history(ctx: ToolContext) -> Optional[str]:
@@ -80,19 +83,43 @@ _REJECTION_STATUS_RE = re.compile(
     r"(?:response|status|http|returned|got|code)\D{0,16}\b(?:401|403)\b", re.IGNORECASE)
 
 
-def _reject_reason(title: str, evidence: str, reasoning: str) -> Optional[str]:
+_TOKEN_CLAIM_MARKERS = ("jwt", "alg:none", "alg: none", "algorithm confusion", "unsigned token", "no signature")
+
+
+def _cites_accepted_responses(store: Any, args: Dict[str, Any], url: str) -> bool:
+    """At least two cited, captured 2xx responses on the finding's own route: the 401/403 in
+    the text is then the refused control of a bypass, not its result."""
+    cited = args.get("evidence_entry_ids")
+    if store is None or not isinstance(cited, list):
+        return False
+    target, accepted = urlparse(url), 0
+    for entry_id in {str(raw or "").strip() for raw in cited}:
+        entry = store.get_entry(entry_id) if entry_id else None
+        if entry is None or not 200 <= (getattr(entry, "response_status", None) or 0) < 300:
+            continue
+        seen = urlparse(entry.url)
+        accepted += (seen.netloc, seen.path) == (target.netloc, target.path)
+    return accepted >= 2
+
+
+def _reject_reason(title: str, evidence: str, reasoning: str, accepted: bool = False) -> Optional[str]:
     """Refuse a self-contradicting finding: evidence showing an infra error, or a
-    401/403 rejection paired with an acceptance/bypass claim. Returns the reason or None."""
+    401/403 rejection paired with an acceptance/bypass claim. Returns the reason or None.
+    ``accepted``: the finding cites the responses that were accepted. It does not count for
+    a claim about a token, where the usual accepted response is the one to the valid token."""
     text = f"{title}\n{evidence}\n{reasoning}".lower()
     if any(sig in text for sig in _INFRA_ERROR_SIGNATURES):
         return ("the evidence is an AWS SigV4 / API-gateway infrastructure error (a malformed "
                 "Authorization parsed as a signature), not application behavior — this is not a "
                 "vulnerability. Re-send with NO Authorization/headers (auth auto-injects) and "
                 "re-read the response body.")
+    if accepted and not any(m in text for m in _TOKEN_CLAIM_MARKERS):
+        return None
     if _REJECTION_STATUS_RE.search(text) and any(m in text for m in _SUCCESS_CLAIM_MARKERS):
         return ("the evidence shows a 401/403 (an auth-layer rejection) but the finding claims "
                 "acceptance/bypass — a rejection is not acceptance. Read the response BODY and "
-                "re-verify before recording.")
+                "re-verify before recording. If the 401/403 is the negative control, cite in "
+                "evidence_entry_ids at least two captured 2xx responses of this route.")
     return None
 
 # Soft reclassification hint (HINT ONLY — never blocks, never refuses, never mutates the stored
@@ -502,7 +529,7 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
     # url from the most recent in-scope request so a confirmed finding is not lost to a bad host.
     # If it is a placeholder and nothing in-scope is available, reject rather than record under a
     # stand-in host.
-    if _is_placeholder_url(url):
+    if _is_placeholder_url(url, getattr(ctx, "store", None)):
         backfill = _default_url_from_history(ctx)
         if backfill:
             logger.info("record_finding: defaulted url from last in-scope request", url=backfill)
@@ -526,7 +553,8 @@ async def _record_finding(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, A
 
     # Deterministic FP guard: refuse a finding that contradicts its own evidence
     # (infra error, or a 401/403 rejection claimed as an acceptance/bypass).
-    _reject = _reject_reason(title, evidence, str(args.get("reasoning", "")))
+    _reject = _reject_reason(title, evidence, str(args.get("reasoning", "")),
+                             accepted=_cites_accepted_responses(getattr(ctx, "store", None), args, url))
     if _reject:
         logger.info("record_finding refused self-contradicting finding",
                     title=title[:80], reason=_reject[:80])

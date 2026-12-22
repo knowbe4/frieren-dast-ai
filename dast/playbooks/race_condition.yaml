@@ -1,0 +1,18 @@
+attack_type: race_condition
+title: Race conditions
+use_when: 'Something may happen only once or up to a limit: coupons, withdrawals, votes, codes.'
+steps:
+- Do it once in the normal way and read the state.
+- Prepare a state in which exactly one more is allowed.
+- Send a small group of equal requests at the same moment with race_condition_probe.
+- Read the final state and count the effects.
+proof: More effects in the final state than the limit allows.
+not_proof:
+- Several 200 answers with one effect
+- An operation that is meant to be repeatable
+tools:
+- race_condition_probe
+- send_request
+- get_history
+related:
+- business_logic

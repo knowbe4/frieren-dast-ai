@@ -14,6 +14,7 @@ from dast.utils.destructive_paths import destructive_segment
 from dast.proxy.scan_support import detection_method, normalise_dedup_path, update_import_stubs
 from dast.proxy.session_store import is_identity_host
 from dast.proxy.suggestions import record_param_hit
+from dast.utils import scan_window
 from dast.utils.tasks import spawn_tracked
 
 from dast.utils.logger import get_logger
@@ -126,10 +127,37 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             if host:
                 await _ac.release_host_scan_slot(host)
 
+    from dast.triage.variants import VariantHunter
+    variant_hunter = VariantHunter(runner._store, runner._scan_queue, qs)
+    runner.variant_hunter = variant_hunter  # shared, so its limits cover every caller
+
+    _scan_keys_by_entry: dict = {}
+
     async def _attack_one(entry_id: str) -> None:
+        """Run one queued scan inside the authorised hours. A scan stopped by the
+        closing time goes back to the queue: half a scan proves nothing."""
+        # Wait here if paused — enter admission only once we're ready to run
+        await qs.wait_if_paused()
+        await scan_window.wait_until_open()
+        entry = runner._store.get_entry(entry_id)
+        only = getattr(entry, "only_attack_types", None)
+        try:
+            await scan_window.run_inside(_attack_inside_window(entry_id))
+        except scan_window.WindowClosedError as exc:
+            if entry is None or qs.is_cancelled(entry_id):
+                return
+            from dast.proxy.plugin_manager import log_event
+            _scanned_keys.discard(_scan_keys_by_entry.pop(entry_id, None))
+            entry.only_attack_types = only
+            qs.enqueue(entry_id, entry.method, entry.url, entry.host)
+            log_event("scan-worker", "warn", f"Scan stopped and queued again: {exc}",
+                      url=entry.url, source="agent")
+            await runner._scan_queue.put(entry_id)
+
+    async def _attack_inside_window(entry_id: str) -> None:
         from dast.proxy.plugin_manager import log_event
 
-        # Wait here if paused — enter admission only once we're ready to run
+        # The queue may have been paused while this scan waited for the window.
         await qs.wait_if_paused()
 
         # Check cancellation before acquiring any slot
@@ -222,6 +250,13 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # move it after the worker started.
             target = _entry_to_check_target(entry, store=runner._store,
                                             proxy_port=runner._proxy_port)
+            # A restriction to given classes is for this one scan. Left on the entry,
+            # every later scan of the endpoint would silently test only those.
+            entry.only_attack_types = None
+            if target:
+                from dast.agents.subdomain_takeover_agent import related_hosts
+                target.related_hosts = related_hosts(entry, runner._settings.is_in_scope)
+                target.test_sign_in = bool(runner._engine_config.get("test_sign_in", False))
             if not target:
                 segment = destructive_segment(entry.url)
                 if segment:
@@ -251,6 +286,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 qs.finish(entry_id, 0, "skipped", "Duplicate — same endpoint+operation already scanned this session")
                 return
             _scanned_keys.add(scan_key)
+            _scan_keys_by_entry[entry_id] = scan_key
 
             # Host circuit breaker: if this host was already confirmed
             # unreachable this session, skip immediately instead of spending a
@@ -347,6 +383,9 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 return
             except Exception as e:
                 from dast.ai.bedrock_client import AiUnavailableError
+                if isinstance(e, scan_window.WindowClosedError):
+                    qs.finish(entry_id, 0, "cancelled", str(e))
+                    return   # _attack_one queues it again
                 if isinstance(e, AiUnavailableError):
                     logger.warning("AI unavailable — pausing scan queue", error=str(e))
                     log_event("scan-worker", "warn",
@@ -405,7 +444,8 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     from dast.coverage import ledger as _cov_ledger
                     _cov_rows = _cov_ledger.entries_for(
                         target.method, _cov_up(target.url).path or "/",
-                        _extract_operation(target))
+                        _extract_operation(target),
+                        host=_cov_ledger.host_key(target.url))
                     if _cov_rows:
                         entry.coverage_ledger = [e.as_dict() for e in _cov_rows]
                 except Exception as _led_exc:
@@ -492,6 +532,18 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                               url=entry.url, source="agent")
                 logger.warning("Active scan: VULNERABLE", url=entry.url,
                                confirmed=n_confirmed, needs_review=n_held)
+                # Before finish(), so the queue never looks drained in between.
+                if runner._engine_config.get("variant_hunt", False):
+                    for f in findings:
+                        if getattr(f, "needs_review", False):
+                            continue
+                        for variant in await variant_hunter.hunt(
+                                entry, {"attack_type": f.attack_type, "parameter": f.parameter},
+                                runner._settings.is_in_scope):
+                            log_event("scan-worker", "info",
+                                      f"Checking a similar endpoint for {variant.attack_type} "
+                                      f"({variant.why}): {variant.entry.method} {variant.entry.url}",
+                                      url=variant.entry.url, source="agent")
                 qs.finish(entry_id, len(findings), "vulnerable")
             else:
                 runner._store.add_finding(entry_id, {}, "safe")

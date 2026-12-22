@@ -1168,6 +1168,14 @@
               Use probe-diff pre-analysis (break/repair pairs classify injection context before agents run)
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--txt);cursor:pointer">
+              <input type="checkbox" id="sc-variant-hunt" style="accent-color:var(--acc)">
+              After a proven finding, scan similar endpoints for the same flaw (sends more requests)
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--txt);cursor:pointer" title="Injection in the user name, with the captured password, plus a few wrong passwords for the captured user. Applications that allow one session per user may sign you out.">
+              <input type="checkbox" id="sc-test-sign-in" style="accent-color:var(--acc)">
+              Test sign-in forms (each probe is a sign-in attempt; may end your captured session)
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--txt);cursor:pointer">
               <input type="checkbox" id="sc-ai-response-cache" style="accent-color:var(--acc)">
               Cache AI responses (reuse deterministic LLM decisions for identical inputs)
             </label>
@@ -1226,6 +1234,17 @@
             <input id="sc-llm-call-budget" type="number" min="0" step="50" placeholder="0 = unlimited"
                    style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
             <span id="llm-budget-status" style="color:var(--txt3);font-size:10px">Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+            <label for="sc-llm-cost-budget" title="Covers the same run as the call budget. Cost is estimated from public list prices; calls already in flight when the cap is reached still finish. 0 = no cap" style="color:var(--txt2);font-size:11px">LLM cost cap for this run (US$)</label>
+            <input id="sc-llm-cost-budget" type="number" min="0" step="0.5" placeholder="0 = no cap"
+                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
+            <span id="llm-cost-status" style="color:var(--txt3);font-size:10px">No cap. Cost is estimated from public list prices.</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
+            <label for="sc-llm-prices" title="US$ per million tokens: model=input/output, or model=input/output/cached input. Use 0/0 for a model you host yourself. These win over the built-in list" style="color:var(--txt2);font-size:11px">Model prices</label>
+            <input id="sc-llm-prices" type="text" placeholder="my-model=0.60/2.20, local-model=0/0"
+                   style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:12px">
           </div>
         </div>
         <div style="margin-bottom:14px">
@@ -1301,6 +1320,10 @@
       <div id="ai-coverage" style="margin-bottom:20px">
         <div style="color:var(--txt2);font-size:11px">No coverage recorded yet — run a scan.</div>
       </div>
+      <div style="margin:-10px 0 20px">
+        <button type="button" onclick="loadCoveragePlan()" style="font-size:11px">Show what is not tested yet</button>
+        <div id="ai-coverage-plan" style="margin-top:8px"></div>
+      </div>
 
       <!-- Validator audit trail (9b) -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
@@ -1337,6 +1360,7 @@
              hidden below the fold (Match & Replace used to be easy to miss). -->
         <div id="settings-nav">
           <button class="settings-nav-link" onclick="settingsJump('sec-scope')">Scope</button>
+          <button class="settings-nav-link" onclick="settingsJump('sec-window')">Testing hours</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-bypass')">Bypass &amp; Extensions</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-matchreplace')">Match &amp; Replace<span id="mr-active-badge" class="settings-nav-badge" style="display:none">0</span></button>
           <button class="settings-nav-link" onclick="settingsJump('sec-setup')">Setup</button>
@@ -1391,6 +1415,23 @@
           </table>
           <div id="empty-exclude" style="font-size:11px;color:var(--txt2);padding:5px 8px">No exclusions configured</div>
         </div>
+
+        <!-- Authorised testing hours -->
+        <h3 id="sec-window" style="scroll-margin-top:8px;margin:0 0 4px">Testing hours</h3>
+        <p style="color:var(--txt2);font-size:10px;margin-bottom:6px">
+          Outside these hours no automated traffic is sent: scans wait in the queue and runs pause. Your own browsing and manual replays still work. A window that ends before it starts runs past midnight.
+        </p>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;font-size:11px">
+          <label><input type="checkbox" id="win-enabled"> Limit hours</label>
+          <span id="win-days" style="display:flex;gap:6px"></span>
+          <label for="win-start">from</label>
+          <input id="win-start" type="time" value="22:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:11px">
+          <label for="win-end">to</label>
+          <input id="win-end" type="time" value="06:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:11px">
+          <input id="win-tz" aria-label="Timezone" placeholder="America/Sao_Paulo (blank = this machine)" style="width:240px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:11px">
+          <button class="tbtn pri" style="font-size:10px;padding:3px 10px" onclick="saveScanWindow()">Save</button>
+        </div>
+        <div id="win-status" role="status" style="font-size:11px;color:var(--txt2);margin-bottom:18px"></div>
 
         <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:14px">
 

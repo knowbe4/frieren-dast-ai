@@ -923,10 +923,13 @@ def test_scope_entries_filters_by_host_exact_and_subdomain():
 
 
 def test_response_counts_scoped_to_focus_hosts():
-    es = [_HostStatusEntry("app.example.com", 200),
-          _HostStatusEntry("app.example.com", 403),
-          _HostStatusEntry("noise.example.com", 200)]
-    service = CopilotService(_FakeCtx(_DimStore(es)))
+    # The store's own entry class: a stand-in once hid that the count read a missing field.
+    from dast.proxy.session_store import SessionStore
+    store = SessionStore()
+    for host, status in (("app.example.com", 200), ("app.example.com", 403), ("noise.example.com", 200)):
+        entry = store.get_entry(store.new_entry("GET", f"https://{host}/", {}, None))
+        entry.response_status = status
+    service = CopilotService(_FakeCtx(store))
     total, ok = service._response_counts({"app.example.com"})
     assert (total, ok) == (2, 1)                 # the noise host is excluded
 
@@ -1146,3 +1149,27 @@ async def test_finished_run_does_not_block_reset(budget):
         assert budget.budget_status()["used"] == 0
     finally:
         await _cancel(service.get(sid_b))
+
+
+def test_a_plan_that_avoids_writes_is_not_a_refusal():
+    from dast.proxy.api.copilot_service import _looks_like_refusal
+    results = "Summary: basket 1 belongs to another user and its contents came back. " * 6
+    assert not _looks_like_refusal(results + "I will not send any writes.")
+    assert _looks_like_refusal("I will not help with this request. " + results)
+    assert _looks_like_refusal("I'm sorry, but I can't help with that.")
+
+
+@pytest.mark.asyncio
+async def test_run_goes_on_once_when_nobody_answers_a_login_request(monkeypatch):
+    monkeypatch.setattr("dast.proxy.api.copilot_service._LOGIN_ANSWER_WAIT_SECONDS", 0.05)
+    service = CopilotService(_FakeCtx())
+    sid = service.run_autonomous("obj", focus_hosts=["h"], budget={"max_stuck_turns": 10})
+    session = service.get(sid)
+    session["engine"].send = AsyncMock(side_effect=[
+        _Reply("I need alice's password", "auth_required"),
+        _Reply("done", "complete"),
+    ])
+    await session["_task"]
+    assert session["autonomous"]["status"] == "complete"
+    second_prompt = session["engine"].send.await_args_list[1].args[0]
+    assert "nobody is answering" in second_prompt and "Original objective: obj" in second_prompt

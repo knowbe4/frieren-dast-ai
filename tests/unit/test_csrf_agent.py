@@ -477,3 +477,32 @@ def test_samesite_on_anti_csrf_cookie_does_not_stand_in_for_session_cookie():
     target = _target(headers={"cookie": "csrftoken=t; sessionid=abc"})
     target.cookie_samesite = {"sessionid": "lax"}
     assert _samesite_protects(_resp(), target) is True
+
+
+# ── X-Requested-With is a marker, not a token ────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_requires_it", [False, True])
+async def test_requested_with_header_is_judged_by_the_cross_site_replay(server_requires_it):
+    target = _target(headers={"cookie": "auth=abc", "X-Requested-With": "XMLHttpRequest"})
+
+    async def fake_send(client, method, url, headers, body, **kwargs):
+        names = {k.lower() for k in headers}
+        allowed = "cookie" in names and (not server_requires_it or "x-requested-with" in names)
+        return _resp(200, "saved") if allowed else _resp(403, "denied")
+
+    with patch("dast.agents.csrf_agent._send", side_effect=fake_send):
+        findings = await CsrfAgent().run(target, MagicMock())
+
+    assert [f.bypass_validation for f in findings] == ([] if server_requires_it else [True])
+
+
+@pytest.mark.parametrize("content_type,accept", [
+    ("application/json", "application/json"),
+    ("application/x-www-form-urlencoded", "*/*"),
+])
+def test_forged_api_call_asks_for_json(content_type, accept):
+    from dast.agents.csrf_agent import _build_forged_cross_origin_headers
+
+    forged = _lower(_build_forged_cross_origin_headers({"accept": "*/*", "Content-Type": content_type}))
+    assert forged["accept"] == accept

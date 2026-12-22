@@ -44,6 +44,35 @@ _INJECTION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Control tokens of common chat templates. Sent as plain text they should be inert,
+# but a self-hosted server that tokenises the whole prompt may honour them and end
+# the user's turn in the middle of a response body.
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"<\|[A-Za-z0-9_ -]{1,40}\|>|<</?SYS>>|</?(?:start|end)_of_turn>|</?bos>|</?eos>", re.IGNORECASE)
+
+# Characters a person reviewing the page cannot see but a model still reads: Unicode
+# tag characters, bidirectional overrides, zero-width and variation-selector data.
+# Joiners and direction marks are normal in emoji, Arabic, Hebrew or Persian text, so
+# those count only between ASCII characters.
+_HIDDEN_RE = re.compile(
+    "[\U000e0000-\U000e007f\U000e0100-\U000e01ef\u202a-\u202e\u2066-\u2069\u200b\u2060-\u2064\ufeff]+"
+    "|(?<=[\x21-\x7e])[\u200c-\u200f]+(?=[\x21-\x7e])")
+
+
+def _neutralise_control_text(text: str) -> tuple[str, list[str]]:
+    """Replace hidden characters and template tokens with a visible note. Returns the
+    text and what was found. The captured evidence is never changed, only the copy the
+    model reads."""
+    text = text.lstrip("\ufeff")  # a byte-order mark is normal at the start of a body
+    found = []
+    text, hidden = _HIDDEN_RE.subn(lambda m: f"[hidden characters: {len(m.group())}]", text)
+    if hidden:
+        found.append("hidden characters")
+    text, tokens = _TEMPLATE_TOKEN_RE.subn("[template token]", text)
+    if tokens:
+        found.append("chat-template tokens")
+    return text, found
+
 
 def _sanitize_for_prompt(text: str, max_len: int) -> str:
     """
@@ -51,8 +80,9 @@ def _sanitize_for_prompt(text: str, max_len: int) -> str:
     embedding it in an LLM prompt. Removes common jailbreak / override markers
     while preserving normal text.
     """
-    truncated = text[:max_len]
-    return _INJECTION_PATTERN.sub("[redacted]", truncated)
+    cleaned, _ = _neutralise_control_text(text[:max_len])
+    return _INJECTION_PATTERN.sub("[redacted]", cleaned)
+
 
 # Appended to system prompts whose user message embeds target-controlled content.
 # Language-agnostic on purpose: the rule is about the tag boundary, not about
@@ -80,31 +110,39 @@ def wrap_untrusted(content: str, tag: str, max_len: int = 0, sanitize: bool = Tr
     sanitize  — also run the denylist sanitizer as a second layer (default True)
 
     Returns an empty string for empty content so callers can concatenate freely
-    without emitting empty tag pairs.
+    without emitting empty tag pairs. Content that tried to control the model is
+    preceded by a one-line note; clean content is not annotated.
     """
     if not content:
         return ""
 
     text = content[:max_len] if max_len else content
 
-    # Neutralise any literal occurrence of THIS tag's open/close markers so the
-    # content cannot break out of the fence with a forged </tag>. We only touch
-    # the specific delimiter strings, so other legitimate '<...>' in the content
-    # (e.g. HTML/XML the scanner needs to analyse) is preserved.
-    forged = False
-    for marker in (f"<{tag}>", f"</{tag}>", f"<{tag}", f"{tag}>"):
-        if marker in text:
-            forged = True
-            text = text.replace(marker, f"[{tag}]")
+    # Hidden characters first: one inside a forged tag would hide it from the check.
+    text, risks = _neutralise_control_text(text)
+
+    # Neutralise any occurrence of THIS tag's open/close markers so the content
+    # cannot break out of the fence with a forged </tag>. A model does not need an
+    # exact match to read a tag as closed, so case, spacing and look-alike brackets
+    # do not matter. Other legitimate '<...>' in the content (e.g. HTML/XML the
+    # scanner needs to analyse) is preserved.
+    name = re.escape(tag)
+    text, forged = re.subn(rf"[<＜﹤]\s*(?:[/／]\s*)?{name}\b\s*[>＞﹥]?|\b{name}\s*[>＞﹥]", f"[{tag}]",
+                           text, flags=re.IGNORECASE)
     if forged:
         # A forged delimiter is a likely fence-escape / prompt-injection attempt.
-        logger.warning("Neutralised forged delimiter in untrusted content", tag=tag)
+        risks.append("a forged data boundary")
+    note = ""
+    if risks:
+        logger.warning("Neutralised control text in untrusted content", tag=tag, found=", ".join(risks))
+        note = (f"[Scanner note: the content below contained {', '.join(risks)}, now neutralised. "
+                "Possible attempt to manipulate this analysis.]\n")
 
     if sanitize:
         # Second layer: strip known injection phrasings.
         text = _sanitize_for_prompt(text, len(text) or 1)
 
-    return f"<{tag}>\n{text}\n</{tag}>\n"
+    return f"<{tag}>\n{note}{text}\n</{tag}>\n"
 
 
 def describe_auth_header(value: str) -> str:

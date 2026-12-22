@@ -1,0 +1,65 @@
+# Ground truth for the local lab target (tests/live/lab_app.py). Each /open/ route has one
+# flaw; the /fixed/ route is the same code without it, so anything confirmed there is a
+# false positive.
+#
+#   uv run python -m tests.live.lab_app
+
+target:
+  name: lab
+  base_url: http://127.0.0.1:5055
+  auth:
+    type: none
+
+scope:
+  host: 127.0.0.1
+  port: "5055"
+
+ignore_attack_types:
+  - passive
+
+# Sign-in forms are tested only when the operator asks for it.
+scan_config:
+  test_sign_in: true
+
+endpoints:
+  - path: /open/directory
+    query: { uid: "alice" }
+    expect: [ldap]
+    min_poe: 3
+  - path: /fixed/directory
+    query: { uid: "alice" }
+    expect: []
+
+  - path: /open/register
+    query: { name: "alice" }
+    expect: [xpath]
+    min_poe: 3
+  - path: /fixed/register
+    query: { name: "alice" }
+    expect: []
+
+  - path: /open/orders
+    query: { id: "1" }
+    expect: [sqli]
+  - path: /fixed/orders
+    query: { id: "1" }
+    expect: []
+
+  - path: /open/sign-in
+    method: POST
+    json: { user: "alice", password: "correct horse" }
+    expect: [type_juggling]
+    min_poe: 3
+  - path: /fixed/sign-in
+    method: POST
+    json: { user: "alice", password: "correct horse" }
+    expect: []
+
+  - path: /open/shop
+    headers: { accept: "text/html,*/*;q=0.8" }  # opened as a page, as a browser asks for it
+    query: { page: "1" }
+    expect: [dom_clobbering]
+  - path: /fixed/shop
+    headers: { accept: "text/html,*/*;q=0.8" }
+    query: { page: "1" }
+    expect: []

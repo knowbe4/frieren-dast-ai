@@ -1,0 +1,19 @@
+attack_type: ldap
+title: LDAP injection
+use_when: Directory sign-in, or searches of people, groups and contacts.
+steps:
+- Run the ldap agent on the endpoint.
+- 'Test fields it skips because of their name: look at what the page searches, not at the parameter name.'
+- 'Close the condition and add one: `value)(objectClass=*` against `value)(cn=nobody-here`.'
+- Repeat with the negated pair, `(!(…))`, so that no single character explains the result.
+proof: Both true conditions give one answer and both false ones give the other, repeated.
+not_proof:
+- 'A wildcard `*` that lists more people: it may be a search feature'
+- An error page with no directory text
+tools:
+- dispatch_agents
+- send_request
+- diff_responses
+related:
+- sqli
+- xpath

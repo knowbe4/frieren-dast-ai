@@ -8,6 +8,51 @@ async function loadSettings() {
   renderBypassList(s.bypass_domains || []);
   renderExtList(s.hidden_extensions || []);
   populatePresetDropdown();
+  loadScanWindow();
+}
+
+// ── authorised testing hours ───────────────────────────────────────────
+const _WINDOW_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+async function loadScanWindow() {
+  const r = await fetch('/api/settings/scan-window');
+  if (!r.ok) return;
+  const d = await r.json();
+  const w = d.window || {};
+  const days = w.days || _WINDOW_DAYS;
+  document.getElementById('win-days').innerHTML = _WINDOW_DAYS.map(day =>
+    `<label><input type="checkbox" value="${day}" ${days.includes(day) ? 'checked' : ''}> ${day}</label>`).join('');
+  document.getElementById('win-enabled').checked = !!w.enabled;
+  if (w.start) document.getElementById('win-start').value = w.start;
+  if (w.end) document.getElementById('win-end').value = w.end;
+  document.getElementById('win-tz').value = w.timezone || '';
+  showScanWindowStatus(d);
+}
+
+function showScanWindowStatus(d) {
+  const el = document.getElementById('win-status');
+  el.style.color = d.open ? 'var(--green)' : 'var(--orange)';
+  el.textContent = !d.configured ? 'No limit: traffic may be sent at any time.'
+    : d.open ? 'Open now.' : `Closed: ${d.reason}`;
+}
+
+async function saveScanWindow() {
+  const window_ = {
+    enabled: document.getElementById('win-enabled').checked,
+    days: [...document.querySelectorAll('#win-days input:checked')].map(i => i.value),
+    start: document.getElementById('win-start').value,
+    end: document.getElementById('win-end').value,
+    timezone: document.getElementById('win-tz').value.trim(),
+  };
+  const r = await fetch('/api/settings/scan-window', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ window: window_ }),
+  });
+  const d = await r.json();
+  if (r.ok) { showScanWindowStatus(d); return; }
+  const el = document.getElementById('win-status');
+  el.style.color = 'var(--red, #e5534b)';
+  el.textContent = `Not saved: ${d.error || r.status}`;
 }
 
 function _protocolLabel(p) {

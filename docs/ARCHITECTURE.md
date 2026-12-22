@@ -20,7 +20,7 @@ flowchart TD
 
     store --> passive["Passive Scanner<br/>91 rules · no extra requests"]
     store --> coord["Coordinator<br/>LLM: plan → run → validate"]
-    coord --> agents["Vuln Agents<br/>39, parallel per endpoint"]
+    coord --> agents["Vuln Agents<br/>44, parallel per endpoint"]
 
     copilot["AI Copilot<br/>interactive / autonomous"] -.->|"replays through"| proxy
 
@@ -38,9 +38,9 @@ flowchart TD
 | **MITM Proxy** (:8080) | Terminates TLS per host; all browser/tool traffic flows through it | `dast/proxy/proxy_server.py` |
 | **Session Store** | In-memory requests/responses + cookie jar — the single source both engines read | `dast/proxy/session_store.py` |
 | **Passive Scanner** | 91 YAML rules fire on each response (headers, cookies, CORS, secrets, errors), no extra traffic | `dast/plugins/passive_scanner.py`, `dast/passive_rules/**` |
-| **Coordinator → Vuln Agents** | LLM selects which of the 39 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
+| **Coordinator → Vuln Agents** | LLM selects which of the 44 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
 | **AI Copilot** | Interactive/autonomous loop — reads app knowledge, plans with the LLM, drives a Playwright browser + tools to confirm issues by hand | `dast/ai/copilot/**` |
-| **Tool layer + AI Gateway** | 72 shared tools and a multi-provider LLM gateway, shared by the copilot, agents, and the MCP server | `dast/tools/**`, `dast/ai/providers.py`, `dast/mcp/server.py` |
+| **Tool layer + AI Gateway** | 73 shared tools and a multi-provider LLM gateway, shared by the copilot, agents, and the MCP server | `dast/tools/**`, `dast/ai/providers.py`, `dast/mcp/server.py` |
 | **Dashboard** (:8088) | FastAPI + WebSocket UI: live findings, history, copilot panel, runtime config | `dast/proxy/dashboard_server.py` |
 
 The rest of this document details each box below.
@@ -622,7 +622,7 @@ Override at runtime in Settings > AI & Models or via `POST /api/scan-config`.
 
 ```
 dast/
-├── agents/                   Vulnerability agents (39 agent modules, one class each; main ones below)
+├── agents/                   Vulnerability agents (44 agent modules, one class each; main ones below)
 │   ├── __init__.py           Imports all agents → triggers Coordinator.register()
 │   ├── payload_filter.py     Tech-stack-aware payload group selector
 │   │                         get_filtered_payloads(attack_type, target) → List[str]
@@ -660,7 +660,7 @@ dast/
 │       └── wrapup.py         Salvage + scratchpad persistence before a forced end
 │
 ├── tools/                    Shared tool registry — used by the copilot AND the MCP server
-│                             72 tools: send_request, browser_fetch, sqli_probe,
+│                             73 tools: send_request, browser_fetch, sqli_probe,
 │                             attack_finding (XBOW subagent), invent_chain, ...
 │
 ├── payloads/                 Seed payloads in YAML — edit without touching code
@@ -845,6 +845,22 @@ dast/
   for the schema) — auto-discovered at startup and written to `~/.dast-ai/projects/<slug>.json`
   on first run if absent. No code changes and nothing organization-specific committed.
 - Users can also create/edit scope rules directly from Settings > Scope & Rules without a preset file.
+
+### Testing hours
+
+Settings > Scope & Rules > Testing hours limits automated traffic to the hours the client
+authorised (`GET`/`POST /api/settings/scan-window`, saved with the scope settings). No window
+means no limit. Outside it:
+
+- the scan queue waits; a scan cut by the closing time is stopped and queued again, so half a
+  scan is never read as "nothing found";
+- agent tools that can reach the target are refused, autonomous runs wait without spending
+  their time budget, and the crawler, content discovery and Intruder stop;
+- the proxy answers 503 to any request tagged as the scanner's own (the last net).
+
+Your own browsing and single manual replays are not limited. A window that ends before it
+starts runs past midnight and belongs to the day it opens. A saved window that cannot be read
+blocks automated traffic until it is set again.
 
 ## GraphQL Subsystem
 

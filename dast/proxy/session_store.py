@@ -14,7 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from dast.proxy.service_graph import ServiceGraph
@@ -281,6 +281,12 @@ def is_identity_host(host: str) -> bool:
 _TRANSIENT_COOKIE_MARKERS = ("openidconnect.nonce", ".correlation.", "oauth.nonce", "oauth.state")
 
 
+def _cookie_host(host: str) -> str:
+    """The host a cookie belongs to. Cookies ignore the port, but entries are recorded with it
+    ("127.0.0.1:3000") while most lookups are by hostname."""
+    return urlparse(f"//{host}").hostname or host
+
+
 def _is_transient_login_cookie(name: str) -> bool:
     """True for a single-use OIDC/OAuth handshake cookie safe to drop post-login."""
     lowered = (name or "").lower()
@@ -306,6 +312,8 @@ class SessionStore:
         self._counter = 0
         # cookie jar: host → {name: {value, path, domain, secure, httponly}}
         self._cookies: Dict[str, Dict[str, dict]] = {}
+        # (host, name, value) of cookies the server or a login replaced; ordered, bounded.
+        self._replaced_cookies: Dict[Tuple[str, str, str], None] = {}
         # active browse session tag — set while user browses manually
         self.active_browse_session_id: Optional[str] = None
         # The live BrowseSession object (if a Browse/named login window is open),
@@ -515,6 +523,8 @@ class SessionStore:
             return None
 
         with self._lock:
+            if source == "proxy":  # the operator's own traffic, never a tool's probe
+                self._learn_request_cookies(host, request_headers)
             self._counter += 1
             entry_id = f"{int(time.time() * 1000)}-{self._counter}"
             browse_sid = self.active_browse_session_id
@@ -605,8 +615,8 @@ class SessionStore:
             entry.response_body = response_body
             entry.content_type = response_headers.get("content-type", "")
             entry.duration_ms = duration_ms
-            self._ingest_cookies(entry.host, response_headers)
-            host_cookies = dict(self._cookies.get(entry.host, {}))
+            self._ingest_cookies(entry.host, response_headers, entry.request_headers)
+            host_cookies = dict(self._cookies.get(_cookie_host(entry.host), {}))
 
         # Notify dashboard immediately — response is already stored
         self._notify(entry)
@@ -683,7 +693,35 @@ class SessionStore:
         # Check if any pending imported findings now have a matching real entry
         self._drain_pending_findings(entry)
 
-    def _ingest_cookies(self, host: str, response_headers: Dict[str, str]) -> None:
+    def _learn_request_cookies(self, host: str, request_headers: Dict[str, str]) -> None:
+        """Add the cookies the operator's client sends that no response has set here: a login
+        made before the proxy was on, or a cookie written by the page's own script. The value
+        follows the client, so changing account in the browser changes it here too, except for
+        a value that a response already replaced (an old tab, a request sent just before)."""
+        from dast.proxy.auth_headers import parse_cookie_header
+        header = next((str(v) for k, v in request_headers.items() if k.lower() == "cookie"), "")
+        if not header:
+            return
+        host = _cookie_host(host)
+        jar = self._cookies.setdefault(host, {})
+        for name, value in parse_cookie_header(header):
+            known = jar.get(name)
+            if known is None:
+                jar[name] = {"name": name, "value": value, "domain": host, "path": "/",
+                             "secure": False, "httpOnly": False}
+            elif known.get("value") != value and (host, name, value) not in self._replaced_cookies:
+                jar[name] = {**known, "value": value}
+
+    def _mark_replaced_cookie(self, host: str, name: str, old: str, new: str) -> None:
+        """Remember that the server or a login replaced this value. Bounded, oldest first."""
+        self._replaced_cookies.pop((host, name, new), None)
+        if old and old != new:
+            self._replaced_cookies[(host, name, old)] = None
+            while len(self._replaced_cookies) > 500:
+                self._replaced_cookies.pop(next(iter(self._replaced_cookies)))
+
+    def _ingest_cookies(self, host: str, response_headers: Dict[str, str],
+                        request_headers: Optional[Dict[str, str]] = None) -> None:
         """Parse set-cookie headers and update the per-host cookie jar."""
         # response_headers may have a single collapsed set-cookie (proxy dict)
         # or multiple via a list — handle both
@@ -691,7 +729,11 @@ class SessionStore:
         if not raw:
             return
         values = raw if isinstance(raw, list) else [raw]
+        host = _cookie_host(host)
         jar = self._cookies.setdefault(host, {})
+        from dast.proxy.auth_headers import parse_cookie_header
+        sent = dict(parse_cookie_header(next(
+            (str(v) for k, v in (request_headers or {}).items() if k.lower() == "cookie"), "")))
         for cookie_str in values:
             sc = SimpleCookie()
             try:
@@ -718,6 +760,7 @@ class SessionStore:
                     cookie_entry["sameSite"] = "Lax"
                 elif raw_samesite == "none" and cookie_entry["secure"]:
                     cookie_entry["sameSite"] = "None"
+                self._mark_replaced_cookie(host, name, sent.get(name, ""), morsel.value)
                 jar[name] = cookie_entry
 
     def get_cookie_hosts(self) -> List[str]:
@@ -762,11 +805,13 @@ class SessionStore:
 
     def get_cookies_for_host(self, host: str) -> List[dict]:
         """Return Playwright-compatible cookie dicts for the given host."""
+        host = _cookie_host(host)
         with self._lock:
             # Collect cookies from the exact host and its parent domains. A
             # subdomain's cookies are never sent to its parent (browser semantics).
             result = {}
             for h, jar in self._cookies.items():
+                h = _cookie_host(h)  # a session saved by an older version keeps the port
                 if h == host or host.endswith("." + h):
                     result.update(jar)
             # Also exact host
@@ -796,6 +841,7 @@ class SessionStore:
         single named session so a copilot run reads only its own account's cookies
         instead of the shared global jar (per-session isolation).
         """
+        host = _cookie_host(host)
         with self._lock:
             session = self.named_sessions.get(name)
             if session is None:
@@ -863,6 +909,8 @@ class SessionStore:
                 if not domain:
                     continue
                 jar = self._cookies.setdefault(domain, {})
+                self._mark_replaced_cookie(
+                    domain, name, jar.get(name, {}).get("value", ""), c.get("value", ""))
                 jar[name] = {
                     "name": name,
                     "value": c.get("value", ""),

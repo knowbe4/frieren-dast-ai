@@ -27,11 +27,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import yaml
@@ -167,6 +169,9 @@ class ProxyBench:
                 },
                 timeout=10,
             ).raise_for_status()
+        if self.spec.get("scan_config"):  # options that are off by default
+            httpx.post(f"{self.dashboard}/api/scan-config", json=self.spec["scan_config"],
+                       timeout=10).raise_for_status()
         logger.info("Bench: scope configured, ambient auto-scan off",
                     host=rule["host"], port=rule["port"], deterministic=self.deterministic)
 
@@ -265,11 +270,21 @@ class ProxyBench:
             logger.warning("Bench: could not resolve a review id", error=str(exc))
             return "missing-review-id"
 
-    def _resolve_body(self, client: httpx.Client, body: dict) -> dict:
+    def _resolve_body(self, client: httpx.Client, body: dict, url: str = "") -> dict:
+        special = {
+            "$first_review_id": lambda: self._first_review_id(client),
+            "$user_token": lambda: self._page_token(client, url),
+        }
         return {
-            key: (self._first_review_id(client) if value == "$first_review_id" else value)
+            key: special[value]() if isinstance(value, str) and value in special else value
             for key, value in body.items()
         }
+
+    @staticmethod
+    def _page_token(client: httpx.Client, url: str) -> str:
+        """The anti-CSRF token that a DVWA page puts in its own form."""
+        match = _USER_TOKEN_RE.search(client.get(url).text)
+        return match.group(1) if match else ""
 
     def _authenticate_dvwa(self, client: httpx.Client, auth: dict) -> None:
         login_page = client.get(f"{self.base_url}/login.php")
@@ -284,25 +299,33 @@ class ProxyBench:
                 "user_token": token,
             },
         )
-        # DVWA reads the difficulty level from the `security` cookie.
-        client.cookies.set("security", str(auth.get("security", "low")))
+        # DVWA reads the difficulty level from the `security` cookie and sets one itself at
+        # sign-in: replace it, because of two cookies with that name the first one wins.
+        level = str(auth.get("security", "low"))
+        for cookie in [c for c in client.cookies.jar if c.name == "security"]:
+            client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+        client.cookies.set("security", level, domain="127.0.0.1", path="/")
+        shown = re.search(r"Security Level:\s*(?:</?\w+>\s*)*(\w+)", client.get(f"{self.base_url}/index.php").text)
+        if not shown or shown.group(1) != level:
+            raise RuntimeError(f"DVWA is not at level {level!r} (page says {shown and shown.group(1)!r})")
         logger.info("Bench: DVWA authenticated", user=auth.get("username", "admin"))
 
     def _drive_endpoints(self, client: httpx.Client) -> None:
         for ep in self.spec.get("endpoints", []):
             url = f"{self.base_url}{ep['path']}"
             method = ep.get("method", "GET").upper()
-            headers = dict(self._auth_headers) if ep.get("auth") else {}
+            headers = {**(self._auth_headers if ep.get("auth") else {}), **ep.get("headers", {})}
             try:
+                query = self._resolve_body(client, ep["query"], url) if ep.get("query") else None
                 if method == "GET":
-                    client.get(url, params=ep.get("query"), headers=headers)
+                    client.get(url, params=query, headers=headers)
                 elif method in ("POST", "PUT", "PATCH", "DELETE"):
                     kwargs = {}
                     if "json" in ep:
                         kwargs["json"] = self._resolve_body(client, ep["json"])
                     elif "form" in ep:
-                        kwargs["data"] = ep["form"]
-                    client.request(method, url, params=ep.get("query"),
+                        kwargs["data"] = self._resolve_body(client, ep["form"], url)
+                    client.request(method, url, params=query,
                                    headers=headers, **kwargs)
                 else:
                     logger.warning("Bench: unsupported method, skipping", method=method, path=ep["path"])
@@ -327,7 +350,9 @@ class ProxyBench:
         # snapshot taken before driving). A long-running proxy accumulates one
         # entry per driven endpoint per run; re-scanning the whole history would
         # enqueue hundreds of stale duplicates and never drain within the budget.
-        driven_paths = {ep["path"] for ep in self.spec.get("endpoints", [])}
+        # Match the query names too: reading a page's token requests the same path without them.
+        driven = {(ep.get("method", "GET").upper(), ep["path"], frozenset(ep.get("query") or {}))
+                  for ep in self.spec.get("endpoints", [])}
         entries = self._scoped_entries()
         # Enqueue at most ONE entry per (method, path). Driving an endpoint — plus
         # any redirect/retry the proxy captures — can leave several near-identical
@@ -343,7 +368,8 @@ class ProxyBench:
         seen_targets: Set[str] = set()
         ids: List[str] = []
         for entry in entries:
-            if entry.get("path") not in driven_paths:
+            names = frozenset(k for k, _ in parse_qsl(urlsplit(str(entry.get("url", ""))).query, keep_blank_values=True))
+            if (entry.get("method"), entry.get("path"), names) not in driven:
                 continue
             if str(entry.get("id")) in pre_existing_ids:
                 continue
@@ -352,9 +378,9 @@ class ProxyBench:
                 continue
             seen_targets.add(target_key)
             ids.append(str(entry["id"]))
-        if not ids:
-            logger.warning("Bench: no newly intercepted entries matched the driven endpoints")
-            return []
+        missing = {f"{method} {path}" for method, path, _ in driven} - seen_targets
+        if missing:
+            raise RuntimeError(f"not captured, so not scanned: {', '.join(sorted(missing))}")
         resp = httpx.post(f"{self.dashboard}/api/scan", json={"ids": ids}, timeout=30)
         resp.raise_for_status()
         logger.info("Bench: enqueued scan", entry_count=len(ids))
@@ -487,6 +513,50 @@ class ProxyBench:
         return self.score()
 
 
+def _output_of(*command: str) -> str:
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def provenance(spec: dict, usage: dict) -> dict:
+    """What a result was measured with. Empty text means "could not be read"."""
+    root = str(Path(__file__).resolve().parents[2])
+    container = str(spec.get("target", {}).get("container") or "")
+    image = _output_of("docker", "inspect", "--format", "{{.Image}}", container) if container else ""
+    digests = _output_of("docker", "image", "inspect", "--format", "{{join .RepoDigests \" \"}}", image) if image else ""
+    totals = usage.get("totals") or {}
+    return {
+        "commit": _output_of("git", "-C", root, "rev-parse", "HEAD"),
+        "uncommitted_changes": bool(_output_of("git", "-C", root, "status", "--porcelain", "--untracked-files=no")),
+        "target_image": digests.split(" ")[0] or image,
+        "llm_models": usage.get("by_model") or {},
+        "llm_calls": totals.get("calls", 0),
+        "llm_cost_usd": totals.get("cost_usd", 0.0),
+    }
+
+
+def outcome(result: dict) -> dict:
+    """The part of a JSON result that two runs on the same code and target must share."""
+    return {key: result.get(key) for key in (
+        "target", "deterministic", "endpoints", "false_positives", "held_for_review", "missing_routes")}
+
+
+def differences(before: dict, after: dict) -> List[str]:
+    one, other = outcome(before), outcome(after)
+    lines = [f"{key}: {one[key]} -> {other[key]}" for key in one if key != "endpoints" and one[key] != other[key]]
+    old = {(e["path"], tuple(e["expected"])): e for e in one["endpoints"] or []}
+    new = {(e["path"], tuple(e["expected"])): e for e in other["endpoints"] or []}
+    for path, expected in dict.fromkeys([*old, *new]):
+        a, b = old.get((path, expected)), new.get((path, expected))
+        if a != b:
+            lines.append(f"{path}: " + (f"found {a['found']} poe {a['poe']} -> found {b['found']} poe {b['poe']}"
+                                        if a and b else "in one result only"))
+    return lines
+
+
 def _print_report(report: BenchReport) -> None:
     print("\n" + "=" * 68)
     print(f"  VULN BENCHMARK — {report.target}")
@@ -566,6 +636,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Disable llm_planner/llm_validator/passive_ai via /api/scan-config before running.")
     parser.add_argument("--json-out", type=Path, default=None,
                         help="Optional path to write a JSON summary report for before/after comparisons.")
+    parser.add_argument("--same-as", type=Path, default=None,
+                        help="JSON result of an earlier run: exit non-zero if this run differs from it.")
+    parser.add_argument("--max-false-positives", type=int, default=None,
+                        help="Exit non-zero if more false positives are confirmed than this.")
     args = parser.parse_args(argv)
 
     spec_path = Path(args.spec)
@@ -585,6 +659,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         spec, args.proxy_port, args.dashboard_port, args.scan_timeout,
         deterministic=args.deterministic,
     )
+    before = json.loads(args.same_as.read_text(encoding="utf-8")) if args.same_as else None
+    usage_url = f"http://127.0.0.1:{args.dashboard_port}/api/ai/usage"
+    httpx.post(f"{usage_url}/clear", timeout=10).raise_for_status()
     started = time.monotonic()
     try:
         report = bench.run()
@@ -593,13 +670,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     duration_s = time.monotonic() - started
     _print_report(report)
+    result = {
+        **_report_to_dict(report, duration_s=duration_s, deterministic=args.deterministic),
+        "provenance": provenance(spec, httpx.get(usage_url, timeout=10).json()),
+    }
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(
-            json.dumps(_report_to_dict(report, duration_s=duration_s,
-                                       deterministic=args.deterministic), indent=2) + "\n",
-            encoding="utf-8",
-        )
+            json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
     if report.recall < args.min_recall:
         print(f"FAIL: recall {report.recall:.0%} < required {args.min_recall:.0%}", file=sys.stderr)
@@ -609,6 +687,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if report.total_poe_shortfall:
         print(f"FAIL: {report.total_poe_shortfall} TP(s) below their spec min_poe", file=sys.stderr)
+        return 1
+    if args.max_false_positives is not None and report.total_fp > args.max_false_positives:
+        print(f"FAIL: {report.total_fp} false positive(s), at most {args.max_false_positives} allowed",
+              file=sys.stderr)
+        return 1
+    changed = differences(before, result) if before else []
+    if changed:
+        print("FAIL: differs from " + str(args.same_as) + "\n  " + "\n  ".join(changed), file=sys.stderr)
         return 1
     return 0
 

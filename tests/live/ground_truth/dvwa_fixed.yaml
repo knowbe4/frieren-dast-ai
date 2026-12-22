@@ -1,0 +1,40 @@
+# The routes of dvwa.yaml at DVWA's level "impossible", where the authors fixed each flaw.
+# Same container, same login: every confirmed finding here is a false positive.
+
+target:
+  name: dvwa-fixed
+  base_url: http://127.0.0.1:8081
+  container: frieren-dvwa
+  auth:
+    type: dvwa
+    username: admin
+    password: password
+    security: impossible
+
+scope:
+  host: 127.0.0.1
+  port: "8081"
+
+ignore_attack_types:
+  - passive
+
+endpoints:
+  # $user_token is replaced with the page's own anti-CSRF token. The token works once, so
+  # DVWA turns away many probes on the GET routes before they reach the fixed query: a clean
+  # result here says less than one on the lab's /fixed/ routes.
+  - path: /vulnerabilities/xss_r/
+    query: { name: "hello", user_token: "$user_token" }
+    expect: []
+  - path: /vulnerabilities/sqli/
+    query: { id: "1", Submit: "Submit", user_token: "$user_token" }
+    expect: []
+  - path: /vulnerabilities/sqli_blind/
+    query: { id: "1", Submit: "Submit", user_token: "$user_token" }
+    expect: []
+  - path: /vulnerabilities/exec/
+    method: POST
+    form: { ip: "127.0.0.1", Submit: "Submit", user_token: "$user_token" }
+    expect: []
+  - path: /vulnerabilities/fi/
+    query: { page: "include.php" }
+    expect: []

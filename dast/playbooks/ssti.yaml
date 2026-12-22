@@ -1,0 +1,20 @@
+attack_type: ssti
+title: Template injection
+use_when: A value is put in a page, an e-mail or a document that a template engine builds.
+steps:
+- Run the ssti agent.
+- Send arithmetic with an unusual result, `{{8887*8893}}` or `${8887*8893}`, and look for 79032091.
+- 'Test templates that users may edit: e-mail texts, invoices, page builders.'
+- Read the result where it is used, for example in the preview or the exported file.
+proof: The product is in the answer and the expression is not.
+not_proof:
+- 49 for `7*7` on a page full of numbers
+- The expression comes back unchanged
+- A front-end framework calculated it in the browser
+tools:
+- dispatch_agents
+- send_request
+- extract_response
+related:
+- xss
+- cmdi

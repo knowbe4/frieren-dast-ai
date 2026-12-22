@@ -116,6 +116,32 @@ caps the provider calls per run. `0` is unlimited. Cache hits do not count. A ru
 when an autonomous run begins with no other run active, or when you change the limit.
 Once spent, LLM steps fall back to their deterministic path; the scan queue keeps going.
 
+## LLM cost cap
+
+`llm_cost_budget_usd` caps the estimated cost of a run in US dollars; `0` is no cap. It covers
+the same run as the call budget and stops LLM steps the same way. Calls already in flight when
+the cap is reached still finish, so the final cost can pass it by those calls. Raising the cap
+during a run keeps what was already spent.
+
+The estimate uses public list prices for Claude models. For any other model, or to replace a
+price, set `llm_prices` in dollars per million tokens: `my-model=0.60/2.20, local-model=0/0`
+(input/output, and optionally cached input). A model with no price is counted at the highest
+list price and named in the dashboard and in `GET /api/ai/usage`, never counted as free.
+
+## Record and replay LLM calls
+
+To turn a wrong decision into a test that is free and always gives the same result:
+
+1. Run once with `LLM_RECORD_FILE=calls.jsonl`. Every call is appended to that file.
+2. Run again with `LLM_REPLAY_FILE=calls.jsonl`. Answers come from the file: no key, no
+   network, no cost.
+
+Credentials, cookies and tokens are replaced by marks before anything is written, and the
+file is readable only by you. It still holds the prompts, with what the target answered, so
+treat it like a scan report. Record ids, times and local ports may differ between the two
+runs. Any other difference in a request is an error that says where the text changed;
+`LLM_REPLAY_STRICT=false` sends such a request to the provider instead.
+
 ## Test connection
 
 Settings > AI & Models > Test connection sends one tiny request to the applied provider

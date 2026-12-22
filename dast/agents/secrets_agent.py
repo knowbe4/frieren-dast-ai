@@ -58,7 +58,10 @@ _PATTERNS: list = [
     ),
     (
         re.compile(
-            r'"(?:password|passwd|secret|api_key|apikey|token|access_token|auth_token)"\s*:\s*"[^"]{6,}"',
+            # "token" alone is also the name of short share links and form ids; one that
+            # opens a session is longer.
+            r'"(?:(?:password|passwd|secret|api_key|apikey|access_token|auth_token)"\s*:\s*"[^"]{6,}'
+            r'|token"\s*:\s*"[^"]{16,})"',
             re.IGNORECASE,
         ),
         "Plaintext Credential in API Response",
@@ -74,6 +77,18 @@ _PATTERNS: list = [
         "CWE-312",
     ),
 ]
+
+
+# A request that carries a password or a refresh token is asking for a token.
+_CREDENTIAL_SENT_RE = re.compile(
+    r"\b(?:password|passwd|pwd|passphrase|refresh_?token|grant_type)\b[\"']?\s*[:=]", re.IGNORECASE)
+_ISSUED_TOKEN_RE = re.compile(r'eyJ|"(?:token|access_token|auth_token)"', re.IGNORECASE)
+
+
+def _is_token_issued_on_request(match_text: str, request_body: str) -> bool:
+    """The token a login answers with is its purpose, not a leak. A password, a secret or an
+    API key in that same answer still is."""
+    return bool(_ISSUED_TOKEN_RE.match(match_text) and _CREDENTIAL_SENT_RE.search(request_body))
 
 
 class SecretsAgent(VulnAgent):
@@ -99,7 +114,8 @@ class SecretsAgent(VulnAgent):
 
         raw_request, raw_response = _fmt_http_pair(resp)
         for pattern, title, severity, cwe in _PATTERNS:
-            m = pattern.search(body)
+            m = next((found for found in pattern.finditer(body)
+                      if not _is_token_issued_on_request(found.group(), str(target.body or ""))), None)
             if m:
                 # Credit card numbers must pass Luhn — suppresses geo coordinates and random IDs
                 if title == "Credit Card Number Exposed" and not _luhn_check(m.group()):

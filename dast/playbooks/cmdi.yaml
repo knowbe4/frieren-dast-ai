@@ -1,0 +1,22 @@
+attack_type: cmdi
+title: Command injection
+use_when: 'A value looks like input to a system tool: ping, convert, export, file names, archive and media
+  options.'
+steps:
+- Run the cmdi agent; it covers output, delay and callback proofs.
+- 'Test separators for both systems: `;`, `|`, `&&`, a new line, `$(…)`.'
+- 'If separators are filtered, test options instead: a value that starts with `-` or `--`.'
+- For no output, use a callback address from oob_generate and ask oob_poll.
+proof: Output of a harmless command such as `id`, a callback with the token, or a delay that grows with
+  the requested seconds.
+not_proof:
+- The payload text comes back
+- One slow answer
+tools:
+- dispatch_agents
+- send_request
+- oob_generate
+- oob_poll
+related:
+- ssti
+- lfi

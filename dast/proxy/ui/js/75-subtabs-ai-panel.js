@@ -334,7 +334,7 @@ async function renderCoverage(covData) {
     covEl.innerHTML = '<div style="color:var(--txt2);font-size:11px">No coverage recorded yet — run a scan.</div>';
     return;
   }
-  const _oc = {reported:'var(--green)', no_issue_found:'var(--blue)', ruled_out:'var(--txt)',
+  const _oc = {reported:'var(--green)', no_issue_found:'var(--blue)', ruled_out:'var(--txt)', waived:'var(--txt3)',
                not_applicable:'var(--txt3)', needs_follow_up:'var(--orange)'};
   covEl.innerHTML = hosts.map(h => {
     const d = covData.hosts[h];
@@ -354,6 +354,53 @@ async function renderCoverage(covData) {
       ${gaps ? `<div style="font-weight:600;color:var(--txt2);margin-bottom:2px">Open follow-ups (covered, but not settled)</div>${gaps}` : ''}
     </div>`;
   }).join('');
+}
+
+// Endpoint × class list: what applies to each captured endpoint and is still
+// missing. Rows come from captured traffic, so buttons carry an index into
+// _covPlan and the text is always escaped.
+let _covPlan = [];
+async function loadCoveragePlan() {
+  const el = document.getElementById('ai-coverage-plan');
+  if (!el) return;
+  const r = await fetch('/api/coverage/plan');
+  if (!r.ok) { showToast('Could not load the coverage plan', true); return; }
+  const plan = await r.json();
+  _covPlan = plan.surfaces || [];
+  const t = plan.totals || {};
+  if (!_covPlan.length) {
+    el.innerHTML = '<div style="color:var(--txt2);font-size:11px">No in-scope endpoint captured yet.</div>';
+    return;
+  }
+  const color = {untested:'var(--txt2)', open:'var(--orange)', waived:'var(--txt3)'};
+  const rows = _covPlan.map((s, i) => {
+    const items = s.classes.map((c, j) => c.state === 'tested' ? '' :
+      `<button type="button" onclick="waiveCoverage(${i},${j})" title="${esc(c.state + (c.why ? ': ' + c.why : ''))}"
+         style="font-size:10px;background:var(--bg3);border:1px solid var(--bdr);border-radius:3px;padding:1px 6px;margin:0 4px 3px 0;color:${color[c.state] || 'var(--txt)'};${c.state === 'waived' ? 'text-decoration:line-through' : ''}">${esc(c.risk_area)}</button>`).join('');
+    return items ? `<div style="padding:5px 0;border-top:1px solid var(--bdr)">
+      <div style="font-family:monospace;font-size:11px">${esc(s.method)} ${esc(s.host)}${esc(s.path)}</div>
+      <div style="margin-top:3px">${items}</div></div>` : '';
+  }).join('');
+  el.innerHTML = `<div style="font-size:11px;color:var(--txt2);margin-bottom:4px">${Number(t.untested) || 0} untested, ${Number(t.open) || 0} open, ${Number(t.tested) || 0} tested, ${Number(t.waived) || 0} waived${plan.truncated ? ' (newest endpoints only)' : ''}. Click a class to waive it with a reason, or to undo a waiver.</div>${rows}`;
+}
+
+async function waiveCoverage(i, j) {
+  const s = _covPlan[i];
+  const c = s && s.classes[j];
+  if (!c) return;
+  const undo = c.state === 'waived';
+  let reason = '';
+  if (!undo) {
+    reason = (prompt('Why will ' + c.risk_area + ' not be tested on ' + s.method + ' ' + s.path + '?') || '').trim();
+    if (!reason) return;
+  }
+  const r = await fetch('/api/coverage/waive', {
+    method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({method: s.method, host: s.host, path: s.path, op: s.op, risk_area: c.risk_area, reason, undo}),
+  });
+  if (!r.ok) { showToast('Could not save the waiver', true); return; }
+  await loadCoveragePlan();
 }
 
 async function mergeHosts() {

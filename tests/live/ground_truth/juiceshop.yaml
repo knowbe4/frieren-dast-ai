@@ -12,6 +12,7 @@
 target:
   name: juiceshop
   base_url: http://127.0.0.1:3000
+  container: frieren-juiceshop
   # POST /rest/user/login is authenticated with the seeded admin account. The
   # harness keeps the JWT and sends it only on endpoints marked `auth: true`.
   auth:

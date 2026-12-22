@@ -1,0 +1,20 @@
+attack_type: csrf
+title: Cross-site request forgery
+use_when: A change is authorised by a cookie alone.
+steps:
+- Run the csrf agent on the request that makes the change.
+- 'Check SameSite on the session cookie: Lax blocks cross-site POST.'
+- Remove the token, use one from another session, and send another Origin.
+- Test whether the change also works with GET or a simple content type.
+proof: The change happens with a foreign Origin, no valid token, and a cookie that a browser would send.
+not_proof:
+- The request needs an Authorization header
+- SameSite stops the cookie
+- A sign-out or a language change
+tools:
+- dispatch_agents
+- send_request
+- get_history
+related:
+- cors
+- xss

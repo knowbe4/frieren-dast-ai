@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from dast.utils import scan_window
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -444,6 +445,8 @@ class ProxySettings:
         # Persisted proxy listener port. 0 = unset → use the runtime default
         # (CLI --proxy-port / free-port fallback) instead of a saved value.
         self._bind_port: int = 0
+        # Hours in which automated traffic may be sent; {} = any time.
+        self._scan_window: dict = {}
         _install_bundled_presets()
         self._load()
 
@@ -476,6 +479,7 @@ class ProxySettings:
                     _mr.setdefault("status", "")
                     _mr.setdefault("hits", 0)
                     _mr.setdefault("last_applied_at", "")
+                self._scan_window = scan_window.configure_stored(data.get("scan_window"))
                 self._bind_host = str(data.get("bind_host", "127.0.0.1")) or "127.0.0.1"
                 try:
                     self._bind_port = int(data.get("bind_port", 0) or 0)
@@ -494,6 +498,7 @@ class ProxySettings:
                 "match_replace":     list(self._match_replace),
                 "bind_host":         self._bind_host,
                 "bind_port":         self._bind_port,
+                "scan_window":       dict(self._scan_window),
             }
         _SETTINGS_PATH.write_text(json.dumps(data, indent=2))
         try:
@@ -558,7 +563,17 @@ class ProxySettings:
                 "match_replace":     list(self._match_replace),
                 "bind_host":         self._bind_host,
                 "bind_port":         self._bind_port,
+                "scan_window":       dict(self._scan_window),
             }
+
+    def set_scan_window(self, raw: object) -> dict:
+        """Set, change or (with an empty value) remove the authorised testing
+        hours. Raises ValueError and keeps the current window on bad input."""
+        value = scan_window.configure(raw)
+        with self._lock:
+            self._scan_window = value
+        self._save()
+        return dict(value)
 
     # ── proxy bind host ─────────────────────────────────────────────────
 

@@ -1,0 +1,21 @@
+attack_type: nosql
+title: NoSQL operator injection
+use_when: JSON bodies or bracketed parameters on a Node.js or MongoDB backend, above all sign-in and search.
+steps:
+- Run the nosql agent on the endpoint.
+- 'Replace a string by an operator object: `{"$ne": null}`, `{"$gt": ""}`; in a form use `field[$ne]=x`.'
+- 'Send a control with an unknown operator, `{"$zzz": 1}`: a different answer shows that operators are
+  read.'
+- On a sign-in, use a wrong password with a known user name of your own test account.
+proof: The operator returns records, or a session, that the same request with a plain wrong value does
+  not.
+not_proof:
+- A validation error about the type
+- The same answer for any object
+tools:
+- dispatch_agents
+- send_request
+- diff_responses
+related:
+- sqli
+- type_juggling

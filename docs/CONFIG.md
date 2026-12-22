@@ -17,6 +17,9 @@ only, **make** = the make command line or the shell. Provider setup: [AI](AI.md)
 | `COPILOT_MODEL_TIER` | `fast` | copilot tier: `fast` or `validation` | env |
 | `AI_FAILOVER_CHAIN` | empty (`bedrock,anthropic,glm`) | provider failover order | env |
 | `AI_MAX_CONCURRENCY` | `0` | concurrent LLM calls; 0 = auto | env |
+| `LLM_RECORD_FILE` | empty | append every LLM call to this file, secrets removed | env |
+| `LLM_REPLAY_FILE` | empty | answer LLM calls from this file, without a network | env |
+| `LLM_REPLAY_STRICT` | `true` | on replay an unrecorded request is an error; `false` sends it to the provider | env |
 | `ANTHROPIC_DEFAULT_SONNET_MODEL` | placeholder ARN | Sonnet tier model | env |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | placeholder ARN | Haiku tier, proxy fast default | env |
 | `ANTHROPIC_DEFAULT_OPUS_MODEL` | placeholder ARN | Opus tier, proxy validation default | env |

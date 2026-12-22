@@ -309,6 +309,27 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         from dast.coverage import ledger as _cov
         return _cov.snapshot()
 
+    @router.get("/api/coverage/plan")
+    async def coverage_plan(host: str = ""):
+        """Every endpoint seen × the classes that apply to it: tested, open,
+        untested or waived. Sends nothing to the target."""
+        from dast.coverage.plan import build_plan
+        in_scope = ctx.settings.is_in_scope if ctx.settings is not None else None
+        return await asyncio.to_thread(build_plan, ctx.store, in_scope, host or None)
+
+    @router.post("/api/coverage/waive")
+    async def coverage_waive(body: dict):
+        """Operator decision not to test a class on an endpoint (``undo`` reverts it)."""
+        from dast.coverage import ledger as _cov
+        fields = {k: str(body.get(k) or "") for k in ("method", "host", "path", "op", "risk_area")}
+        if body.get("undo"):
+            return {"ok": _cov.unwaive(**fields)}
+        try:
+            row = _cov.waive(**fields, reason=str(body.get("reason") or ""))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return {"ok": True, "entry": row.as_dict()}
+
     # MCP server liveness. The MCP process (`dast-ai mcp`) is separate from the
     # dashboard and drives it over HTTP, so the dashboard only knows the MCP
     # server is up if it posts a heartbeat. `_MCP_STALE_SECONDS` must exceed the

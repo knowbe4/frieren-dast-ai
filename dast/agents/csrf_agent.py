@@ -138,10 +138,14 @@ def _is_simple_content_type(headers: dict) -> bool:
 
 
 def _build_forged_cross_origin_headers(headers: dict) -> dict:
-    """Build headers that faithfully model a cross-site browser <form> POST:
-    keep ONLY form-sendable headers (allowlist: Cookie, Accept*, Content-Language,
-    User-Agent), keep a simple Content-Type or downgrade a non-simple one (e.g.
-    application/json) to text/plain, and attach forged Origin/Referer."""
+    """Build headers that faithfully model a cross-site browser POST (a <form>, or
+    fetch in no-cors mode): keep ONLY form-sendable headers (allowlist: Cookie, Accept*,
+    Content-Language, User-Agent), keep a simple Content-Type or downgrade a non-simple
+    one (e.g. application/json) to text/plain, and attach forged Origin/Referer.
+
+    An API call that loses its JSON Content-Type asks for JSON in Accept: some servers
+    decide by either header whether a request is for the API, and a cross-site fetch may
+    set Accept without a preflight."""
     headers = headers or {}
     forged = {k: v for k, v in headers.items() if k.lower() in _FORM_SENDABLE_HEADERS}
     content_type = next(
@@ -151,6 +155,9 @@ def _build_forged_cross_origin_headers(headers: dict) -> dict:
         forged[content_type[0]] = content_type[1]
     elif content_type is not None:
         forged["Content-Type"] = "text/plain"
+        if "json" in str(content_type[1]).lower():
+            forged = {k: v for k, v in forged.items() if k.lower() != "accept"}
+            forged["Accept"] = "application/json"
     forged["Origin"] = "https://evil.example.com"
     forged["Referer"] = "https://evil.example.com/attack.html"
     return forged
@@ -460,8 +467,9 @@ class CsrfAgent(VulnAgent):
                     break
 
         # ── Check 3: CSRF token removal from headers ───────────────────────
-        csrf_headers = _find_csrf_headers(target)
-        for header_name in csrf_headers:
+        # X-Requested-With is left to check 4: that a request without it is accepted proves
+        # nothing by itself, but the cross-site replay, which cannot carry it, does.
+        for header_name in token_headers:
             stripped_headers = {k: v for k, v in target.headers.items()
                                  if k.lower() != header_name.lower()}
             probe_resp = await _send(
@@ -502,7 +510,8 @@ class CsrfAgent(VulnAgent):
         # holds — never on the mere fact that a forged Origin header returned 200:
         #   - method is POST (PUT/PATCH/DELETE always require a CORS preflight
         #     and cannot be sent by an HTML <form>), AND
-        #   - no anti-CSRF token in params or headers (checks 1-3 found none), AND
+        #   - no anti-CSRF token in params or headers (checks 1-3 found none; an
+        #     X-Requested-With that the server requires makes the replay fail), AND
         #   - the request carries an ambient cookie, AND
         #   - the session cookie is not SameSite=Strict/Lax, AND
         #   - the state-changing request is accepted (2xx), AND
@@ -517,7 +526,7 @@ class CsrfAgent(VulnAgent):
         #     is REJECTED, proving the authority really is cookie-borne (a
         #     tracking cookie such as _ga on an unauthenticated endpoint is not).
         if (target.method == "POST"
-                and not csrf_params and not csrf_headers and not findings
+                and not csrf_params and not token_headers and not findings
                 and _request_carries_cookie_auth(target)
                 and baseline_status in _SUCCESS_CODES
                 and not _samesite_protects(baseline_resp, target)):

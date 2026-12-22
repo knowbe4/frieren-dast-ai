@@ -73,6 +73,24 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             settings.toggle_scope_rule(index, bool(body.get("enabled", True)))
         return {"ok": True}
 
+    @router.get("/api/settings/scan-window")
+    async def get_scan_window():
+        from dast.utils import scan_window
+        window = settings.to_dict().get("scan_window", {}) if settings else {}
+        return {"window": window, **scan_window.status()}
+
+    @router.post("/api/settings/scan-window")
+    async def set_scan_window(body: dict):
+        """Authorised testing hours; an empty ``window`` removes the limit."""
+        from dast.utils import scan_window
+        if settings is None:
+            return JSONResponse({"error": "settings not available"}, status_code=503)
+        try:
+            window = settings.set_scan_window(body.get("window"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return {"ok": True, "window": window, **scan_window.status()}
+
     @router.get("/api/projects")
     async def list_projects():
         if settings is None:
@@ -295,6 +313,7 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             _ac.configure_host_scan_concurrency(n)
         for flag in ("passive_enabled", "passive_ai", "active_enabled", "llm_planner",
                      "llm_validator", "discovery_llm_classify", "probe_diff",
+                     "variant_hunt", "test_sign_in",
                      "coordinator_replan"):
             if flag in body:
                 _scan_config[flag] = bool(body[flag])
@@ -411,6 +430,23 @@ def make_router(ctx: DashboardContext) -> APIRouter:
                 _scan_config["llm_call_budget"] = max(0, min(1_000_000, int(body["llm_call_budget"] or 0)))
             except (TypeError, ValueError):
                 return JSONResponse({"error": "llm_call_budget must be an integer"}, status_code=400)
+        if "llm_prices" in body:
+            from dast.ai import llm_cost
+            try:
+                llm_cost.parse_prices(body["llm_prices"])
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            _scan_config["llm_prices"] = body["llm_prices"] or ""
+        if "llm_cost_budget_usd" in body:
+            # Dollar cap over the same window as the call budget (0 = no cap).
+            try:
+                cap = float(body["llm_cost_budget_usd"] or 0)
+            except (TypeError, ValueError):
+                cap = -1.0
+            if not 0 <= cap <= 100_000:   # also rejects NaN
+                return JSONResponse({"error": "llm_cost_budget_usd must be a number from 0 to 100000"},
+                                    status_code=400)
+            _scan_config["llm_cost_budget_usd"] = cap
         if "scan_budget_seconds" in body:
             from dast.ai.coordinator import Coordinator as _Coord
             budget = max(30, min(900, int(body["scan_budget_seconds"])))

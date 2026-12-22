@@ -1,0 +1,21 @@
+attack_type: auth_bypass
+title: Missing authentication
+use_when: A private endpoint may answer without a valid session.
+steps:
+- Use test_unauth on endpoints that returned private data.
+- Change the method, add a trailing slash, a dot segment or an extension, and compare.
+- Test older versions of the path, and the mobile or internal API.
+- Check that the private data is in the answer, not only the status.
+proof: The private data that the signed-in request returned, without any credential.
+not_proof:
+- A 200 with the sign-in page
+- A 200 with an error inside
+- Data that is public anyway
+tools:
+- test_unauth
+- dispatch_agents
+- send_request
+- diff_responses
+related:
+- bfla
+- jwt

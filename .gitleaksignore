@@ -16,3 +16,6 @@
 
 # Fake HMAC signing key used by the hmac rewrite-rule tests (value since changed)
 74c1004e566b73ccf10c52da8cd06ec88ae38da0:tests/unit/test_hmac_rewrite_rule.py:generic-api-key:13
+
+# Fake JWT ({"sub": "1234"}) that the LLM recording tests expect to be redacted (PR #100)
+be0ae3c589b91c0fd3b01c86a352fb758f3dca3b:tests/unit/test_llm_cassette.py:jwt:15

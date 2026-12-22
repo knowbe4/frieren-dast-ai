@@ -374,6 +374,12 @@ _LONG_TOKEN_RE = _re.compile(r'^[A-Za-z0-9\-_]{32,}$')
 _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 
 
+# All agents share one queue per host. On a target that answers one slow request at a
+# time, agents that need a few requests can lose their turn until the scan budget ends,
+# so the ones that queue many requests for a less common flaw wait for them.
+_SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "sensitive_data"})
+_STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
+
 # Names of on/off parameters. Any other name with the value 0 or 1 is a number: "?id=1" is
 # the most common injection point there is.
 _FLAG_NAME_RE = _re.compile(
@@ -2056,6 +2062,10 @@ class Coordinator:
         dispatch_started = time.monotonic()
 
         async def _run_and_tag(agent: VulnAgent) -> Tuple[VulnAgent, List[AgentFinding]]:
+            if agent.attack_type in _STARTS_AFTER_SHORT_AGENTS:
+                short = [t for a, t in zip(agents, agent_tasks) if a.attack_type in _SHORT_AGENTS]
+                if short:
+                    await asyncio.wait(short)
             result = await agent.run_safe(target, client, collaborator)
             findings_out = result if isinstance(result, list) else []
             logger.info("Agent finished", url=target.url, agent=agent.attack_type,
@@ -2138,6 +2148,10 @@ class Coordinator:
                                 elapsed_s=round(time.monotonic() - dispatch_started, 1),
                                 probes=int(getattr(agent, "probe_count", 0) or 0))
                     task.cancel()
+                    # Cut off before its first request: not tested.
+                    if (not getattr(agent, "probe_count", 0) and agent.attack_type not in canary_probed_types
+                            and agent.attack_type in (target.attempted_attack_types or [])):
+                        target.attempted_attack_types.remove(agent.attack_type)
 
         # Write back scan results to session intelligence
         if host_intel is not None and session_intelligence is not None:

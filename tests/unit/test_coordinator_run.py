@@ -193,6 +193,46 @@ async def test_run_streams_fast_agent_finding_while_slow_agent_blocks():
     assert result[0].title == "Reflected XSS"
 
 
+def _fake_agent(kind, events, work):
+    class _Agent(VulnAgent):
+        name = kind
+        attack_type = kind
+        description = ""
+        async def run(self, target, client, collaborator=None):
+            self.probe_count = 1
+            events.append(f"{kind} start")
+            await asyncio.sleep(work)
+            events.append(f"{kind} end")
+            return []
+    return _Agent
+
+
+async def _run_agents(target, budget_seconds, **work):
+    events = []
+    with _Registry():
+        for kind, seconds in work.items():
+            Coordinator.register(_fake_agent(kind, events, seconds))
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(list(work), "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), budget_seconds=budget_seconds)
+    return events
+
+
+@pytest.mark.asyncio
+async def test_agents_with_many_requests_wait_for_the_short_ones_only():
+    events = await _run_agents(_target(), 5, xpath=0, ldap=0, sqli=0.3, cors=0.05)
+    assert events.index("cors end") < min(events.index("xpath start"), events.index("ldap start"))
+    assert events.index("ldap end") < events.index("sqli end")
+    assert await _run_agents(_target(), 5, xpath=0) == ["xpath start", "xpath end"]
+
+
+@pytest.mark.asyncio
+async def test_agent_cut_off_before_its_first_request_is_not_reported_as_tested():
+    target = _target()
+    assert await _run_agents(target, 0.5, xpath=0, cors=10) == ["cors start"]
+    assert target.attempted_attack_types == ["cors"]
+
+
 # ── early aborts ─────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

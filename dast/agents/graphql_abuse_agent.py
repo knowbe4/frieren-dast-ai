@@ -131,7 +131,8 @@ class GraphqlAbuseAgent(VulnAgent):
                 parsed = json.loads(resp.text)
             except (json.JSONDecodeError, ValueError):
                 continue
-            types = (parsed.get("data", {}) or {}).get("__schema", {}).get("types") \
+            # A server with introspection off answers {"data": {"__schema": null}}.
+            types = ((parsed.get("data") or {}).get("__schema") or {}).get("types") \
                 if isinstance(parsed, dict) else None
             if not types:
                 continue

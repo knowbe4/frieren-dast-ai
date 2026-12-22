@@ -89,6 +89,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **GraphQL checks stopped when introspection is off** — a server that answers `__schema: null` crashed
+  the GraphQL abuse agent, so batching, aliases, GET queries and nesting were never tested there.
 - **a login token was not used when the app runs on a port** — the token was stored under
   `127.0.0.1:3000` and looked up under `127.0.0.1`, so requests went out without it. It is stored by
   hostname now, and `idor_probe` and `authz_differential_probe` send it too, only to its own host.

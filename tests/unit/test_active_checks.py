@@ -358,6 +358,7 @@ class TestHostLimiterFairness:
 class _Agent:
     def __init__(self):
         self.probe_count = 0
+        self.unanswered_count = 0
 
 
 async def _as_agent(agent, coro_fn):
@@ -522,6 +523,19 @@ class TestSlowPage:
         await limiter.release(rtt_s=None)
         await third
         assert limiter.in_flight == 2
+
+    async def test_unanswered_requests_are_counted(self):
+        import httpx
+        import dast.scanners.active_checks as ac
+
+        def timeout(request):
+            raise httpx.ReadTimeout("slow", request=request)
+
+        agent = _Agent()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            resp = await _as_agent(agent, lambda: ac._send(client, "GET", "http://slow.test/", {}, None))
+        assert resp is None
+        assert (agent.probe_count, agent.unanswered_count) == (1, 1)
 
 
 # ── time-based differential control ─────────────────────────────────────────

@@ -1124,6 +1124,15 @@ def _unbuildable_redirect(
     return None  # its Location is fine: the error came from somewhere else
 
 
+def _note_unanswered(agent: "Optional[object]") -> None:
+    """The target gave the agent's request no answer (timeout, unreachable)."""
+    try:
+        if agent is not None:
+            agent.unanswered_count += 1
+    except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+        pass
+
+
 async def _send(
     client: httpx.AsyncClient,
     method: str,
@@ -1258,6 +1267,7 @@ async def _send(
                 # failure for the breaker, not a real application response.
                 if resp.status_code in _PROXY_UNREACHABLE_STATUSES:
                     await _record_connection_failure(hostname)
+                    _note_unanswered(_agent)
                     return resp
 
                 # Adaptive rate limiting: back off on 429/503, recover on success.
@@ -1287,6 +1297,7 @@ async def _send(
             # stops the scan instead of spinning.
             logger.debug("Active check connection failed", url=url, error=str(e))
             await _record_connection_failure(hostname)
+            _note_unanswered(_agent)
             return None
         except Exception as e:
             # The connection was established but the exchange did not complete
@@ -1299,6 +1310,7 @@ async def _send(
             # probe's result.
             logger.debug("Active check request failed (host still reachable)", url=url, error=str(e))
             await _record_host_reachable(hostname)
+            _note_unanswered(_agent)
             # A default-timeout request that did not complete is the strongest
             # congestion signal there is: the target could not answer in time under
             # the current load. Time-based probes (explicit timeout) time out for

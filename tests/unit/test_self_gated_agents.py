@@ -127,23 +127,12 @@ async def test_self_gated_agent_is_not_recorded_as_ineffective():
 @pytest.mark.asyncio
 async def test_probing_agent_miss_is_recorded_as_ineffective():
     intel = SessionIntelligence()
-    from dast.scanners.active_checks import _CURRENT_AGENT
-
-    async def counting_send(*args, **kwargs):
-        # Stand-in for the real transport: attribute the probe to the running
-        # agent exactly as active_checks._send does.
-        agent = _CURRENT_AGENT.get()
-        if agent is not None:
-            agent.probe_count += 1
-        return _resp()
-
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text="ok"))
     with _Registry():
         Coordinator.register(_ProbingAgent)
-        with patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)), \
-             patch("dast.ai.coordinator._run_blind_canary_probe", new=AsyncMock(return_value=False)), \
-             patch("dast.scanners.active_checks._send", new=counting_send):
+        async with httpx.AsyncClient(transport=transport) as client:
             await Coordinator.run(
-                _target(only_attack_types=["probing_test"]), MagicMock(),
+                _target(only_attack_types=["probing_test"]), client,
                 use_llm_planner=False, budget_seconds=5.0,
                 session_intelligence=intel,
             )
@@ -151,3 +140,37 @@ async def test_probing_agent_miss_is_recorded_as_ineffective():
     host_intel = intel.get("example.com")
     assert "probing_test" in host_intel.ineffective_paths
     assert host_intel.ineffective_paths["probing_test"] == {"/redirect"}
+
+
+# ── requests the target never answered ────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_agent_without_a_single_answer_did_not_test_its_class(monkeypatch):
+    """Its requests all timed out: neither a miss nor a completed, clean run."""
+    monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay",
+                        AsyncMock(return_value=0))
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+
+    intel = SessionIntelligence()
+    target = _target(only_attack_types=["probing_test"])
+    with _Registry():
+        Coordinator.register(_ProbingAgent)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as client:
+            outcome = await Coordinator.run(
+                target, client, use_llm_planner=False, budget_seconds=5.0,
+                session_intelligence=intel, return_outcome=True,
+            )
+    run = next(r for r in outcome.agent_runs if r.attack_type == "probing_test")
+    assert "answered none" in run.error
+    assert "probing_test" not in (target.attempted_attack_types or [])
+    host_intel = intel.get("example.com")
+    assert host_intel is None or "probing_test" not in host_intel.ineffective_paths
+
+
+def test_one_answer_is_enough_to_count_as_tested():
+    agent = _ProbingAgent()
+    agent.probe_count, agent.unanswered_count = 3, 2
+    assert agent.unanswered is False
+    assert _should_record_miss(agent) is True

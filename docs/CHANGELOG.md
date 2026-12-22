@@ -94,6 +94,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   also holds with more agents than request slots, and requests sent outside an agent keep their turn.
 - **the first requests to a slow page timed out together** — each page now starts with one request in flight
   and speeds up while the answers stay fast. Race condition tests still send their requests together.
+- **an agent that got no answer counted as a clean test** — when every request timed out, the class is now
+  reported as not tested.
 - **command injection missed behind another field** — each payload now goes to every field before the next
   payload, and a form's button is tested after the fields.
 - **SQL injection that shows only valid or invalid SQL** — some queries answer the same for a true and a

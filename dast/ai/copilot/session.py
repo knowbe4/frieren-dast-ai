@@ -1208,8 +1208,10 @@ class CopilotSession:
         record = collect_host_bearer(store, host, exclude_source="copilot")
         if record:
             # Key by the actual matched entry host (a request to a family host like
-            # "app.example" can match an entry on "api.app.example").
-            self._bearer_tokens[record.get("matched_host") or host] = record
+            # "app.example" can match an entry on "api.app.example"), without the port:
+            # entries carry it ("127.0.0.1:3000") and every lookup is by hostname.
+            matched = urlparse(f"//{record.get('matched_host') or host}").hostname
+            self._bearer_tokens[matched or host] = record
 
     @staticmethod
     def _rec_is_fresh(rec: Optional[Dict[str, Any]]) -> bool:

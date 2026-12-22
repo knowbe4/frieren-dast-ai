@@ -622,3 +622,13 @@ async def resolve_request_auth(ctx: Any, url: str, method: str) -> Dict[str, Any
             logger.debug("resolve_request_auth: csrf resolution failed", host=host, error=str(exc))
 
     return {"cookies": jar_cookie_map or None, "bearer_rec": rec, "csrf_token": csrf_token}
+
+
+async def session_token_headers(ctx: Any, url: str, method: str) -> Dict[str, str]:
+    """The captured session's non-cookie auth (Bearer, plus CSRF on a write) for a probe that
+    already sources its own cookies. Without it, an app that logs in by token answers 401 to
+    every probe and the result reads as "access control works"."""
+    auth = await resolve_request_auth(ctx, url, method)
+    headers: Dict[str, str] = {}
+    attach(headers, transport="api", bearer_rec=auth["bearer_rec"], csrf_token=auth["csrf_token"])
+    return headers

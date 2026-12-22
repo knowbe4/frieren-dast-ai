@@ -89,6 +89,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **a login token was not used when the app runs on a port** — the token was stored under
+  `127.0.0.1:3000` and looked up under `127.0.0.1`, so requests went out without it. It is stored by
+  hostname now, and `idor_probe` and `authz_differential_probe` send it too, only to its own host.
 - **numeric parameters with the value 0 or 1 (`dast/ai/coordinator.py`)** — `?id=1` was read as an
   on/off switch, so a request with that parameter alone was not tested for SQL injection or IDOR.
 - **coverage: one host could overwrite another (`dast/coverage/ledger.py`)** — the key ignored the host.

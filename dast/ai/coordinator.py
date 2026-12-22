@@ -43,7 +43,7 @@ class AgentRun:
     attack_type: str
     probes: int = 0
     raw_findings: List[AgentFinding] = field(default_factory=list)    # before validation
-    error: str = ""                                                   # non-empty = crashed
+    error: str = ""                                                   # non-empty = crashed or never answered
 
 
 @dataclass
@@ -560,10 +560,11 @@ def _should_record_miss(agent: "VulnAgent") -> bool:
     by active_checks._send for the running agent's task) or recorded an
     observation. An agent that self-gated — zero requests, zero observations —
     did not test its class on this endpoint, so its silence must not be fed
-    into host-wide "consistently ineffective" learning.
+    into host-wide "consistently ineffective" learning. Neither did one whose
+    requests all went unanswered.
     """
     return bool(
-        int(getattr(agent, "probe_count", 0) or 0) > 0
+        (int(getattr(agent, "probe_count", 0) or 0) > 0 and not getattr(agent, "unanswered", False))
         or getattr(agent, "observations", None)
     )
 
@@ -2105,6 +2106,10 @@ class Coordinator:
                         raw_findings=list(findings),
                         error=str(getattr(agent, "error", "") or ""),
                     ))
+                if (getattr(agent, "unanswered", False) and not findings
+                        and agent.attack_type not in canary_probed_types
+                        and agent.attack_type in (target.attempted_attack_types or [])):
+                    target.attempted_attack_types.remove(agent.attack_type)  # not tested
 
                 # Deterministic findings (time-based SQLi, LFI match, secrets)
                 # bypass LLM validation; all others go through the 3-stage

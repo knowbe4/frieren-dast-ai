@@ -212,3 +212,26 @@ async def test_header_and_cookie_params_injected_at_their_location(location, nam
 
     assert not any(leaked_query), "payload was injected as a query parameter"
     assert len(findings) == 1 and findings[0].parameter == name
+
+
+# ── order: every field gets the first payload before the second ─────────────
+
+@pytest.mark.asyncio
+async def test_injectable_field_is_reached_before_the_first_field_list_is_exhausted():
+    target = _target(url="https://example.com/ping?comment=hi&host=a", params=[
+        {"name": "comment", "location": "query", "value": "hi"},
+        {"name": "host", "location": "query", "value": "a"},
+    ])
+    sent = []
+
+    async def fake_send(client, method, url, headers, body, payload=None, timeout=None):
+        sent.append(url)
+        if payload and "host=%3Bid" in url:
+            return _resp(200, "uid=0(root) gid=0(root) groups=0(root)")
+        return _resp(200, "ping ok")
+
+    with patch("dast.agents.cmdi_agent._send", side_effect=fake_send):
+        findings = await CmdiAgent().run(target, MagicMock())
+
+    assert [f.parameter for f in findings] == ["host"]
+    assert len(sent) == 3  # baseline, comment, host

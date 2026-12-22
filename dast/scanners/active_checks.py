@@ -22,7 +22,9 @@ Checks implemented:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import ipaddress
+import itertools
 import re
 import socket
 import time
@@ -803,6 +805,11 @@ _LATENCY_INFLATION = 4.0      # rtt beyond baseline_min * this counts as congest
 _LATENCY_FLOOR_S = 1.0        # never treat a sub-second rtt as congestion
 _CONCURRENCY_BACKOFF = 0.5    # multiplicative decrease on a congestion signal
 _CONCURRENCY_RECOVER = 1.0    # additive increase when latency is healthy
+# Requests in flight when a page starts being scanned. Opening at the ceiling sends a
+# burst before the first answer can show how slow the page is; on one that answers a
+# request at a time the burst outlives the read timeout and agents lose their baseline.
+# A fast page reaches the ceiling within its first few dozen answers.
+_CONCURRENCY_START = 1.0
 
 _HOST_LIMITERS: "Dict[str, _HostConcurrencyLimiter]" = {}
 _HOST_LIMITERS_LOCK = asyncio.Lock()
@@ -810,7 +817,19 @@ _HOST_LIMITERS_LOCK = asyncio.Lock()
 
 class _HostConcurrencyLimiter:
     """Adaptive in-flight cap for one host. See the module comment above for the
-    congestion-control rationale. Not thread-safe; single event loop only."""
+    congestion-control rationale. Not thread-safe; single event loop only.
+
+    Fairness: when more probes want this host than its in-flight cap allows, the
+    turn goes to the agent that has sent the fewest requests this scan, with
+    arrival order as the tie-break. Without this, the waiting probes are served
+    first-come-first-served, which is round-robin-fair per request but starves a
+    short sequential agent (e.g. one that needs three ordered probes to prove a
+    finding): it has to win three whole rounds against every greedy agent, so on
+    a slow/saturated host its last probe slips past the scan budget and the
+    finding is lost. Ordering by fewest-requests-sent lets such an agent finish
+    its short burst ahead of agents that still have many probes queued; those
+    agents only wait while something with fewer sent probes is also waiting, and
+    since every agent sends a finite number of probes none waits forever."""
 
     def __init__(self, max_limit: int) -> None:
         self.max_limit = max(1, max_limit)
@@ -822,20 +841,85 @@ class _HostConcurrencyLimiter:
         # gate reads it to clamp a host to serial scanning even if the operator
         # raised host_scan_concurrency — a target that chokes stays protected.
         self.saturated_seen = False
-        self._cond = asyncio.Condition()
+        # Priority wait queue: heap of [key, seq, future]. ``key`` is the agent's
+        # probe_count snapshot (fewest-sent first); ``seq`` is a monotonic arrival
+        # counter so equal keys stay FIFO and every waiter is eventually served.
+        self._waiters: "List[list]" = []
+        self._seq = itertools.count()
+        self._anon_waiting = 0  # queued requests that belong to no agent
 
-    async def acquire(self) -> None:
-        async with self._cond:
-            while self.in_flight >= max(1, int(self.limit)):
-                await self._cond.wait()
+    def _priority_key(self) -> int:
+        agent = _CURRENT_AGENT.get()
+        if agent is None:
+            # Agent-less requests (manual replays, controls) share one turn: level with
+            # the agent that is next, one step back for each of them already queued. A
+            # running total would leave them last for good, since agents restart at zero.
+            queued = [key for key, _, fut in self._waiters if not fut.done()]
+            return min(queued, default=0) + self._anon_waiting
+        try:
+            return int(getattr(agent, "probe_count", 0) or 0)
+        except Exception:  # noqa: BLE001 — a bad count must never break queueing
+            return 0
+
+    def _anon_left(self, _fut: object) -> None:
+        self._anon_waiting -= 1
+
+    def _pump(self) -> None:
+        """Grant slots to the highest-priority live waiters while room remains.
+
+        Reserves the slot (``in_flight += 1``) as it resolves each waiter, so a
+        waiter woken here already owns its slot; a waiter whose future was
+        cancelled while queued is skipped (its slot is never reserved)."""
+        cap = max(1, int(self.limit))
+        while self._waiters and self.in_flight < cap:
+            _key, _seq, fut = heapq.heappop(self._waiters)
+            if fut.done():  # cancelled (or otherwise resolved) while waiting
+                continue
             self.in_flight += 1
+            fut.set_result(None)
+
+    async def acquire(self, burst: bool = False) -> None:
+        # A race test is only a test when its requests are in flight together, so a
+        # burst is held to the configured ceiling and not to the adaptive limit.
+        if burst and self.in_flight < self.max_limit:
+            self.in_flight += 1
+            return
+        # Always enqueue, then pump: this lets a just-arrived low-count agent be
+        # chosen ahead of higher-count agents already waiting, instead of a plain
+        # "free slot? take it" fast path that would ignore priority.
+        fut = asyncio.get_running_loop().create_future()
+        entry = [self._priority_key(), next(self._seq), fut]
+        heapq.heappush(self._waiters, entry)
+        if _CURRENT_AGENT.get() is None:
+            self._anon_waiting += 1
+            fut.add_done_callback(self._anon_left)
+        self._pump()
+        if fut.done() and not fut.cancelled():
+            return  # granted immediately — no suspension
+        try:
+            await fut
+        except asyncio.CancelledError:
+            # Cancelled while waiting for the host slot. Two cases:
+            #  - still queued: the future was cancelled, so _pump will skip it;
+            #    we never held a slot, nothing to return.
+            #  - already granted (future resolved) but cancelled before acquire()
+            #    returned: _send's release() runs only after acquire() succeeds,
+            #    so it will NOT run for us — hand the reserved slot back here, or
+            #    it leaks and the host wedges.
+            if not fut.cancelled():
+                self.in_flight = max(0, self.in_flight - 1)
+                self._pump()
+            raise
 
     async def release(self, rtt_s: "Optional[float]", congested: bool = False) -> None:
-        async with self._cond:
-            self.in_flight = max(0, self.in_flight - 1)
-            self._update_limit(rtt_s, congested)
-            # Wake everyone; each waiter re-checks the (possibly changed) limit.
-            self._cond.notify_all()
+        self._update_limit(rtt_s, congested)
+        self.in_flight = max(0, self.in_flight - 1)
+        # Promote waiters against the (possibly changed) limit, best key first.
+        self._pump()
+
+    def restart(self) -> None:
+        """Go back to the starting limit: the next page has its own speed."""
+        self.limit = min(self.limit, _CONCURRENCY_START)
 
     def _update_limit(self, rtt_s: "Optional[float]", congested: bool) -> None:
         if congested:
@@ -850,7 +934,9 @@ class _HostConcurrencyLimiter:
         if rtt_s > ceiling:
             self.limit = max(1.0, self.limit * _CONCURRENCY_BACKOFF)
             self.saturated_seen = True
-        else:
+        elif self.in_flight * 2 >= int(self.limit):
+            # Requests sent one by one say nothing about how many fit at once, so a
+            # limit that is mostly unused does not grow.
             self.limit = min(float(self.max_limit), self.limit + _CONCURRENCY_RECOVER)
 
 
@@ -861,6 +947,7 @@ async def _get_host_limiter(hostname: str) -> "_HostConcurrencyLimiter":
         limiter = _HOST_LIMITERS.get(hostname)
         if limiter is None or limiter.max_limit != _PROBE_SLOTS_TOTAL:
             limiter = _HostConcurrencyLimiter(_PROBE_SLOTS_TOTAL)
+            limiter.restart()
             _HOST_LIMITERS[hostname] = limiter
         return limiter
 
@@ -906,6 +993,9 @@ class _HostScanGate:
         async with self._cond:
             while self._in_flight.get(hostname, 0) >= self._allowed(hostname):
                 await self._cond.wait()
+            limiter = _HOST_LIMITERS.get(hostname)
+            if limiter is not None and not self._in_flight.get(hostname, 0):
+                limiter.restart()
             self._in_flight[hostname] = self._in_flight.get(hostname, 0) + 1
 
     async def release(self, hostname: str) -> None:
@@ -1034,6 +1124,15 @@ def _unbuildable_redirect(
     return None  # its Location is fine: the error came from somewhere else
 
 
+def _note_unanswered(agent: "Optional[object]") -> None:
+    """The target gave the agent's request no answer (timeout, unreachable)."""
+    try:
+        if agent is not None:
+            agent.unanswered_count += 1
+    except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+        pass
+
+
 async def _send(
     client: httpx.AsyncClient,
     method: str,
@@ -1045,8 +1144,10 @@ async def _send(
     timeout: "Optional[float]" = None,
     pace: bool = True,
     use_cookie_jar: bool = True,
+    burst: bool = False,
 ) -> "Optional[httpx.Response]":
-    """Send one probe through the shared client.
+    """Send one probe through the shared client. ``burst=True`` marks one of several
+    requests that must reach the target at the same time.
 
     ``use_cookie_jar=False`` sends ONLY the cookies in ``headers``: httpx
     otherwise attaches every cookie the target set earlier in the scan (the
@@ -1088,11 +1189,13 @@ async def _send(
     pace_token = (await noise_governor.acquire(hostname)) if pace else None
     try:
         limiter = await _get_host_limiter(hostname)
-        async with _PROBE_SEM:
-            await limiter.acquire()
-            rtt_s: "Optional[float]" = None
-            congested = False
-            try:
+        # The host slot comes first: the global one is served in arrival order, so
+        # waiting there would decide the turn before the limiter's rule could.
+        await limiter.acquire(burst=burst)
+        rtt_s: "Optional[float]" = None
+        congested = False
+        try:
+            async with _PROBE_SEM:
                 if pace_token is None:
                     delay = await _get_probe_delay(hostname)
                     await asyncio.sleep(delay)
@@ -1164,6 +1267,7 @@ async def _send(
                 # failure for the breaker, not a real application response.
                 if resp.status_code in _PROXY_UNREACHABLE_STATUSES:
                     await _record_connection_failure(hostname)
+                    _note_unanswered(_agent)
                     return resp
 
                 # Adaptive rate limiting: back off on 429/503, recover on success.
@@ -1186,34 +1290,36 @@ async def _send(
                 # reachable — reset the connection-failure counter.
                 await _record_host_reachable(hostname)
                 return resp
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
-                # True connection-level failure: DNS failure, connection refused,
-                # connect timeout, or the MITM proxy could not reach upstream. The
-                # host is unreachable — count it toward the breaker so a dead host
-                # stops the scan instead of spinning.
-                logger.debug("Active check connection failed", url=url, error=str(e))
-                await _record_connection_failure(hostname)
-                return None
-            except Exception as e:
-                # The connection was established but the exchange did not complete
-                # (read/pool/write timeout, protocol error, socket read error). A
-                # read timeout in particular is EXPECTED for time-based blind probes
-                # (SLEEP/WAITFOR payloads) and proves the host is reachable — it must
-                # NOT trip the breaker, or a slow endpoint would silently disable all
-                # further active scanning of a perfectly live host. Treat it as a
-                # reachable-but-slow response: reset the failure counter, drop this
-                # probe's result.
-                logger.debug("Active check request failed (host still reachable)", url=url, error=str(e))
-                await _record_host_reachable(hostname)
-                # A default-timeout request that did not complete is the strongest
-                # congestion signal there is: the target could not answer in time under
-                # the current load. Time-based probes (explicit timeout) time out for
-                # benign reasons, so they do not count against concurrency.
-                if timeout is None:
-                    congested = True
-                return None
-            finally:
-                await limiter.release(rtt_s, congested)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
+            # True connection-level failure: DNS failure, connection refused,
+            # connect timeout, or the MITM proxy could not reach upstream. The
+            # host is unreachable — count it toward the breaker so a dead host
+            # stops the scan instead of spinning.
+            logger.debug("Active check connection failed", url=url, error=str(e))
+            await _record_connection_failure(hostname)
+            _note_unanswered(_agent)
+            return None
+        except Exception as e:
+            # The connection was established but the exchange did not complete
+            # (read/pool/write timeout, protocol error, socket read error). A
+            # read timeout in particular is EXPECTED for time-based blind probes
+            # (SLEEP/WAITFOR payloads) and proves the host is reachable — it must
+            # NOT trip the breaker, or a slow endpoint would silently disable all
+            # further active scanning of a perfectly live host. Treat it as a
+            # reachable-but-slow response: reset the failure counter, drop this
+            # probe's result.
+            logger.debug("Active check request failed (host still reachable)", url=url, error=str(e))
+            await _record_host_reachable(hostname)
+            _note_unanswered(_agent)
+            # A default-timeout request that did not complete is the strongest
+            # congestion signal there is: the target could not answer in time under
+            # the current load. Time-based probes (explicit timeout) time out for
+            # benign reasons, so they do not count against concurrency.
+            if timeout is None:
+                congested = True
+            return None
+        finally:
+            await limiter.release(rtt_s, congested)
     finally:
         if pace_token is not None:
             pace_token.release()

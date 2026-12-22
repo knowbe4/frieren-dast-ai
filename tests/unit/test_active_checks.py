@@ -83,6 +83,7 @@ class TestHostConcurrencyLimiter:
         limiter.limit = 4.0
         limiter.min_rtt = 0.01
         await limiter.acquire()
+        await limiter.acquire()  # half of the limit in use
         await limiter.release(rtt_s=0.2)  # 20x baseline but < 1s floor -> healthy
         assert limiter.limit == 5.0
 
@@ -178,6 +179,363 @@ class TestHostScanGate:
             assert gate._allowed("fresh.example.com") == 4  # no limiter -> honor knob
         finally:
             ac._HOST_LIMITERS.pop("slow.example.com", None)
+
+
+# ── per-host queue fairness (fewest-requests-first) ─────────────────────────
+
+@pytest.mark.asyncio
+class TestHostLimiterFairness:
+    """When the host is saturated, the slot goes to the agent that has sent the
+    fewest requests this scan. This rescues a short sequential agent (few ordered
+    probes, with analysis between them) from starving behind greedy agents that
+    loop tight — the measured CSRF false-negative on a slow target."""
+
+    @staticmethod
+    def _agent(name, probe_count=0):
+        class _A:
+            def __init__(self, n, pc):
+                self.name = n
+                self.probe_count = pc
+
+        return _A(name, probe_count)
+
+    async def test_waiting_slot_goes_to_the_fewest_sent_agent_first(self):
+        """Direct ordering: several agents queue on a saturated host at once;
+        they are served by ascending requests-sent, NOT arrival order. This is
+        what a FIFO queue gets wrong."""
+        import dast.scanners.active_checks as ac
+
+        limiter = ac._HostConcurrencyLimiter(max_limit=1)
+        await limiter.acquire()  # a holder occupies the only slot
+
+        grant_order: list[str] = []
+        # Arrival order is deliberately NOT sorted by count: a FIFO queue would
+        # serve g1, g2, short, g3; fewest-first must serve short before any g.
+        waiting = [("g1", 10), ("g2", 11), ("short", 1), ("g3", 12)]
+
+        async def waiter(name: str, count: int) -> None:
+            agent = self._agent(name, count)
+            token = ac._CURRENT_AGENT.set(agent)
+            try:
+                await limiter.acquire()  # key snapshotted here = count
+            finally:
+                ac._CURRENT_AGENT.reset(token)
+            grant_order.append(name)
+            await limiter.release(rtt_s=None)  # chain the next grant
+
+        tasks = [asyncio.create_task(waiter(n, c)) for n, c in waiting]
+        for _ in range(4):  # let every waiter reach the queue first
+            await asyncio.sleep(0)
+
+        await limiter.release(rtt_s=None)  # free the holder -> queue drains
+        await asyncio.gather(*tasks)
+
+        assert grant_order == ["short", "g1", "g2", "g3"]
+
+    async def _bench(self):
+        """Run a saturated serial host with one short, lagging agent (3 ordered
+        probes with analysis between them) against greedy tight-loop agents, and
+        stop after a fixed scan budget of grants. Returns (short_done, total)."""
+        import dast.scanners.active_checks as ac
+
+        limiter = ac._HostConcurrencyLimiter(max_limit=1)  # saturated -> serial
+        log: list[str] = []
+        budget = 15
+        state = {"stop": False}
+
+        async def probe(agent) -> None:
+            agent.probe_count += 1  # as in _send: counted at entry, before the wait
+            await limiter.acquire()
+            # No await between acquire() and this check: the budget count is exact.
+            if len(log) >= budget:
+                state["stop"] = True
+                await limiter.release(rtt_s=None)
+                return
+            log.append(agent.name)
+            await asyncio.sleep(0)  # "service" — one tick
+            await limiter.release(rtt_s=None)
+
+        async def loop(agent, nprobes, gap) -> None:
+            token = ac._CURRENT_AGENT.set(agent)
+            try:
+                for _ in range(nprobes):
+                    if state["stop"]:
+                        return
+                    for _ in range(gap):  # analysis between ordered probes -> lag
+                        await asyncio.sleep(0)
+                    await probe(agent)
+            finally:
+                ac._CURRENT_AGENT.reset(token)
+
+        short = self._agent("csrf")
+        greedy = [self._agent(f"g{i}") for i in range(4)]
+        tasks = [asyncio.create_task(loop(short, 3, 3))]
+        tasks += [asyncio.create_task(loop(g, 20, 0)) for g in greedy]
+        await asyncio.gather(*tasks)
+        return log.count("csrf"), len(log)
+
+    async def test_short_agent_finishes_its_burst_within_budget(self):
+        short_done, total = await self._bench()
+        # The budget was consumed by the saturated host...
+        assert total == 15
+        # ...yet the short, lagging 3-probe agent still completed all three. On a
+        # FIFO queue the same agent loses ~a full round of grants each time it
+        # pauses to analyze a response, so its probes land far past this budget
+        # (measured: grants 21/42/63, or dead-last 81/82/83) — a lost finding.
+        assert short_done == 3
+
+    async def test_slot_count_never_exceeds_the_host_limit(self):
+        import dast.scanners.active_checks as ac
+
+        for cap in (1, 2, 3):
+            limiter = ac._HostConcurrencyLimiter(max_limit=cap)
+            live = {"n": 0, "max": 0}
+
+            async def worker():
+                await limiter.acquire()
+                live["n"] += 1
+                live["max"] = max(live["max"], live["n"])
+                await asyncio.sleep(0)
+                live["n"] -= 1
+                await limiter.release(rtt_s=None)
+
+            await asyncio.gather(*(worker() for _ in range(12)))
+            assert live["max"] == cap, f"cap={cap} exceeded: {live['max']}"
+            assert limiter.in_flight == 0
+
+    async def test_cancel_while_waiting_does_not_leak_a_slot(self):
+        import dast.scanners.active_checks as ac
+
+        limiter = ac._HostConcurrencyLimiter(max_limit=1)
+        await limiter.acquire()  # holder owns the only slot
+        assert limiter.in_flight == 1
+
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)  # let it reach the wait
+        assert waiter.done() is False
+
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # Release the holder: the cancelled waiter must not have reserved a slot.
+        await limiter.release(rtt_s=None)
+        assert limiter.in_flight == 0
+
+        # A fresh probe can still acquire — the host is not wedged.
+        await limiter.acquire()
+        assert limiter.in_flight == 1
+        await limiter.release(rtt_s=None)
+        assert limiter.in_flight == 0
+
+    async def test_cancel_after_grant_before_return_returns_the_slot(self):
+        """Race: _pump reserves a slot and resolves the future, but the acquiring
+        task is cancelled before acquire() returns. _send's release() only runs
+        after a successful acquire(), so the slot must be handed back here."""
+        import dast.scanners.active_checks as ac
+
+        limiter = ac._HostConcurrencyLimiter(max_limit=1)
+        await limiter.acquire()  # fill the only slot
+
+        waiter = asyncio.create_task(limiter.acquire())
+        await asyncio.sleep(0)  # waiter now queued
+
+        # Free the slot and, in the same tick, cancel the waiter after _pump has
+        # resolved its future but before the waiter coroutine resumes.
+        await limiter.release(rtt_s=None)  # _pump grants the slot to the waiter
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert limiter.in_flight == 0  # slot returned, not leaked
+        await limiter.acquire()
+        assert limiter.in_flight == 1
+        await limiter.release(rtt_s=None)
+
+
+# ── a page that answers one request at a time ───────────────────────────────
+
+class _Agent:
+    def __init__(self):
+        self.probe_count = 0
+        self.unanswered_count = 0
+
+
+async def _as_agent(agent, coro_fn):
+    import dast.scanners.active_checks as ac
+    token = ac._CURRENT_AGENT.set(agent)
+    try:
+        return await coro_fn()
+    finally:
+        ac._CURRENT_AGENT.reset(token)
+
+
+@pytest.mark.asyncio
+class TestSlowPage:
+    @pytest.fixture(autouse=True)
+    def _clean(self, monkeypatch):
+        import dast.scanners.active_checks as ac
+        monkeypatch.setattr(ac, "_PROBE_DELAY", 0.0)
+        monkeypatch.setattr(ac, "_PROBE_SEM", asyncio.Semaphore(16))
+        monkeypatch.setattr(ac, "_PROBE_SLOTS_TOTAL", 16)
+        ac.reset_host_reachability()
+        yield
+        ac.reset_host_reachability()
+
+    @staticmethod
+    def _client(service_s, in_flight, order=None):
+        import httpx
+        page = asyncio.Lock()
+
+        async def answer(request):
+            in_flight["now"] += 1
+            in_flight["max"] = max(in_flight["max"], in_flight["now"])
+            try:
+                async with page:
+                    await asyncio.sleep(service_s)
+            finally:
+                in_flight["now"] -= 1
+            if order is not None:
+                order.append(request.headers.get("x-dast-payload", ""))
+            return httpx.Response(200, text="ok")
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(answer))
+
+    async def test_first_requests_are_not_sent_all_at_once(self):
+        import dast.scanners.active_checks as ac
+        seen = {"now": 0, "max": 0}
+        async with self._client(0.05, seen) as client:
+            await asyncio.gather(*(ac._send(client, "GET", "http://slow.test/", {}, None)
+                                   for _ in range(3)))
+        assert seen["max"] <= 2
+
+    async def test_fast_page_still_reaches_the_ceiling(self):
+        import dast.scanners.active_checks as ac
+        limiter = await ac._get_host_limiter("fast.test")
+        assert limiter.limit == 1.0
+
+        async def one():
+            await limiter.acquire()
+            await asyncio.sleep(0)
+            await limiter.release(rtt_s=0.05)
+
+        await asyncio.gather(*(one() for _ in range(60)))
+        assert limiter.limit == 16.0
+
+    async def test_requests_sent_one_by_one_do_not_raise_the_limit(self):
+        import dast.scanners.active_checks as ac
+        limiter = await ac._get_host_limiter("fast.test")
+        for _ in range(20):
+            await limiter.acquire()
+            await limiter.release(rtt_s=0.05)
+        assert limiter.limit <= 3.0
+
+    async def test_next_page_starts_low_again(self):
+        import dast.scanners.active_checks as ac
+        limiter = await ac._get_host_limiter("fast.test")
+        limiter.limit = 16.0
+        await ac.acquire_host_scan_slot("fast.test")
+        try:
+            assert limiter.limit == 1.0
+        finally:
+            await ac.release_host_scan_slot("fast.test")
+
+    async def test_late_agent_goes_first_even_with_more_agents_than_slots(self, monkeypatch):
+        """The global slots are served in arrival order, so they must not be the queue
+        where the turn is decided."""
+        import dast.scanners.active_checks as ac
+        monkeypatch.setattr(ac, "_PROBE_SEM", asyncio.Semaphore(2))
+        monkeypatch.setattr(ac, "_PROBE_SLOTS_TOTAL", 2)
+        order = []
+
+        async with self._client(0.01, {"now": 0, "max": 0}, order) as client:
+            async def send(name, count):
+                agent = _Agent()
+                agent.probe_count = count
+                await _as_agent(agent, lambda: ac._send(
+                    client, "GET", "http://slow.test/", {}, None, payload=name))
+
+            busy = [asyncio.create_task(send(f"busy{i}", 10)) for i in range(8)]
+            await asyncio.sleep(0.005)
+            await asyncio.gather(send("late", 0), *busy)
+        assert order.index("late") <= 2
+
+    async def test_cancel_while_waiting_for_a_global_slot_returns_the_host_slot(self, monkeypatch):
+        import dast.scanners.active_checks as ac
+        full = asyncio.Semaphore(1)
+        await full.acquire()
+        monkeypatch.setattr(ac, "_PROBE_SEM", full)
+        async with self._client(0, {"now": 0, "max": 0}) as client:
+            task = asyncio.create_task(ac._send(client, "GET", "http://slow.test/", {}, None))
+            await asyncio.sleep(0.01)
+            limiter = await ac._get_host_limiter("slow.test")
+            assert limiter.in_flight == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert limiter.in_flight == 0
+
+    async def test_agentless_requests_keep_their_turn_after_a_long_session(self):
+        import dast.scanners.active_checks as ac
+        limiter = _HostConcurrencyLimiter(max_limit=1)
+        for _ in range(500):
+            await limiter.acquire()
+            await limiter.release(rtt_s=None)
+        order = []
+
+        async def one(name):
+            if name == "agent":
+                ac._CURRENT_AGENT.get().probe_count += 1
+            await limiter.acquire()
+            order.append(name)
+            await asyncio.sleep(0)
+            await limiter.release(rtt_s=None)
+
+        async def agent():
+            for _ in range(20):
+                await one("agent")
+
+        async def manual():
+            for _ in range(3):
+                await one("manual")
+
+        await asyncio.gather(*(_as_agent(_Agent(), agent) for _ in range(3)), manual())
+        assert limiter._anon_waiting == 0
+        assert [i for i, n in enumerate(order) if n == "manual"][-1] < 20
+
+    async def test_race_burst_reaches_a_new_page_all_at_once(self):
+        import dast.scanners.active_checks as ac
+        seen = {"now": 0, "max": 0}
+        async with self._client(0.02, seen) as client:
+            await asyncio.gather(*(ac._send(client, "POST", "http://slow.test/", {}, None, burst=True)
+                                   for _ in range(5)))
+        assert seen["max"] == 5
+        limiter = await ac._get_host_limiter("slow.test")
+        assert limiter.in_flight == 0
+
+    async def test_burst_still_respects_the_configured_ceiling(self):
+        limiter = _HostConcurrencyLimiter(max_limit=2)
+        await limiter.acquire(burst=True)
+        await limiter.acquire(burst=True)
+        third = asyncio.create_task(limiter.acquire(burst=True))
+        await asyncio.sleep(0)
+        assert not third.done() and limiter.in_flight == 2
+        await limiter.release(rtt_s=None)
+        await third
+        assert limiter.in_flight == 2
+
+    async def test_unanswered_requests_are_counted(self):
+        import httpx
+        import dast.scanners.active_checks as ac
+
+        def timeout(request):
+            raise httpx.ReadTimeout("slow", request=request)
+
+        agent = _Agent()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            resp = await _as_agent(agent, lambda: ac._send(client, "GET", "http://slow.test/", {}, None))
+        assert resp is None
+        assert (agent.probe_count, agent.unanswered_count) == (1, 1)
 
 
 # ── time-based differential control ─────────────────────────────────────────

@@ -918,8 +918,10 @@ blocks automated traffic until it is set again.
   dedup so an endpoint isn't re-scanned once per distinct ID
 - Scan queue is bounded (`maxsize=5000`); the producer uses `put_nowait` and logs+skips on
   `QueueFull` so a backed-up queue never stalls proxy ingestion
-- Probe-concurrency semaphore (`_PROBE_SEM`) is aligned to `max(probe_concurrency, workers)`
-  at scan-worker startup — more workers with a tiny probe budget yields little throughput
+- Probe-concurrency semaphore (`_PROBE_SEM`) is sized to `probe_concurrency × workers` at
+  scan-worker startup. A request takes its host slot first: when the host is busy, the agent
+  that sent the fewest requests goes next. Each page starts at one request in flight and the
+  limit grows while answers stay fast
 - Session refresh worker trips a breaker after `_MAX_REAUTH_FAILURES` (3) consecutive
   failures (stale credentials). The breaker is RECOVERABLE: `reset()` fires via
   `POST /api/session/reauth/reset` and automatically when a profile activation or a

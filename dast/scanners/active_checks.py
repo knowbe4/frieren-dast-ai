@@ -22,7 +22,9 @@ Checks implemented:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import ipaddress
+import itertools
 import re
 import socket
 import time
@@ -810,7 +812,19 @@ _HOST_LIMITERS_LOCK = asyncio.Lock()
 
 class _HostConcurrencyLimiter:
     """Adaptive in-flight cap for one host. See the module comment above for the
-    congestion-control rationale. Not thread-safe; single event loop only."""
+    congestion-control rationale. Not thread-safe; single event loop only.
+
+    Fairness: when more probes want this host than its in-flight cap allows, the
+    turn goes to the agent that has sent the fewest requests this scan, with
+    arrival order as the tie-break. Without this, the waiting probes are served
+    first-come-first-served, which is round-robin-fair per request but starves a
+    short sequential agent (e.g. one that needs three ordered probes to prove a
+    finding): it has to win three whole rounds against every greedy agent, so on
+    a slow/saturated host its last probe slips past the scan budget and the
+    finding is lost. Ordering by fewest-requests-sent lets such an agent finish
+    its short burst ahead of agents that still have many probes queued; those
+    agents only wait while something with fewer sent probes is also waiting, and
+    since every agent sends a finite number of probes none waits forever."""
 
     def __init__(self, max_limit: int) -> None:
         self.max_limit = max(1, max_limit)
@@ -822,20 +836,71 @@ class _HostConcurrencyLimiter:
         # gate reads it to clamp a host to serial scanning even if the operator
         # raised host_scan_concurrency — a target that chokes stays protected.
         self.saturated_seen = False
-        self._cond = asyncio.Condition()
+        # Priority wait queue: heap of [key, seq, future]. ``key`` is the agent's
+        # probe_count snapshot (fewest-sent first); ``seq`` is a monotonic arrival
+        # counter so equal keys stay FIFO and every waiter is eventually served.
+        self._waiters: "List[list]" = []
+        self._seq = itertools.count()
+        # Collective priority for agent-less probes (manual replays, controls)
+        # so a burst of them competes as one fair participant instead of each one
+        # jumping the queue with key 0.
+        self._anon = 0
+
+    def _priority_key(self) -> int:
+        agent = _CURRENT_AGENT.get()
+        if agent is None:
+            key = self._anon
+            self._anon += 1
+            return key
+        try:
+            return int(getattr(agent, "probe_count", 0) or 0)
+        except Exception:  # noqa: BLE001 — a bad count must never break queueing
+            return 0
+
+    def _pump(self) -> None:
+        """Grant slots to the highest-priority live waiters while room remains.
+
+        Reserves the slot (``in_flight += 1``) as it resolves each waiter, so a
+        waiter woken here already owns its slot; a waiter whose future was
+        cancelled while queued is skipped (its slot is never reserved)."""
+        cap = max(1, int(self.limit))
+        while self._waiters and self.in_flight < cap:
+            _key, _seq, fut = heapq.heappop(self._waiters)
+            if fut.done():  # cancelled (or otherwise resolved) while waiting
+                continue
+            self.in_flight += 1
+            fut.set_result(None)
 
     async def acquire(self) -> None:
-        async with self._cond:
-            while self.in_flight >= max(1, int(self.limit)):
-                await self._cond.wait()
-            self.in_flight += 1
+        # Always enqueue, then pump: this lets a just-arrived low-count agent be
+        # chosen ahead of higher-count agents already waiting, instead of a plain
+        # "free slot? take it" fast path that would ignore priority.
+        fut = asyncio.get_running_loop().create_future()
+        entry = [self._priority_key(), next(self._seq), fut]
+        heapq.heappush(self._waiters, entry)
+        self._pump()
+        if fut.done() and not fut.cancelled():
+            return  # granted immediately — no suspension
+        try:
+            await fut
+        except asyncio.CancelledError:
+            # Cancelled while waiting for the host slot. Two cases:
+            #  - still queued: the future was cancelled, so _pump will skip it;
+            #    we never held a slot, nothing to return.
+            #  - already granted (future resolved) but cancelled before acquire()
+            #    returned: _send's release() runs only after acquire() succeeds,
+            #    so it will NOT run for us — hand the reserved slot back here, or
+            #    it leaks and the host wedges.
+            if not fut.cancelled():
+                self.in_flight = max(0, self.in_flight - 1)
+                self._pump()
+            raise
 
     async def release(self, rtt_s: "Optional[float]", congested: bool = False) -> None:
-        async with self._cond:
-            self.in_flight = max(0, self.in_flight - 1)
-            self._update_limit(rtt_s, congested)
-            # Wake everyone; each waiter re-checks the (possibly changed) limit.
-            self._cond.notify_all()
+        self.in_flight = max(0, self.in_flight - 1)
+        self._update_limit(rtt_s, congested)
+        # Promote waiters against the (possibly changed) limit, best key first.
+        self._pump()
 
     def _update_limit(self, rtt_s: "Optional[float]", congested: bool) -> None:
         if congested:

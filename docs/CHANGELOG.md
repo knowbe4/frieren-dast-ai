@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot validation runs** — the copilot runs the automatic agent for the class first and tests by hand
+  only what that agent did not settle.
 - **recording a bypass (`dast/tools/record_finding_tools.py`)** — a proven bypass was refused when its
   evidence also described the refused control (wrong password: 401). It is accepted when it cites two
   captured successful responses of the same route; claims about tokens stay as strict as before.

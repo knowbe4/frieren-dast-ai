@@ -298,8 +298,15 @@ class ProxyBench:
                 "user_token": token,
             },
         )
-        # DVWA reads the difficulty level from the `security` cookie.
-        client.cookies.set("security", str(auth.get("security", "low")))
+        # DVWA reads the difficulty level from the `security` cookie and sets one itself at
+        # sign-in: replace it, because of two cookies with that name the first one wins.
+        level = str(auth.get("security", "low"))
+        for cookie in [c for c in client.cookies.jar if c.name == "security"]:
+            client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+        client.cookies.set("security", level, domain="127.0.0.1", path="/")
+        shown = re.search(r"Security Level:\s*(?:</?\w+>\s*)*(\w+)", client.get(f"{self.base_url}/index.php").text)
+        if not shown or shown.group(1) != level:
+            raise RuntimeError(f"DVWA is not at level {level!r} (page says {shown and shown.group(1)!r})")
         logger.info("Bench: DVWA authenticated", user=auth.get("username", "admin"))
 
     def _drive_endpoints(self, client: httpx.Client) -> None:

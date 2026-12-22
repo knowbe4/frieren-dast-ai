@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import yaml
 
@@ -99,6 +100,22 @@ def test_provenance_without_docker_or_git() -> None:
     with patch.object(vuln_bench.subprocess, "run", side_effect=OSError):
         found = vuln_bench.provenance({"target": {"container": "c"}}, {})
     assert (found["commit"], found["target_image"], found["llm_calls"]) == ("", "", 0)
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_dvwa_level_is_really_applied(applied) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/login.php":
+            return httpx.Response(200, headers=[("set-cookie", "PHPSESSID=1; path=/"), ("set-cookie", "security=low")])
+        sent = re.findall(r"security=(\w+)", request.headers.get("cookie", ""))
+        return httpx.Response(200, text=f"<b>Security Level:</b> {sent[0] if applied else 'low'}")
+    bench = vuln_bench.ProxyBench(SPECS["dvwa_fixed"], 1, 2, 3.0)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        if applied:
+            bench._authenticate_dvwa(client, SPECS["dvwa_fixed"]["target"]["auth"])
+        else:
+            with pytest.raises(RuntimeError, match="not at level"):
+                bench._authenticate_dvwa(client, SPECS["dvwa_fixed"]["target"]["auth"])
 
 
 def test_page_token_is_read_from_the_page_itself() -> None:

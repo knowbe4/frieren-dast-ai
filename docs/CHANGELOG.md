@@ -38,6 +38,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **direct Claude API with current models (`dast/ai/providers.py`)** — newer models reject `temperature`
+  and a forced tool, so every structured call failed. The request is now adapted to the model, with room
+  for its thinking, and a refusal is reported as a safety block.
 - **proof level is capped by who produced the evidence (`dast/report/poc.py`)** — text written by a
   model no longer counts as proof of impact, so reports may show fewer findings as validated.
 

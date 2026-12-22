@@ -107,3 +107,12 @@ def test_cost_on_a_clean_parameter_and_unrelated_parameters_are_left_alone() -> 
     log.clear()
     scan(lambda f: (200, "ok"), name="color", log=log)
     assert log == []
+
+
+@pytest.mark.parametrize("name,value,chosen", [
+    ("uid", "alice", True), ("user_id", "alice", True), ("uid", "", True), ("id", "17", False), ("uid", "17", False)])
+def test_chosen_for_a_directory_name_that_looks_like_an_id(name, value, chosen) -> None:
+    from dast.ai.coordinator import _select_attack_types_for_params
+    target = CheckTarget(method="GET", url="http://t.example/people", headers={}, body=None,
+                         params=[{"name": name, "location": "query", "value": value}])
+    assert ("ldap" in _select_attack_types_for_params(target, None)) is chosen

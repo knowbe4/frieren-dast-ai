@@ -303,7 +303,7 @@ class ProxyBench:
         for ep in self.spec.get("endpoints", []):
             url = f"{self.base_url}{ep['path']}"
             method = ep.get("method", "GET").upper()
-            headers = dict(self._auth_headers) if ep.get("auth") else {}
+            headers = {**(self._auth_headers if ep.get("auth") else {}), **ep.get("headers", {})}
             try:
                 query = self._resolve_body(client, ep["query"], url) if ep.get("query") else None
                 if method == "GET":

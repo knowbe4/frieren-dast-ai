@@ -1,6 +1,7 @@
 """Bench: fixed twins of the targets, provenance of a result, comparison of two runs."""
 
 import copy
+import json
 import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -57,6 +58,18 @@ def test_lab_has_a_fixed_twin_for_every_flaw() -> None:
 def test_lab_flaws_are_real_and_the_twins_are_fixed(name, attack, shown) -> None:
     assert shown in lab_app.answer(f"/open/{name}", attack)[2]
     assert shown not in lab_app.answer(f"/fixed/{name}", attack)[2]
+
+
+def test_every_lab_flaw_is_chosen_from_its_own_request() -> None:
+    from dast.ai.coordinator import _select_attack_types_for_params
+    from dast.scanners.active_checks import CheckTarget
+    for ep in SPECS["lab"]["endpoints"]:
+        where, fields = ("query", ep["query"]) if "query" in ep else ("body", ep["json"])
+        target = CheckTarget(
+            method=ep.get("method", "GET"), url=f"http://t.example{ep['path']}", headers=ep.get("headers", {}),
+            body=json.dumps(fields) if where == "body" else None,
+            params=[{"name": k, "value": str(v), "location": where} for k, v in fields.items()])
+        assert set(ep["expect"]) <= set(_select_attack_types_for_params(target, None)), ep["path"]
 
 
 RESULT = {"target": "t", "deterministic": True, "duration_seconds": 10.0, "false_positives": [],

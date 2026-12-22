@@ -52,8 +52,10 @@ endpoints:
     expect: []
 
   - path: /open/shop
+    headers: { accept: "text/html,*/*;q=0.8" }  # opened as a page, as a browser asks for it
     query: { page: "1" }
     expect: [dom_clobbering]
   - path: /fixed/shop
+    headers: { accept: "text/html,*/*;q=0.8" }
     query: { page: "1" }
     expect: []

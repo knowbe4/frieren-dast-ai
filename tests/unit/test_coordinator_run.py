@@ -27,12 +27,13 @@ from dast.scanners.active_checks import CheckTarget
 
 
 def _target(url="https://example.com/api", method="GET", params=None, body=None):
+    # An on/off parameter: no built-in injection check starts beside the test's own agents.
     return CheckTarget(
         method=method,
         url=url,
         headers={"content-type": "application/json"},
         body=body,
-        params=params or [{"name": "id", "location": "query", "value": "1"}],
+        params=params or [{"name": "active", "location": "query", "value": "1"}],
     )
 
 

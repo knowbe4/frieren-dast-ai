@@ -374,6 +374,14 @@ _LONG_TOKEN_RE = _re.compile(r'^[A-Za-z0-9\-_]{32,}$')
 _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 
 
+# Names of on/off parameters. Any other name with the value 0 or 1 is a number: "?id=1" is
+# the most common injection point there is.
+_FLAG_NAME_RE = _re.compile(
+    r"^(?:is|has|can|show|hide|allow|use|with|no|enable|disable|include|exclude|want)(?:[_-]|[A-Z]|$)|"
+    r"(?i:enabled|disabled|active|flag|debug|verbose|checked|visible|hidden|public|private|"
+    r"confirm|agree|accept|remember|submit|preview|draft|force|dry_?run|async|bool)")
+
+
 def _classify_param(name: str, value: str) -> str:
     """
     Classify a parameter by its name and value into a semantic type.
@@ -386,7 +394,7 @@ def _classify_param(name: str, value: str) -> str:
 
     if not val:
         return "empty"
-    if val in ("true", "false", "1", "0"):
+    if val in ("true", "false") or (val in ("1", "0") and _FLAG_NAME_RE.search(name)):
         return "boolean"
     if _NUMERIC_RE.match(val):
         return "numeric_id"
@@ -1035,6 +1043,10 @@ def _select_attack_types_for_params(
         ptype = _classify_param(pname, pval)
         for at in _PARAM_ATTACK_MAP.get(ptype, []):
             candidate_types.add(at)
+        # A name such as "uid" reads as a numeric id, but with text in it, it is how a
+        # directory is searched.
+        if ptype == "numeric_id" and pval and not str(pval).isdigit():
+            candidate_types.add("ldap")
 
     # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
     # A body param named `id` holding an opaque seed string classifies as

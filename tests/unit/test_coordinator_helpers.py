@@ -137,6 +137,17 @@ class TestClassifyParam:
         assert _classify_param("active", "true") == "boolean"
         assert _classify_param("enabled", "false") == "boolean"
         assert _classify_param("flag", "1") == "boolean"
+        assert _classify_param("is_admin", "0") == "boolean"
+        assert _classify_param("showAll", "1") == "boolean"
+
+    def test_zero_and_one_are_numbers_unless_the_name_is_a_flag(self):
+        from dast.ai.coordinator import _classify_param, _select_attack_types_for_params
+        from dast.scanners.active_checks import CheckTarget
+        for name in ("id", "page", "cat", "item_id", "island", "note", "user"):
+            assert _classify_param(name, "1") == _classify_param(name, "0") == "numeric_id"
+        target = CheckTarget(method="GET", url="http://t.example/orders?id=1", headers={}, body=None,
+                             params=[{"name": "id", "location": "query", "value": "1"}])
+        assert "sqli" in _select_attack_types_for_params(target, None)
 
     def test_empty_value(self):
         from dast.ai.coordinator import _classify_param

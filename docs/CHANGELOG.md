@@ -38,6 +38,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **recording a bypass (`dast/tools/record_finding_tools.py`)** — a proven bypass was refused when its
+  evidence also described the refused control (wrong password: 401). It is accepted when it cites two
+  captured successful responses of the same route; claims about tokens stay as strict as before.
 - **copilot autonomous runs (`dast/proxy/api/copilot_service.py`)** — healthy runs were stopped with "no
   successful (2xx) responses" because the count read a field that does not exist.
 - **copilot sessions (`dast/proxy/api/copilot_persist.py`)** — a session that had reached an endpoint was

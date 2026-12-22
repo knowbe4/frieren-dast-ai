@@ -127,7 +127,7 @@ def wrap_untrusted(content: str, tag: str, max_len: int = 0, sanitize: bool = Tr
     # do not matter. Other legitimate '<...>' in the content (e.g. HTML/XML the
     # scanner needs to analyse) is preserved.
     name = re.escape(tag)
-    text, forged = re.subn(rf"[<＜﹤]\s*[/／]?\s*{name}\b\s*[>＞﹥]?|\b{name}\s*[>＞﹥]", f"[{tag}]",
+    text, forged = re.subn(rf"[<＜﹤]\s*(?:[/／]\s*)?{name}\b\s*[>＞﹥]?|\b{name}\s*[>＞﹥]", f"[{tag}]",
                            text, flags=re.IGNORECASE)
     if forged:
         # A forged delimiter is a likely fence-escape / prompt-injection attempt.

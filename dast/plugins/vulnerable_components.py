@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 import httpx
 
 from dast.proxy.plugin_base import SYNTHETIC_SOURCES, ProxyPlugin
+from dast.utils.html_tags import open_tags
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ _LIBRARIES: Dict[str, Tuple[str, ...]] = {
 _BY_WORD = {word: package for package, words in _LIBRARIES.items() for word in (package, *words)}
 _VERSION = r"(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.]+)?)"
 _WORDS = "|".join(sorted((re.escape(w) for w in _BY_WORD), key=len, reverse=True))
-_SRC_RE = re.compile(r"<script\b[^>]*?\bsrc\s*=\s*[\"']?([^\"'\s>]+)", re.IGNORECASE)
+_SRC_RE = re.compile(r"\bsrc\s*=\s*[\"']?([^\"'\s>]+)", re.IGNORECASE)
 _ADDRESS_RES = (
     re.compile(rf"/({_WORDS})@v?{_VERSION}(?=[/?]|$)", re.IGNORECASE),                    # cdn/npm/lodash@4.17.11/
     re.compile(rf"/({_WORDS})/v?{_VERSION}/", re.IGNORECASE),                             # cdn/jquery/1.12.4/
@@ -83,8 +84,10 @@ def components_in(entry_url: str, content_type: str, body: str) -> Set[Tuple[str
     """(npm package, version) seen in one response."""
     if "html" in content_type:
         found: Set[Tuple[str, str]] = set()
-        for source in _SRC_RE.findall(body[:_MAX_PAGE]):
-            found |= components_in_address(html.unescape(source))
+        for attributes, _ in open_tags(body[:_MAX_PAGE], "script"):
+            source = _SRC_RE.search(attributes)
+            if source:
+                found |= components_in_address(html.unescape(source[1]))
         return found
     # The banner is the file's own statement; the address is a fallback.
     banner = _BANNER_RE.search(body[:_BANNER_CHARS])

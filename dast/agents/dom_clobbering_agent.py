@@ -27,6 +27,7 @@ from dast.browser.launch import launch_chromium
 from dast.proxy.internal_auth import browser_proxy_server
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send
+from dast.utils.html_tags import open_tags, script_elements
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -45,14 +46,14 @@ _LOAD_TIMEOUT_MS = 10_000
 _SETTLE_MS = 1_000
 
 _NAME = r"[A-Za-z_$][\w$]*"
-_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
 _SRC_RE = re.compile(r"\bsrc\s*=\s*[\"']?([^\"'\s>]+)", re.IGNORECASE)
-_BODY_RE = re.compile(r"<body\b[^>]*>", re.IGNORECASE)
 # window.NAME || ...   with the variable that receives it, when there is one.
 _FALLBACK_RE = re.compile(
     rf"(?:(?<![\w$.])({_NAME})\s*=\s*)?\b(?:window|self|globalThis)\.({_NAME})\s*(?:\|\||\?\?)")
 # var NAME = NAME || ...   at the top level of a script reads the same global.
 _SELF_FALLBACK_RE = re.compile(rf"\bvar\s+({_NAME})\s*=\s*\1\s*\|\|")
+# NAME.PROPERTY, also for each step of a.b.c.
+_READ_RE = re.compile(rf"(?<![\w$])({_NAME})(?=\.({_NAME}))")
 
 _SCANNED: Set[Tuple[str, str]] = set()      # (origin, page signature) already loaded once
 
@@ -66,13 +67,19 @@ def clobberable_globals(script: str) -> Dict[str, Set[str]]:
     found: Dict[str, Set[str]] = {}
     pairs = [(m[1], m[2]) for m in _FALLBACK_RE.finditer(script)]
     pairs += [(m[1], m[1]) for m in _SELF_FALLBACK_RE.finditer(script)]
+    readers: Dict[str, Set[str]] = {}       # variable -> the globals it may hold
     for alias, name in pairs:
-        properties = found.setdefault(name, set())
+        if name not in found and len(found) >= _MAX_NAMES:
+            continue
+        found.setdefault(name, set())
         for reader in {alias, name} - {None}:
-            for match in re.finditer(rf"(?<![\w$]){re.escape(reader)}\.({_NAME})", script):
-                if len(properties) < _MAX_PROPERTIES:
-                    properties.add(match[1])
-    return dict(list(found.items())[:_MAX_NAMES])
+            readers.setdefault(reader, set()).add(name)
+    # One pass for all of them: a bundle can have thousands of fallbacks.
+    for match in _READ_RE.finditer(script) if found else ():
+        for name in readers.get(match[1], ()):
+            if len(found[name]) < _MAX_PROPERTIES:
+                found[name].add(match[2])
+    return found
 
 
 def clobbering_html(names: Dict[str, Set[str]]) -> str:
@@ -91,8 +98,7 @@ def clobbering_html(names: Dict[str, Set[str]]) -> str:
 
 
 def add_to_body(page: str, extra: str) -> str:
-    match = _BODY_RE.search(page)
-    at = match.end() if match else 0
+    _, at = next(open_tags(page, "body"), ("", 0))
     return page[:at] + extra + page[at:]
 
 
@@ -185,7 +191,7 @@ class DomClobberingAgent(VulnAgent):
     async def _globals(self, target: "CheckTarget", client: "httpx.AsyncClient",
                        page: str) -> Dict[str, Set[str]]:
         host, scripts, sources = urlsplit(target.url).netloc, [], []
-        for attributes, inline in _SCRIPT_RE.findall(page):
+        for attributes, inline in script_elements(page):
             source = _SRC_RE.search(attributes)
             if source:
                 sources.append(urljoin(target.url, html.unescape(source[1])))

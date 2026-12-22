@@ -13,7 +13,7 @@
 Run any of them with `uv run`, and `--help` for the options. `make help` lists the make
 targets.
 
-## Agents (42)
+## Agents (43)
 
 Registered in `dast/agents/__init__.py`. Deterministic selection and, when enabled, the
 LLM planner choose which run for each endpoint.
@@ -34,6 +34,7 @@ LLM planner choose which run for each endpoint.
 | `cswsh` | `cswsh_agent` | cross-site WebSocket hijacking |
 | `deserialization` | `deserialization_agent` | insecure deserialization sinks, URLDNS callback |
 | `discovery` | `discovery_agent` | CRLF injection, TRACE/TRACK |
+| `dom_clobbering` | `dom_clobbering_agent` | page scripts that take a URL from a global an HTML element can replace, proven in a browser |
 | `graphql_abuse` | `graphql_abuse_agent` | introspection, alias overload, batching, GET queries |
 | `graphql_idor` | `graphql_agent` | object IDs in GraphQL variables |
 | `host_header` | `host_header_agent` | Host / X-Forwarded-Host injection, reset poisoning |

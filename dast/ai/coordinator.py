@@ -1164,6 +1164,9 @@ def _select_attack_types_for_params(
         # each self-gating) and Blazor (the agent probes base-URL assets and bails
         # fast when the app is not Blazor) are cheap GET-side additions.
         candidate_types.update(["discovery", "blazor"])
+        # Opens a browser only when a page script reads a global that HTML can replace.
+        if "text/html" in {k.lower(): v for k, v in (target.headers or {}).items()}.get("accept", ""):
+            candidate_types.add("dom_clobbering")
 
     # MFA/OTP verification endpoints — dedicated agent for rate-limit and bypass tests
     if _is_mfa_endpoint(target.url):

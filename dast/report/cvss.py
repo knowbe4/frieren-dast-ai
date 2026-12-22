@@ -40,6 +40,7 @@ _CLASS_METRICS = {
     "xxe": "L N U H N N",
     "ssrf": "L N C L N N",
     "xss": "L R C L L N",
+    "dom_clobbering": "H R C L L N",
     "open_redirect": "L R C N L N",
     "crlf": "L R C L L N",
     "csrf": "L R U N L N",

@@ -18,6 +18,7 @@ from dast.agents import (  # noqa: F401
     cswsh_agent,
     deserialization_agent,
     discovery_agent,
+    dom_clobbering_agent,
     file_read_agent,
     graphql_abuse_agent,
     graphql_agent,

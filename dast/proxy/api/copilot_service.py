@@ -133,6 +133,7 @@ _ATTACK_TYPE_DIMENSION = {
     "xxe": "injection", "lfi": "injection", "file_read": "injection",
     "ssrf": "injection", "prototype_pollution": "injection", "host_header": "injection",
     "open_redirect": "injection", "cache_poisoning": "injection", "blazor": "injection",
+    "dom_clobbering": "injection",
     "graphql": "injection", "oob_headers": "injection",
     # access control / authz / token / info-disclosure
     "idor": "access_control", "bfla": "access_control", "auth": "access_control",

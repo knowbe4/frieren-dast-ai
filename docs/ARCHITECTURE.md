@@ -20,7 +20,7 @@ flowchart TD
 
     store --> passive["Passive Scanner<br/>91 rules · no extra requests"]
     store --> coord["Coordinator<br/>LLM: plan → run → validate"]
-    coord --> agents["Vuln Agents<br/>42, parallel per endpoint"]
+    coord --> agents["Vuln Agents<br/>43, parallel per endpoint"]
 
     copilot["AI Copilot<br/>interactive / autonomous"] -.->|"replays through"| proxy
 
@@ -38,7 +38,7 @@ flowchart TD
 | **MITM Proxy** (:8080) | Terminates TLS per host; all browser/tool traffic flows through it | `dast/proxy/proxy_server.py` |
 | **Session Store** | In-memory requests/responses + cookie jar — the single source both engines read | `dast/proxy/session_store.py` |
 | **Passive Scanner** | 91 YAML rules fire on each response (headers, cookies, CORS, secrets, errors), no extra traffic | `dast/plugins/passive_scanner.py`, `dast/passive_rules/**` |
-| **Coordinator → Vuln Agents** | LLM selects which of the 42 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
+| **Coordinator → Vuln Agents** | LLM selects which of the 43 agents to run per endpoint, runs them in parallel, validates the output | `dast/ai/coordinator.py`, `dast/agents/**` |
 | **AI Copilot** | Interactive/autonomous loop — reads app knowledge, plans with the LLM, drives a Playwright browser + tools to confirm issues by hand | `dast/ai/copilot/**` |
 | **Tool layer + AI Gateway** | 72 shared tools and a multi-provider LLM gateway, shared by the copilot, agents, and the MCP server | `dast/tools/**`, `dast/ai/providers.py`, `dast/mcp/server.py` |
 | **Dashboard** (:8088) | FastAPI + WebSocket UI: live findings, history, copilot panel, runtime config | `dast/proxy/dashboard_server.py` |
@@ -622,7 +622,7 @@ Override at runtime in Settings > AI & Models or via `POST /api/scan-config`.
 
 ```
 dast/
-├── agents/                   Vulnerability agents (42 agent modules, one class each; main ones below)
+├── agents/                   Vulnerability agents (43 agent modules, one class each; main ones below)
 │   ├── __init__.py           Imports all agents → triggers Coordinator.register()
 │   ├── payload_filter.py     Tech-stack-aware payload group selector
 │   │                         get_filtered_payloads(attack_type, target) → List[str]

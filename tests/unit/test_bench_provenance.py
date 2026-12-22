@@ -118,6 +118,19 @@ def test_dvwa_level_is_really_applied(applied) -> None:
                 bench._authenticate_dvwa(client, SPECS["dvwa_fixed"]["target"]["auth"])
 
 
+def test_the_driven_request_is_scanned_and_not_the_page_that_gave_its_token() -> None:
+    spec = {"target": {"base_url": "http://t:1"}, "scope": {"host": "t", "port": "1"},
+            "endpoints": [{"path": "/a", "query": {"id": "1", "user_token": "$user_token"}}]}
+    bench = vuln_bench.ProxyBench(spec, 1, 2, 3.0)
+    entries = [{"id": "helper", "method": "GET", "path": "/a", "url": "http://t:1/a", "host": "t:1"},
+               {"id": "real", "method": "GET", "path": "/a", "url": "http://t:1/a?id=1&user_token=x", "host": "t:1"}]
+    with patch.object(bench, "_scoped_entries", return_value=entries), patch.object(vuln_bench.httpx, "post") as post:
+        assert bench._scan_driven_endpoints(set()) == ["real"]
+        post.assert_called_once()
+    with patch.object(bench, "_scoped_entries", return_value=entries[:1]), pytest.raises(RuntimeError, match="GET /a"):
+        bench._scan_driven_endpoints(set())
+
+
 def test_page_token_is_read_from_the_page_itself() -> None:
     client = MagicMock()
     client.get.return_value.text = "<input type='hidden' name='user_token' value='0af1' />"

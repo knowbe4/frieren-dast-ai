@@ -19,7 +19,9 @@ ignore_attack_types:
   - passive
 
 endpoints:
-  # $user_token is replaced with the page's own anti-CSRF token.
+  # $user_token is replaced with the page's own anti-CSRF token. The token works once, so
+  # DVWA turns away many probes on the GET routes before they reach the fixed query: a clean
+  # result here says less than one on the lab's /fixed/ routes.
   - path: /vulnerabilities/xss_r/
     query: { name: "hello", user_token: "$user_token" }
     expect: []

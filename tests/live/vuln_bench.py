@@ -33,6 +33,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import yaml
@@ -349,7 +350,9 @@ class ProxyBench:
         # snapshot taken before driving). A long-running proxy accumulates one
         # entry per driven endpoint per run; re-scanning the whole history would
         # enqueue hundreds of stale duplicates and never drain within the budget.
-        driven_paths = {ep["path"] for ep in self.spec.get("endpoints", [])}
+        # Match the query names too: reading a page's token requests the same path without them.
+        driven = {(ep.get("method", "GET").upper(), ep["path"], frozenset(ep.get("query") or {}))
+                  for ep in self.spec.get("endpoints", [])}
         entries = self._scoped_entries()
         # Enqueue at most ONE entry per (method, path). Driving an endpoint — plus
         # any redirect/retry the proxy captures — can leave several near-identical
@@ -365,7 +368,8 @@ class ProxyBench:
         seen_targets: Set[str] = set()
         ids: List[str] = []
         for entry in entries:
-            if entry.get("path") not in driven_paths:
+            names = frozenset(k for k, _ in parse_qsl(urlsplit(str(entry.get("url", ""))).query, keep_blank_values=True))
+            if (entry.get("method"), entry.get("path"), names) not in driven:
                 continue
             if str(entry.get("id")) in pre_existing_ids:
                 continue
@@ -374,9 +378,9 @@ class ProxyBench:
                 continue
             seen_targets.add(target_key)
             ids.append(str(entry["id"]))
-        if not ids:
-            logger.warning("Bench: no newly intercepted entries matched the driven endpoints")
-            return []
+        missing = {f"{method} {path}" for method, path, _ in driven} - seen_targets
+        if missing:
+            raise RuntimeError(f"not captured, so not scanned: {', '.join(sorted(missing))}")
         resp = httpx.post(f"{self.dashboard}/api/scan", json={"ids": ids}, timeout=30)
         resp.raise_for_status()
         logger.info("Bench: enqueued scan", entry_count=len(ids))

@@ -923,10 +923,13 @@ def test_scope_entries_filters_by_host_exact_and_subdomain():
 
 
 def test_response_counts_scoped_to_focus_hosts():
-    es = [_HostStatusEntry("app.example.com", 200),
-          _HostStatusEntry("app.example.com", 403),
-          _HostStatusEntry("noise.example.com", 200)]
-    service = CopilotService(_FakeCtx(_DimStore(es)))
+    # The store's own entry class: a stand-in once hid that the count read a missing field.
+    from dast.proxy.session_store import SessionStore
+    store = SessionStore()
+    for host, status in (("app.example.com", 200), ("app.example.com", 403), ("noise.example.com", 200)):
+        entry = store.get_entry(store.new_entry("GET", f"https://{host}/", {}, None))
+        entry.response_status = status
+    service = CopilotService(_FakeCtx(store))
     total, ok = service._response_counts({"app.example.com"})
     assert (total, ok) == (2, 1)                 # the noise host is excluded
 

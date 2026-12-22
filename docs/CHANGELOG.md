@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot autonomous runs (`dast/proxy/api/copilot_service.py`)** — healthy runs were stopped with "no
+  successful (2xx) responses" because the count read a field that does not exist.
 - **copilot sessions (`dast/proxy/api/copilot_persist.py`)** — a session that had reached an endpoint was
   not saved, so it could not be resumed after a restart.
 - **copilot endings (`dast/ai/copilot/`)** — a run that ends saying it proved a flaw, without having

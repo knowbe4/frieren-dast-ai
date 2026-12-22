@@ -1936,8 +1936,8 @@ class CopilotService:
         except Exception:
             return (0, 0)
         ok = sum(1 for entry in entries
-                 if isinstance(getattr(entry, "status", None), int)
-                 and 200 <= entry.status < 300)
+                 if isinstance(getattr(entry, "response_status", None), int)
+                 and 200 <= entry.response_status < 300)
         return (len(entries), ok)
 
     async def _broadcast_autonomous(self, sid: str, event: str,

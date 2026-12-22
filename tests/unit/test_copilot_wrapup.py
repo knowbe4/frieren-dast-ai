@@ -247,10 +247,28 @@ async def test_finished_run_saves_what_it_announced_but_did_not_record(already_r
     assert [c.args[1] for c in run_tool.await_args_list].count("record_finding") == 1
 
 
+@pytest.mark.asyncio
+async def test_wrapup_sees_what_the_turn_did():
+    # It used to be shown an empty turn, and answered that nothing was pending.
+    prompts = []
+
+    async def _step(_system, user, **_kw):
+        prompts.append(user)
+        return _RECORD_DECISION if len(prompts) == 1 else _DONE_DECISION
+    from dast.ai.copilot.session import _render_turn_transcript
+    transcript = [{"step": 1, "thought": "t", "action": "call_tool", "tool_name": "send_request",
+                   "tool_args": {"url": "https://shop.test/a"}, "observation": "200 other user's order"}]
+    await run_wrapup(llm_step=_step, model="m", execute_record=AsyncMock(return_value=_record_result()),
+                     render_transcript=_render_turn_transcript, transcript=transcript,
+                     on_event=_wrapup_events()[1], base_step=2)
+    assert "other user's order" in prompts[0]
+    assert "record_finding" in prompts[1] and "Recorded: " in prompts[1]
+
+
 def test_wrapup_prompt_says_that_the_announced_finding_is_not_saved():
-    text = build_wrapup_user(lambda _t: "STEPS", "Vulnerable. I am recording it now.")
+    text = build_wrapup_user(lambda _t: "STEPS", [], "Vulnerable. I am recording it now.")
     assert "I am recording it now." in text and "NOTHING is saved" in text and "STEPS" in text
-    assert "NOTHING is saved" not in build_wrapup_user(lambda _t: "STEPS")
+    assert "NOTHING is saved" not in build_wrapup_user(lambda _t: "STEPS", [])
 
 
 @pytest.mark.asyncio

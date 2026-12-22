@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **last step of a copilot run (`dast/ai/copilot/wrapup.py`)** — it was always shown an empty turn, so it could
+  not know what had been proven. It now gets the real steps, and its decision goes to the log.
 - **copilot refusals** — a run that reported results and said "I will not send any writes" was taken for a
   refusal and paused until the operator answered. Only the opening of a reply counts now.
 - **copilot steps without a comment (`dast/ai/copilot/session.py`)** — a step that named its tool but left

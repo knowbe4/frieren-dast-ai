@@ -1578,14 +1578,14 @@ class CopilotSession:
             self._seen_calls.add(call_key)
             return await run_tool(tool_ctx, "record_finding", args)
 
-        async def _finalize_forced(message: str, blocked_reason: str) -> CopilotReply:
+        async def _finalize_forced(message: str, blocked_reason: str, salvage: bool = False) -> CopilotReply:
             """Finalize a SUPERVISOR-forced ending — watchdog kill, failure
             breaker, or the tool-call ceiling. Before the ending lands, one
             bounded wrap-up pass (``dast/ai/copilot/wrapup.py``) lets the model
             record any finding it proved but never committed, so the kill cannot
             discard proven work. The pass is fail-open: any error leaves the
             reply exactly as it would have been without it."""
-            if blocked_reason in WRAPUP_BLOCKED_REASONS:
+            if salvage or blocked_reason in WRAPUP_BLOCKED_REASONS:
                 note = await run_wrapup(
                     llm_step=_llm_step,
                     model=bedrock_client.get_fast_model()
@@ -1595,6 +1595,7 @@ class CopilotSession:
                     transcript=turn_transcript,
                     on_event=on_event,
                     base_step=len(turn_transcript) + 1,
+                    conclusion=message if salvage else "",
                 )
                 if note:
                     message = message + note
@@ -1854,6 +1855,11 @@ class CopilotSession:
                         else:
                             message = "(the copilot produced an empty reply)"
                     blocked_reason = str(decision.get("blocked_reason", "") or "").strip()
+                    # The run ends here, and models announce a finding ("recording it now")
+                    # without the call that saves it.
+                    tools_used = {entry.get("tool_name") for entry in turn_transcript}
+                    if blocked_reason == "complete" and tools_used and "record_finding" not in tools_used:
+                        return await _finalize_forced(message, blocked_reason, salvage=True)
                     reply = _finalize(message, blocked_reason)
                     await on_event({"type": "reply", "message": reply.message,
                                     "blocked_reason": reply.blocked_reason})

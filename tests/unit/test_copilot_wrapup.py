@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from dast.ai.copilot.session import CopilotSession
-from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, run_wrapup
+from dast.ai.copilot.wrapup import WRAPUP_MAX_STEPS, build_wrapup_user, run_wrapup
 from tests.unit.test_copilot_session import (
     _TOOLS,
     _FakeCtx,
@@ -231,6 +231,26 @@ async def test_model_initiated_reply_does_not_wrap_up():
             "go", _FakeCtx(), on_event=on_event, wait_for_human=_deny_human())
     assert reply.blocked_reason == ""
     assert llm_step.await_count == 1  # the reply — no wrap-up call after it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_recorded", [False, True])
+async def test_finished_run_saves_what_it_announced_but_did_not_record(already_recorded):
+    steps = [_same_probe(1), *([_RECORD_DECISION] if already_recorded else []),
+             {"action": "reply", "thought": "t", "message": "Vulnerable. I am recording it now.",
+              "blocked_reason": "complete"},
+             *([] if already_recorded else [_RECORD_DECISION, _DONE_DECISION])]
+    run_tool = AsyncMock(side_effect=lambda _ctx, name, _args:
+                         {"ok": True, "status": 200, "text": "A"} if name == "send_request" else _record_result())
+    reply, _ = await _send(CopilotSession("s-done"), _jar_ctx(), steps, run_tool)
+    assert reply.blocked_reason == "complete"
+    assert [c.args[1] for c in run_tool.await_args_list].count("record_finding") == 1
+
+
+def test_wrapup_prompt_says_that_the_announced_finding_is_not_saved():
+    text = build_wrapup_user(lambda _t: "STEPS", "Vulnerable. I am recording it now.")
+    assert "I am recording it now." in text and "NOTHING is saved" in text and "STEPS" in text
+    assert "NOTHING is saved" not in build_wrapup_user(lambda _t: "STEPS")
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
 
 ### Changed
+- **copilot endings (`dast/ai/copilot/`)** — a run that ends saying it proved a flaw, without having
+  recorded it, gets one last step to record it, through the same checks.
 - **scan tools (`dast/tools/scan_tools.py`)** — a scan that was skipped, cancelled or failed is reported
   to the copilot as "not tested"; it was reported as "safe".
 - **refused requests (`dast/ai/providers.py`)** — when a current Claude model declines a request, the API's

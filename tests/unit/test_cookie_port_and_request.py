@@ -42,12 +42,43 @@ def test_cookie_of_a_tools_probe_is_never_learned(source):
     assert _names(store) == {}
 
 
+def _answer(store, cookie, set_cookie):
+    entry_id = store.new_entry("GET", f"{APP}/", {"Cookie": cookie}, None)
+    store.complete_entry(entry_id, 200, {"set-cookie": set_cookie} if set_cookie else {}, b"", 1.0)
+
+
 def test_an_old_tab_does_not_undo_a_renewed_session():
     store = SessionStore()
-    entry_id = store.new_entry("GET", f"{APP}/", {}, None)
-    store.complete_entry(entry_id, 200, {"set-cookie": "sid=new"}, b"", 1.0)
-    store.new_entry("GET", f"{APP}/", {"Cookie": "sid=old"}, None)
+    _answer(store, "sid=old", "sid=new; HttpOnly; SameSite=Lax")
+    _answer(store, "sid=old", "")
     assert _names(store) == {"sid": "new"}
+
+
+def test_an_old_tab_does_not_undo_a_login_made_by_the_tool():
+    store = SessionStore()
+    _answer(store, "sid=expired", "")
+    store.import_playwright_cookies([{"name": "sid", "value": "fresh", "domain": "127.0.0.1"}])
+    _answer(store, "sid=expired", "")
+    assert _names(store) == {"sid": "fresh"}
+
+
+def test_changing_account_in_the_browser_changes_the_session():
+    store = SessionStore()
+    _answer(store, "auth=bob", "auth=bob-renewed; HttpOnly; SameSite=Lax")
+    _answer(store, "auth=alice", "")
+    assert _names(store) == {"auth": "alice"}
+    assert store.get_cookies_for_host("127.0.0.1")[0]["sameSite"] == "Lax"
+    _answer(store, "auth=bob-renewed", "")
+    assert _names(store) == {"auth": "bob-renewed"}
+
+
+def test_a_value_that_the_server_gives_back_counts_again():
+    store = SessionStore()
+    _answer(store, "sid=a", "sid=b")
+    _answer(store, "sid=b", "sid=a")
+    _answer(store, "sid=c", "")
+    _answer(store, "sid=a", "")
+    assert _names(store) == {"sid": "a"}
 
 
 def test_cookie_does_not_reach_another_host():

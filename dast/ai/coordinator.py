@@ -380,6 +380,11 @@ _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 _SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "sensitive_data"})
 _STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
 
+# Classes that one canary request cannot rule out: a blind flaw shows nothing in the answer,
+# and a filter or an allow-list that stops the canary may still let another form through.
+# The planner sees only "no signal", so it may add checks but not drop these.
+_CANARY_CANNOT_RULE_OUT = ("sqli", "nosql", "ldap", "xpath", "open_redirect", "cmdi", "lfi", "ssrf")
+
 # Names of on/off parameters. Any other name with the value 0 or 1 is a number: "?id=1" is
 # the most common injection point there is.
 _FLAG_NAME_RE = _re.compile(
@@ -1963,6 +1968,11 @@ class Coordinator:
                 and "csrf" not in selected_types:
             selected_types = [*selected_types, "csrf"]
 
+        if not _restricted:
+            selected_types = [*selected_types, *(
+                t for t in _CANARY_CANNOT_RULE_OUT
+                if t in candidate_types and t in cls._registry and t not in selected_types)]
+
         # Caller-requested attack focus (e.g. run_scan recommended by the evidence
         # router for an LLM endpoint -> guarantee llm_injection runs). Additive, so
         # it never REDUCES the planner's selection — it only ensures the requested,
@@ -2891,7 +2901,10 @@ class Coordinator:
             # Agents still have to prove each finding, so breadth costs time, not
             # precision. Mining stays OFF: it is an LLM decision.
             fallback = _no_llm_fallback_types(signal_attack_types, candidate_types)
-            return fallback or list(cls._registry.keys()), "LLM failed — full candidate fallback", False
+            from dast.ai.bedrock_client import AiContentBlockedError
+            why = ("the AI model refused this request (safety classifier); use another model"
+                   if isinstance(e, AiContentBlockedError) else "LLM failed")
+            return fallback or list(cls._registry.keys()), f"{why} — full candidate fallback", False
 
         # Reached only if invoke_json succeeded but returned no "agents" key.
         # Fall back to the full candidate set rather than a narrow signal subset.

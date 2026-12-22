@@ -582,6 +582,25 @@ async def test_run_forces_csrf_agent_when_planner_drops_it_on_post():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("only,value,expected", [
+    (None, "abc", {"xss", "nosql", "sqli"}), (["xss"], "abc", {"xss"}),
+    (None, "https://shop.test/a", {"xss", "nosql", "open_redirect"})])
+async def test_planner_does_not_drop_what_a_canary_cannot_rule_out(only, value, expected):
+    name = "id" if value == "abc" else "redirect"
+    target = _target(method="PATCH", body=f'{{"{name}": "{value}"}}',
+                     params=[{"name": name, "location": "body", "value": value}])
+    target.only_attack_types = only
+    events = []
+    with _Registry():
+        for kind in ("xss", "nosql", "sqli", "ssti", "open_redirect"):
+            Coordinator.register(_fake_agent(kind, events, 0))
+        with patch.object(Coordinator, "_plan", new=AsyncMock(return_value=(["xss"], "reason", False))), \
+             patch("dast.ai.coordinator._run_canary_probe", new=AsyncMock(return_value=False)):
+            await Coordinator.run(target, MagicMock(), budget_seconds=5)
+    assert {e.split()[0] for e in events} == expected
+
+
+@pytest.mark.asyncio
 async def test_run_does_not_force_csrf_on_get_endpoint():
     # csrf is only a candidate for state-changing methods; a GET must not run it.
     ran: dict = {"csrf": False}
@@ -1051,3 +1070,13 @@ async def test_agent_flagged_review_finding_survives_judge_rejection(monkeypatch
     assert len(result) == 1
     assert result[0] is finding
     assert result[0].needs_review is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_planner_says_when_the_model_refused(blocked):
+    from dast.ai.bedrock_client import AiContentBlockedError
+    error = AiContentBlockedError("refused") if blocked else RuntimeError("down")
+    with patch("dast.ai.bedrock_client.invoke_json", side_effect=error):
+        _, reason, _ = await Coordinator._plan(_target(), model_id="m", candidate_types=["sqli"])
+    assert ("refused this request" in reason) is blocked

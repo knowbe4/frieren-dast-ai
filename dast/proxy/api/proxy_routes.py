@@ -542,7 +542,10 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         )
 
     @router.get("/api/entry/{entry_id}")
+    @router.get("/api/entries/{entry_id}")
     async def get_entry(entry_id: str):
+        # The list endpoint is /api/entries (plural); accept the consistent
+        # plural detail path too so /api/entries/{id} no longer 404s.
         e = store.get_entry(entry_id)
         if not e:
             return JSONResponse({"error": "not found"}, status_code=404)

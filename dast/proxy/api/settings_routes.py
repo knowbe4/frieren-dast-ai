@@ -200,6 +200,15 @@ def make_router(ctx: DashboardContext) -> APIRouter:
     async def add_match_replace(body: dict):
         if settings is None:
             return JSONResponse({"error": "settings not available"}, status_code=503)
+        # Ergonomics (form-upload engagement): the rule fields go at the TOP level
+        # of the body. A nested {"rule": {...}} is the common first-attempt mistake
+        # and used to be created silently empty — now it's a clear 422.
+        if isinstance(body.get("rule"), dict):
+            return JSONResponse(
+                {"error": "rule fields go at the top level of the body, not nested "
+                          "under a 'rule' key. Send e.g. "
+                          '{"scope":"request","type":"body","match":"...","replace":"..."}'},
+                status_code=422)
         try:
             rule = settings.add_match_replace(body)
         except ValueError as exc:
@@ -207,6 +216,54 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             return JSONResponse({"error": str(exc)}, status_code=400)
         from dast.proxy.proxy_settings import masked_rule
         return {"ok": True, "rule": masked_rule(rule)}
+
+    @router.post("/api/settings/match-replace/validate")
+    async def validate_match_replace(body: dict):
+        """Dry-run a rewrite rule: is it valid, and (with a ``sample``) what would
+        it change? ``sample`` is {method,url,headers,body,status} OR {entry_id}
+        to pull a request from proxy history. Never mutates stored rules."""
+        if settings is None:
+            return JSONResponse({"error": "settings not available"}, status_code=503)
+        if isinstance(body.get("rule"), dict) and "type" not in body:
+            rule = dict(body["rule"])
+        else:
+            rule = {k: v for k, v in body.items() if k not in ("sample", "entry_id")}
+        sample = body.get("sample")
+        if sample is None and body.get("entry_id"):
+            entry = ctx.store.get_entry(str(body["entry_id"])) if ctx.store else None
+            if entry is None:
+                return JSONResponse({"error": "entry_id not found in history"},
+                                    status_code=404)
+            scope = str(rule.get("scope", "request"))
+            if scope == "response":
+                raw = entry.response_body
+                sample = {
+                    "method": entry.method, "url": entry.url,
+                    "headers": dict(entry.response_headers or {}),
+                    "body": raw.decode("utf-8", errors="replace") if raw else None,
+                    "status": int(entry.response_status or 0),
+                }
+            else:
+                raw = entry.request_body
+                sample = {
+                    "method": entry.method, "url": entry.url,
+                    "headers": dict(entry.request_headers or {}),
+                    "body": raw.decode("utf-8", errors="replace") if raw else None,
+                }
+        return settings.dry_run_match_replace(rule, sample)
+
+    @router.delete("/api/settings/match-replace/{rule_id}")
+    async def remove_match_replace_by_path(rule_id: str):
+        """Delete a rule by id in the PATH (REST-conventional). The body form
+        below stays for backwards compatibility."""
+        if settings is None:
+            return JSONResponse({"error": "settings not available"}, status_code=503)
+        try:
+            settings._find_mr_index(rule_id)
+        except KeyError:
+            return JSONResponse({"error": "rule not found"}, status_code=404)
+        settings.remove_match_replace(rule_id)
+        return {"ok": True}
 
     @router.delete("/api/settings/match-replace")
     async def remove_match_replace(body: dict):

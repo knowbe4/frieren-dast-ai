@@ -49,6 +49,14 @@ _SCHEMA: Dict[str, Any] = {
             "type": "string",
             "description": "Replacement string (regex capture groups supported). This is the payload.",
         },
+        "encoding": {
+            "type": "string",
+            "enum": ["raw", "url-decoded", "double-url-decoded"],
+            "description": "For body/url rules whose body is percent-encoded: 'url-decoded' "
+                           "(or 'double-url-decoded') makes the match run against the DECODED "
+                           "view so you write 'name=value' instead of 'name%3Dvalue', and the "
+                           "proxy re-encodes after replacing. Default 'raw' (match raw bytes).",
+        },
         "comment": {
             "type": "string",
             "description": "Short note shown in the UI (e.g. 'inject XSS payload in BodyHtml').",
@@ -106,8 +114,12 @@ async def _match_replace(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
             "match": match_val,
             "replace": replace_val,
             "comment": tagged_comment,
+            "encoding": str(args.get("encoding", "raw")).strip().lower() or "raw",
         }
-        settings.add_match_replace(rule)
+        try:
+            settings.add_match_replace(rule)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         rules = settings.get_match_replace() or []
         index = len(rules) - 1
         logger.info("match_replace: copilot added rule", index=index, match=match_val[:60],
@@ -153,7 +165,10 @@ register(Tool(
         "and the form's ComposeToken stays valid.\n"
         "Rules added by this tool are tagged and auto-cleaned at session end. They do NOT "
         "affect scanner/agent probes (only proxied browser traffic).\n"
-        "Actions: add (scope/type/match/replace/comment), list, remove (index), clear."
+        "For percent-encoded form bodies (e.g. application/x-www-form-urlencoded with "
+        "double-encoded '%3D'/'%26' delimiters), set encoding to 'url-decoded' or "
+        "'double-url-decoded' so the match runs on the decoded body and the proxy re-encodes.\n"
+        "Actions: add (scope/type/match/replace/comment/encoding), list, remove (index), clear."
     ),
     input_schema=_SCHEMA,
     handler=_match_replace,

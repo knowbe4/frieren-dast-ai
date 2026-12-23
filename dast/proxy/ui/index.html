@@ -1514,6 +1514,14 @@
               <input id="mr-url-regex" placeholder="e.g. ^/api/v2/" spellcheck="false"
                      style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
             </div>
+            <div id="mr-encoding-wrap">
+              <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Body/URL encoding</label>
+              <select id="mr-encoding" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px">
+                <option value="raw">raw (match bytes as-is)</option>
+                <option value="url-decoded">url-decoded (match decoded body)</option>
+                <option value="double-url-decoded">double-url-decoded</option>
+              </select>
+            </div>
           </div>
           <!-- Re-sign the final request (match = header, replace = message template) -->
           <div id="mr-hmac-fields" style="display:none;grid-template-columns:2fr 1fr 1fr 1fr;gap:8px;margin-bottom:8px">
@@ -1545,8 +1553,15 @@
             <input id="mr-comment" placeholder="e.g. inject test auth token"
                    style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
           </div>
+          <div style="margin-bottom:8px">
+            <label style="font-size:10px;color:var(--txt2);display:block;margin-bottom:3px">Test against a sample (optional) — history entry id, or paste a raw request body</label>
+            <input id="mr-test-sample" placeholder="entry id (e.g. 42) or a raw url-encoded body to match against" spellcheck="false"
+                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:11px">
+          </div>
+          <div id="mr-test-result" style="display:none;margin-bottom:8px;font-family:monospace;font-size:11px;white-space:pre-wrap;padding:7px;border:1px solid var(--bdr);border-radius:3px;background:var(--bg)"></div>
           <div style="display:flex;gap:8px;justify-content:flex-end">
             <button class="tbtn" onclick="document.getElementById('add-mr-form').style.display='none'">Cancel</button>
+            <button class="tbtn" onclick="testMrRule()">Test rule</button>
             <button class="tbtn pri" onclick="saveMrRule()">Add Rule</button>
           </div>
         </div>

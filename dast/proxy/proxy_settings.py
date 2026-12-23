@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from dast.utils import scan_window
 from dast.utils.logger import get_logger
@@ -34,6 +34,14 @@ _MAX_MR_ENABLED = 50
 # encoded bodies instead of corrupting the stream (ARTEX rewrite engine).
 _MR_BODY_LIMIT = 1024 * 1024
 _MR_BODYLESS_STATUS = range(100, 300)  # 1xx/2xx-no-content-ish guard handled per-call
+
+# Encoding-aware rewrite (form-upload engagement): a body/url rule may target the
+# DECODED view of a percent-encoded request so the operator writes `name=value`
+# instead of `name%3Dvalue`. The engine decodes N passes, matches+replaces, and
+# re-encodes N passes — but only when the match actually fired, so a no-op rule
+# leaves the bytes untouched (no silent corruption).
+_MR_ENCODINGS = ("raw", "url-decoded", "double-url-decoded")
+_MR_ENCODING_PASSES = {"raw": 0, "url-decoded": 1, "double-url-decoded": 2}
 
 # Bundled scope presets — one per organization, auto-discovered from
 # dast/scope_presets/*.json and written to ~/.dast-ai/projects/ on first run
@@ -218,6 +226,27 @@ def masked_rule(rule: dict) -> dict:
     return out
 
 
+def _apply_encoded_sub(text: str, passes: int, sub_fn) -> Tuple[str, bool]:
+    """Run ``sub_fn`` against the ``passes``-times-URL-decoded view of ``text``
+    and re-encode the result the same number of passes.
+
+    Returns ``(text, fired)``. ``fired`` is True only when the substitution
+    changed the DECODED view; on a miss the ORIGINAL ``text`` is returned
+    byte-for-byte (we never re-encode a body/url the rule did not touch, so an
+    encoding-aware rule cannot silently corrupt a request it did not match).
+    ``passes == 0`` (encoding 'raw') is the historical plain-text behaviour."""
+    decoded = text
+    for _ in range(passes):
+        decoded = unquote(decoded)
+    new_decoded = sub_fn(decoded)
+    if new_decoded == decoded:
+        return text, False
+    encoded = new_decoded
+    for _ in range(passes):
+        encoded = quote(encoded, safe="")
+    return encoded, True
+
+
 def _apply_rule(
     rule: dict,
     url: str,
@@ -232,6 +261,7 @@ def _apply_rule(
     rtype   = rule.get("type", "header")
     pattern = rule.get("match", "")
     repl    = rule.get("replace", "")
+    passes  = _MR_ENCODING_PASSES.get(str(rule.get("encoding", "raw")).lower(), 0)
 
     def _sub(text: str) -> str:
         if not pattern:
@@ -245,8 +275,7 @@ def _apply_rule(
             return text
 
     if rtype == "url":
-        new_url = _sub(url)
-        fired = new_url != url
+        new_url, fired = _apply_encoded_sub(url, passes, _sub)
         url = new_url
 
     elif rtype == "header":
@@ -268,8 +297,7 @@ def _apply_rule(
     elif rtype == "body" and body is not None:
         try:
             text = body.decode("utf-8", errors="replace")
-            new_text = _sub(text)
-            fired = new_text != text
+            new_text, fired = _apply_encoded_sub(text, passes, _sub)
             if fired:
                 body = new_text.encode("utf-8")
         except Exception as exc:
@@ -293,6 +321,8 @@ def _validate_mr_rule(rule: dict) -> dict:
         "match":   str(rule.get("match",   "")),
         "replace": str(rule.get("replace", "")),
         "comment": str(rule.get("comment", "")),
+        # Encoding-aware body/url matching: raw (default) | url-decoded | double-url-decoded.
+        "encoding": str(rule.get("encoding", "raw")).lower(),
         # Matchers (3-I): all optional — absent/empty matcher matches everything.
         "methods": [str(m).upper() for m in (rule.get("methods") or []) if str(m).strip()],
         "host":    str(rule.get("host", "")).strip().lower(),
@@ -306,6 +336,11 @@ def _validate_mr_rule(rule: dict) -> dict:
         raise ValueError(f"invalid scope: {normalized['scope']!r}")
     if normalized["type"] not in ("header", "body", "url", "hmac"):
         raise ValueError(f"invalid type: {normalized['type']!r}")
+    if normalized["encoding"] not in _MR_ENCODINGS:
+        raise ValueError(f"invalid encoding: {normalized['encoding']!r} "
+                         f"(expected one of {_MR_ENCODINGS})")
+    if normalized["encoding"] != "raw" and normalized["type"] not in ("body", "url"):
+        raise ValueError("encoding only applies to body/url rules")
     if normalized["type"] == "hmac":
         # match = the signature header name; replace = the message template.
         if normalized["scope"] != "request":
@@ -415,6 +450,57 @@ def _body_eligible(headers: dict, body: Optional[bytes],
     return True
 
 
+def _preview_rule(rule: dict, sample: dict) -> dict:
+    """Dry-run one already-validated rule against a sample request/response and
+    report what it WOULD change — without touching live traffic or counters.
+
+    sample keys: method, url, headers (dict), body (str|bytes), status (int).
+    Returns {scope, matched, fired, before, after}. ``matched`` is whether the
+    rule-level matchers accept the sample; ``fired`` is whether a byte actually
+    changed (the same distinction the live engine draws)."""
+    from urllib.parse import urlparse as _up
+    method = str(sample.get("method", "GET") or "GET")
+    url = str(sample.get("url", "") or "")
+    headers = {str(k).lower(): str(v) for k, v in (sample.get("headers") or {}).items()}
+    raw_body = sample.get("body")
+    if isinstance(raw_body, str):
+        body: Optional[bytes] = raw_body.encode("utf-8")
+    elif isinstance(raw_body, (bytes, bytearray)):
+        body = bytes(raw_body)
+    else:
+        body = None
+    try:
+        status = int(sample.get("status", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+    parsed = _up(url)
+    host = parsed.hostname or ""
+    path_query = parsed.path or "/"
+    if parsed.query:
+        path_query += "?" + parsed.query
+    scope = str(rule.get("scope", "request"))
+    is_response = scope == "response"
+    matched = _rule_matches(rule, method, host, path_query, status if is_response else 0)
+
+    def _decode(b: Optional[bytes]) -> Optional[str]:
+        return b.decode("utf-8", errors="replace") if b is not None else None
+
+    before = {"url": url, "headers": dict(headers), "body": _decode(body)}
+    fired = False
+    new_url, new_headers, new_body = url, dict(headers), body
+    if matched:
+        if (rule.get("type") == "body" and is_response
+                and not _body_eligible(headers, body, method, status)):
+            pass  # integrity guard would skip this rule on the live stream
+        elif rule.get("type") == "hmac":
+            new_headers, fired = _apply_hmac_rule(rule, method, url, headers, body)
+        else:
+            new_url, new_headers, new_body, fired = _apply_rule(rule, url, headers, body)
+    after = {"url": new_url, "headers": dict(new_headers), "body": _decode(new_body)}
+    return {"scope": scope, "matched": matched, "fired": fired,
+            "before": before, "after": after}
+
+
 def _convert_old_scope_pattern(pattern: str) -> dict:
     """Convert a legacy flat scope string into a structured include rule."""
     return {
@@ -477,6 +563,7 @@ class ProxySettings:
                     _mr.setdefault("host", "")
                     _mr.setdefault("url_regex", "")
                     _mr.setdefault("status", "")
+                    _mr.setdefault("encoding", "raw")
                     _mr.setdefault("hits", 0)
                     _mr.setdefault("last_applied_at", "")
                 self._scan_window = scan_window.configure_stored(data.get("scan_window"))
@@ -632,6 +719,24 @@ class ProxySettings:
             self._match_replace.append(normalized)
         self._save()
         return dict(normalized)
+
+    def dry_run_match_replace(self, rule: dict, sample: Optional[dict] = None) -> dict:
+        """Validate a rewrite rule and, optionally, preview what it would change
+        against a sample request/response — the API's ``.../validate`` backend.
+
+        Returns {"valid": bool, "error"?: str, "rule"?: dict, "preview"?: dict}.
+        Never mutates stored rules or hit counters."""
+        try:
+            normalized = _validate_mr_rule(rule)
+        except ValueError as exc:
+            return {"valid": False, "error": str(exc)}
+        out: dict = {"valid": True, "rule": masked_rule(normalized)}
+        if sample:
+            try:
+                out["preview"] = _preview_rule(normalized, sample)
+            except Exception as exc:  # noqa: BLE001
+                out["preview_error"] = str(exc)
+        return out
 
     def _find_mr_index(self, identifier) -> int:
         """Locate a rule by id (3-I) or legacy list index. Raises KeyError when

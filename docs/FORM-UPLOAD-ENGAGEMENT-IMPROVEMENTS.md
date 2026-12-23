@@ -62,20 +62,36 @@ is fragile, slow, and not repeatable.
   tool (`form_replay`).
 - This replaces the M&R workaround for most form-based testing.
 
-### 3. Phantom copilot sessions auto-start on boot
+### 3. Phantom copilot runs on boot
 
-**Problem:** When Frieren starts, old sessions from `~/.dast-ai/copilot_sessions/`
-are restored and their copilot tasks auto-start. Sessions from hosts that are
-not in the current scope, or from previous engagements, begin running against
-targets the operator didn't intend.
+**Correction (verified 2026-12-23):** the original diagnosis — that restored
+sessions from `~/.dast-ai/copilot_sessions/` auto-start — does NOT hold in the
+current code. Snapshot restore (`copilot_service.py::_restore_session`) brings a
+session back PAUSED: `_task=None`, `_restored=True`, and an autonomous run that
+was mid-flight comes back `interrupted`. `load_snapshots()` is called only in
+`CopilotService.__init__`, and `_drive_autonomous` only runs via an explicit
+`resume_session()` (the `POST /api/copilot/autonomous/{sid}/resume` route). No
+desktop/dashboard code auto-calls resume. This is locked in by
+`tests/unit/test_copilot_persist.py::test_service_restores_and_resumes`.
 
-**Fix direction:**
-- Do NOT auto-start copilot tasks on session restore. Restore the session state
-  (history, context) but leave the copilot paused.
-- Add a startup config option: `auto_resume_copilot: false` (default).
-- On the dashboard, show restored sessions with a "Resume" button instead of
-  auto-running them.
-- Prune sessions older than N days (configurable) on startup.
+**The real boot-time vector is the scheduler** (`dast/proxy/scheduler.py`,
+started in the dashboard `startup` event when `runner` is set and
+`DAST_SCHEDULER != "0"`). `ScheduleBook.next_due()` returns `now` when a
+schedule has never run ("never ran → due now"), and an enabled schedule whose
+interval elapsed while the proxy was off is also due on boot — so an enabled
+schedule left over from a previous engagement fires on the first tick (~30 s
+after boot) against that schedule's target. That matches the symptom
+("runs against targets the operator didn't intend") but via a different path.
+
+**Fix direction (revised):**
+- On boot, do not fire a schedule whose target host is outside the current
+  scope; log a one-line notice instead of launching it.
+- Surface a dashboard banner on startup when there are enabled schedules, so a
+  leftover schedule from a prior engagement is visible before it fires.
+- Document the existing `DAST_SCHEDULER=0` opt-out as the quick kill switch.
+- (Snapshot restore itself already leaves the copilot paused — keep it that way;
+  a "Resume" button on restored sessions is still a nice-to-have. Pruning
+  sessions older than N days on startup is also still worth adding.)
 
 ## P1 — slowed testing or required trial-and-error
 

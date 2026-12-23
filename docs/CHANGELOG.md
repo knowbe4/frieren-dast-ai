@@ -36,6 +36,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   class when it needs it: what to try beyond the agent, what is proof, and what only looks like it.
 - **benchmark (`tests/live/`)** — images pinned by digest, fixed twins of the targets to measure false
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
+- **encoding-aware match & replace (`dast/proxy/proxy_settings.py`)** — a body or URL rule can match the
+  URL-decoded view of a percent-encoded request (`url-decoded` or `double-url-decoded`), so the operator
+  writes `name=value` instead of `name%3Dvalue`. The engine decodes, replaces and re-encodes the same
+  number of passes, and only when the match fired, so a rule that does not match leaves the request
+  byte-for-byte. Exposed on the copilot `match_replace` tool and the Match & Replace editor.
+- **match & replace dry run (`POST /api/settings/match-replace/validate`, "Test rule" button)** — says
+  whether a rule is valid and, against a sample request (pasted inline or a history entry id), whether it
+  would match and which bytes it would change, before the rule is saved.
 
 ### Changed
 - **last step of a copilot run (`dast/ai/copilot/wrapup.py`)** — it was always shown an empty turn, so it could
@@ -87,6 +95,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   handled as ordinary browser traffic. The secret is never forwarded, stored in history or logged;
   separate Frieren processes read it from a 0600 file under `~/.dast-ai/run/`, removed when the
   proxy stops.
+- **match & replace API ergonomics (`dast/proxy/api/settings_routes.py`)** — a rule posted nested under a
+  `rule` key is refused with a 422 and the flat-body format, instead of being saved silently empty; a rule
+  can be deleted by id in the path (`DELETE /api/settings/match-replace/{id}`) as well as in the body; and
+  `GET /api/entries/{id}` now resolves the same entry as `/api/entry/{id}` so the consistent plural detail
+  path no longer 404s.
 
 ### Fixed
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that

@@ -152,6 +152,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   now says so.
 - **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what
   was not tested and why (no signal on other paths, blocked by a firewall, no time left) next to `safe`.
+- **payloads with a line break or a non-ASCII character were never sent** — the copy of the payload kept for
+  the history (`x-dast-payload`) made the HTTP client refuse the whole request, and the class looked clean. It hit
+  most XXE payloads and some LLM, NoSQL, command and template injection ones, and also any payload that begins
+  or ends with a blank. The history now shows those characters as escapes (`\n`, `\xe9`); the payload sent to
+  the target is unchanged.
+- **a probe that could not be sent counted as a clean test** — the log now says how many probes of an agent were
+  not sent and why, the class stays open in the coverage, and a retest no longer answers `fixed` from such a run.
+  Payloads that no header can carry are listed as skipped.
 - **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.
 - **source file viewer** — its Close button left the page covered.
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that

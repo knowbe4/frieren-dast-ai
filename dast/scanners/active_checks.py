@@ -1133,6 +1133,57 @@ def _note_unanswered(agent: "Optional[object]") -> None:
         pass
 
 
+def _note_unsent(agent: "Optional[object]", reason: str) -> None:
+    """The probe never left the scanner: take back its count and keep the reason."""
+    try:
+        if agent is not None:
+            agent.unsent_count += 1
+            agent.probe_count -= 1
+            agent.unsent_reason = reason
+    except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+        pass
+
+
+# Raised while the request is being built or written: the target saw no probe.
+_UNSENT_ERRORS = (
+    httpx.LocalProtocolError, httpx.InvalidURL, httpx.UnsupportedProtocol, UnicodeEncodeError,
+)
+
+# What no HTTP client can put in a header value: it ends the field, or is trimmed.
+_NOT_A_HEADER_VALUE_RE = re.compile(r"[\x00\r\n]|\A[ \t]|[ \t]\Z")
+
+
+def _note_skipped(agent: "Optional[object]") -> None:
+    """The payload does not exist in this position (a line break inside a header):
+    nothing was sent, and nothing was left untested either."""
+    try:
+        if agent is not None:
+            agent.skipped_count += 1
+            agent.probe_count -= 1
+    except Exception:  # noqa: BLE001 — bookkeeping must never break a probe
+        pass
+
+
+_PAYLOAD_TAG_CHARS = 200
+
+
+def _payload_tag(payload: str) -> str:
+    """``payload`` as the x-dast-payload header shows it in the history.
+
+    A header cannot carry line breaks, control or non-ASCII characters, nor a
+    blank at either end; the HTTP client refuses the whole request. Those are
+    written as visible escapes (``\\n``, ``\\xe9``) and the rest stays as it is."""
+    tag = "".join(
+        ch if " " <= ch <= "~" else ch.encode("unicode_escape").decode("ascii")
+        for ch in payload[:_PAYLOAD_TAG_CHARS]
+    )[:_PAYLOAD_TAG_CHARS]
+    if tag.startswith(" "):
+        tag = "\\x20" + tag[1:]
+    if tag.endswith(" "):
+        tag = tag[:-1] + "\\x20"
+    return tag
+
+
 async def _send(
     client: httpx.AsyncClient,
     method: str,
@@ -1194,6 +1245,7 @@ async def _send(
         await limiter.acquire(burst=burst)
         rtt_s: "Optional[float]" = None
         congested = False
+        redirects: list = []  # filled by the response hook: proof the target answered
         try:
             async with _PROBE_SEM:
                 if pace_token is None:
@@ -1210,7 +1262,7 @@ async def _send(
                 noise_governor.apply_user_agent(forward_headers)
                 if payload is not None:
                     # Truncate to keep headers small; proxy strips this before forwarding
-                    forward_headers["x-dast-payload"] = payload[:200]
+                    forward_headers["x-dast-payload"] = _payload_tag(payload)
                 if isinstance(body, bytes):
                     content = body
                 elif body:
@@ -1228,7 +1280,7 @@ async def _send(
                     httpx.Timeout(timeout) if timeout is not None else httpx.USE_CLIENT_DEFAULT
                 )
                 _install_redirect_capture(client)
-                capture_token = _REDIRECT_CAPTURE.set([])
+                capture_token = _REDIRECT_CAPTURE.set(redirects)
                 try:
                     if use_cookie_jar:
                         resp = await client.request(
@@ -1251,7 +1303,7 @@ async def _send(
                         resp = await client.send(request)
                 except (httpx.InvalidURL, httpx.RemoteProtocolError):
                     # A 3xx whose Location httpx cannot parse: keep the response.
-                    resp = _unbuildable_redirect(client, _REDIRECT_CAPTURE.get())
+                    resp = _unbuildable_redirect(client, redirects)
                     if resp is None:
                         raise
                 finally:
@@ -1300,6 +1352,22 @@ async def _send(
             _note_unanswered(_agent)
             return None
         except Exception as e:
+            if isinstance(e, _UNSENT_ERRORS) and not redirects:
+                # Our own request is malformed. It says nothing about the host or
+                # its load, and the class was not tested with this payload.
+                # The client's message quotes the refused value, maybe a session cookie.
+                detail = re.sub(r"\s+b['\"].*", "", str(e), flags=re.S)
+                reason = f"{type(e).__name__}: {detail}"[:200]
+                if isinstance(e, httpx.LocalProtocolError) and any(
+                    isinstance(v, str) and _NOT_A_HEADER_VALUE_RE.search(v)
+                    for v in headers.values()
+                ):
+                    logger.info("Probe skipped: a header cannot carry it", url=url, error=reason)
+                    _note_skipped(_agent)
+                    return None
+                logger.warning("Probe could not be sent", url=url, method=method, error=reason)
+                _note_unsent(_agent, reason)
+                return None
             # The connection was established but the exchange did not complete
             # (read/pool/write timeout, protocol error, socket read error). A
             # read timeout in particular is EXPECTED for time-based blind probes

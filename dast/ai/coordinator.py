@@ -45,7 +45,7 @@ class AgentRun:
     attack_type: str
     probes: int = 0
     raw_findings: List[AgentFinding] = field(default_factory=list)    # before validation
-    error: str = ""                                                   # non-empty = crashed or never answered
+    error: str = ""                    # non-empty = crashed, never answered or probes not sent
 
 
 @dataclass
@@ -579,10 +579,11 @@ def _should_record_miss(agent: "VulnAgent") -> bool:
     observation. An agent that self-gated — zero requests, zero observations —
     did not test its class on this endpoint, so its silence must not be fed
     into host-wide "consistently ineffective" learning. Neither did one whose
-    requests all went unanswered.
+    requests all went unanswered, or one with probes that could not be sent.
     """
     return bool(
-        (int(getattr(agent, "probe_count", 0) or 0) > 0 and not getattr(agent, "unanswered", False))
+        (int(getattr(agent, "probe_count", 0) or 0) > 0 and not getattr(agent, "unanswered", False)
+         and not getattr(agent, "unsent_count", 0))
         or getattr(agent, "observations", None)
     )
 
@@ -1561,12 +1562,15 @@ class Coordinator:
             # A self-gated agent sent nothing and observed nothing: it did not
             # examine its class on this endpoint, so recording "no_issue_found"
             # would overstate coverage. Leave the ledger entry absent.
-            if not titles and not obs and probes_sent == 0:
+            unsent = str(getattr(agent, "unsent_summary", "") or "")
+            if not titles and not obs and probes_sent == 0 and not unsent:
                 continue
             blockers = [f"{o.kind}: {str(getattr(o, 'signal', '') or '')[:80]}"
                         for o in obs
                         if getattr(o, "kind", "") in ("waf_block", "rate_limit",
                                                       "structural_error")]
+            if unsent:
+                blockers.insert(0, unsent)
             try:
                 coverage_ledger.record_scan_outcome(
                     target.method, _host, _path, _operation, agent.attack_type,
@@ -2153,6 +2157,15 @@ class Coordinator:
                         elapsed_s=round(time.monotonic() - dispatch_started, 1),
                         probes=int(getattr(agent, "probe_count", 0) or 0),
                         findings=len(findings_out))
+            unsent = str(getattr(agent, "unsent_summary", "") or "")
+            if unsent:
+                _log_event("coordinator", "warn", f"{agent.name}: {unsent}",
+                           url=target.url, source="agent")
+            skipped = int(getattr(agent, "skipped_count", 0) or 0)
+            if skipped:
+                _log_event("coordinator", "info",
+                           f"{agent.name}: {skipped} payload(s) skipped, a header cannot carry them",
+                           url=target.url, source="agent")
             return agent, findings_out
 
         raw_findings: List[AgentFinding] = []
@@ -2354,7 +2367,7 @@ class Coordinator:
                     "attack_type": agent.attack_type,
                     "finding_title": None,
                     "confirmed": False,
-                    "reasoning": "",
+                    "reasoning": str(getattr(agent, "unsent_summary", "") or ""),
                 })
 
         _activity_log.appendleft({
@@ -2390,7 +2403,8 @@ class Coordinator:
             else:
                 _log_event(
                     agent.name, "info",
-                    "No findings",
+                    "No findings, but the test is incomplete" if getattr(agent, "unsent_count", 0)
+                    else "No findings",
                     url=target.url, source="agent",
                 )
 

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
-from dast.scanners.active_checks import _fmt_http_pair, _inject_query, _send
+from dast.scanners.active_checks import _fmt_http_pair, _send, crlf_cookie_set, probe_crlf
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -21,9 +21,6 @@ if TYPE_CHECKING:
     from dast.scanners.collaborator import CollaboratorService
 
 logger = get_logger(__name__)
-
-_CRLF_PAYLOAD = "foo%0d%0aSet-Cookie:%20crlf=injected"
-_CRLF_MATCH = "crlf=injected"
 
 
 class DiscoveryAgent(VulnAgent):
@@ -52,31 +49,31 @@ class DiscoveryAgent(VulnAgent):
         findings = []
         # Fetch baseline with the target's actual method so we can compare
         baseline = await _send(client, target.method, target.url, target.headers, target.body)
-        baseline_cookies = baseline.headers.get("set-cookie", "") if baseline else ""
+        if crlf_cookie_set(baseline):
+            return findings  # the answer has that cookie anyway: it would prove nothing
 
         for param in target.params:
             if param["location"] != "query":
                 continue
-            url = _inject_query(target.url, param["name"], _CRLF_PAYLOAD)
-            resp = await _send(client, target.method, url, target.headers, target.body)
-            if resp and _CRLF_MATCH in resp.headers.get("set-cookie", ""):
-                # Verify the injected header was NOT already in the baseline
-                if _CRLF_MATCH in baseline_cookies:
-                    continue
-                raw_request, raw_response = _fmt_http_pair(resp)
-                findings.append(AgentFinding(
-                    title="CRLF Injection / HTTP Response Splitting",
-                    severity="medium",
-                    cwe="CWE-113",
-                    attack_type="crlf",
-                    evidence=f"Injected Set-Cookie header appeared in response for param '{param['name']}' — not present in baseline response",
-                    payload=_CRLF_PAYLOAD,
-                    parameter=param["name"],
-                    url=target.url,
-                    request_method=target.method,
-                    raw_request=raw_request,
-                    raw_response=raw_response,
-                ))
+            proof = await probe_crlf(target, client, param, baseline, _send)
+            if proof is None:
+                continue
+            payload, resp = proof
+            raw_request, raw_response = _fmt_http_pair(resp)
+            findings.append(AgentFinding(
+                title="CRLF Injection / HTTP Response Splitting",
+                severity="medium",
+                cwe="CWE-113",
+                attack_type="crlf",
+                evidence=f"Injected Set-Cookie header appeared in response for param '{param['name']}' — not present in baseline response",
+                payload=payload,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,  # a header of ours in the answer is deterministic proof
+                raw_request=raw_request,
+                raw_response=raw_response,
+            ))
         return findings
 
     async def _check_http_methods(

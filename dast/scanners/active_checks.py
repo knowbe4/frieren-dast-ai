@@ -1688,24 +1688,75 @@ async def check_open_redirect(target: CheckTarget, client: httpx.AsyncClient) ->
 
 # ── CRLF injection ─────────────────────────────────────────────────────────
 
-_CRLF_PAYLOAD = "foo%0d%0aSet-Cookie:%20crlf=injected"
-_CRLF_MATCH = "crlf=injected"
+# A real line break: _inject_query does the percent-encoding. No space after the colon,
+# because a server that does not decode forms would leave it as a "+".
+_CRLF_PAYLOAD = "foo\r\nSet-Cookie:crlf=injected"
+# Still plain text after one decoding. It passes a filter that looks for line breaks
+# before the application decodes the value again.
+_CRLF_PAYLOAD_ENCODED = quote(_CRLF_PAYLOAD, safe="")
+_CRLF_COOKIE = "crlf=injected"
+
+
+def crlf_cookie_set(resp: Optional[httpx.Response]) -> bool:
+    """True when the response has a Set-Cookie header of its own for the probe's cookie.
+    The same text inside another cookie's value is only a reflection."""
+    return resp is not None and any(
+        value.strip().startswith(_CRLF_COOKIE) for value in resp.headers.get_list("set-cookie")
+    )
+
+
+def _crlf_was_filtered(resp: httpx.Response, baseline: Optional[httpx.Response]) -> bool:
+    """The line break was refused, or the value reached a header without it."""
+    if baseline is not None and baseline.status_code < 400 <= resp.status_code:
+        return True
+    return any("crlf" in value.lower() for value in resp.headers.values())
+
+
+async def probe_crlf(
+    target: CheckTarget,
+    client: httpx.AsyncClient,
+    param: dict,
+    baseline: Optional[httpx.Response],
+    send,
+) -> "Optional[tuple[str, httpx.Response]]":
+    """Try to add a header through one query parameter. Returns the value as it was written
+    in the URL and the response that proves it, or None.
+
+    The doubly encoded form costs a second request, so it is sent only when the first
+    answer shows a filter; without one, the plain form also works on a server that
+    decodes twice."""
+    for payload in (_CRLF_PAYLOAD, _CRLF_PAYLOAD_ENCODED):
+        on_the_wire = quote(payload, safe="")
+        url = _inject_query(target.url, param["name"], payload)
+        # The payload label becomes a request header, which cannot hold a line break.
+        resp = await send(client, target.method, url, target.headers, target.body, payload=on_the_wire)
+        if resp is None:
+            return None
+        if crlf_cookie_set(resp):
+            return on_the_wire, resp
+        if not _crlf_was_filtered(resp, baseline):
+            return None
+    return None
+
 
 async def check_crlf(target: CheckTarget, client: httpx.AsyncClient) -> List[ActiveFinding]:
     findings = []
-    for param in target.params:
-        if param["location"] != "query":
-            continue
-        url = _inject_query(target.url, param["name"], _CRLF_PAYLOAD)
-        resp = await _send(client, "GET", url, target.headers, None, payload=_CRLF_PAYLOAD)
-        if resp and _CRLF_MATCH in resp.headers.get("set-cookie", ""):
+    params = [p for p in target.params if p["location"] == "query"]
+    if not params:
+        return findings
+    baseline = await _send(client, target.method, target.url, target.headers, target.body)
+    if crlf_cookie_set(baseline):
+        return findings
+    for param in params:
+        proof = await probe_crlf(target, client, param, baseline, _send)
+        if proof:
             findings.append(ActiveFinding(
                 title="CRLF Injection / HTTP Response Splitting",
                 severity="medium",
                 cwe="CWE-113",
                 attack_type="crlf",
                 evidence=f"Injected Set-Cookie header appears in response for param '{param['name']}'",
-                payload=_CRLF_PAYLOAD,
+                payload=proof[0],
                 parameter=param["name"],
                 url=target.url,
                 request_method=target.method,

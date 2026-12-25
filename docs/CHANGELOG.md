@@ -160,6 +160,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **a probe that could not be sent counted as a clean test** — the log now says how many probes of an agent were
   not sent and why, the class stays open in the coverage, and a retest no longer answers `fixed` from such a run.
   Payloads that no header can carry are listed as skipped.
+- **CRLF injection was missed** — the payload was encoded twice, so the server got the text `%0d%0a` instead of a
+  line break. It is now encoded once. The doubly encoded form is still sent, but only when the first answer
+  shows a filter. The proof is now a `Set-Cookie` header of its own, which needs no AI check; the same text
+  kept inside another cookie no longer counts.
 - **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.
 - **source file viewer** — its Close button left the page covered.
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that

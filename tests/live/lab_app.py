@@ -14,8 +14,8 @@ import html
 import json
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Callable, Dict, Tuple
-from urllib.parse import parse_qsl, urlsplit
+from typing import Callable, Dict, Optional, Tuple
+from urllib.parse import parse_qsl, unquote, urlsplit
 from urllib.request import urlopen
 
 from tests.unit.query_injection_lab import PEOPLE, FilterError, XpathError, ldap_escape, ldap_match, xpath_people
@@ -24,6 +24,7 @@ PORT = 5055
 PASSWORD = "correct horse"
 Fields = Dict[str, object]
 Answer = Tuple[int, str, str]
+Header = Tuple[str, str]
 _LOADER = ("window.addEventListener('load', function () { var c = %s;"
            "var s = document.createElement('script'); s.src = c.cdn + 'widget.js'; document.body.appendChild(s); });")
 
@@ -116,6 +117,23 @@ def shop(_fields: Fields, fixed: bool) -> Answer:
     return _page(f"<h1>Shop</h1><script>{_LOADER % config}</script>")
 
 
+def language(fields: Fields, fixed: bool) -> Header:
+    """Keeps the chosen language in a cookie."""
+    value = str(fields.get("lang", ""))
+    return "Set-Cookie", "lang=" + ("".join(value.splitlines()) if fixed else value)
+
+
+def region(fields: Fields, fixed: bool) -> Header:
+    """Refuses line breaks, but the open version decodes the value once more afterwards."""
+    value = str(fields.get("region", ""))
+    if "".join(value.splitlines()) != value:
+        return "X-Region", "refused"
+    return "X-Region", value if fixed else unquote(value)
+
+
+# Routes that copy a value into a response header.
+HEADER_ROUTES: Dict[str, Callable[[Fields, bool], Header]] = {"language": language, "region": region}
+
 ROUTES: Dict[str, Callable[[Fields, bool], Answer]] = {
     "directory": directory, "register": register, "orders": orders, "sign-in": sign_in, "shop": shop,
     "reader": reader, "preview": preview,
@@ -126,11 +144,20 @@ def answer(path: str, fields: Fields) -> Answer:
     version, _, name = path.strip("/").partition("/")
     if version in ("open", "fixed") and name in ROUTES:
         return ROUTES[name](fields, version == "fixed")
+    if version in ("open", "fixed") and name in HEADER_ROUTES:
+        return _page("<p>Saved</p>", 400 if copied_header(path, fields) == ("X-Region", "refused") else 200)
     if version == "packages":  # the lab is its own key server
         return 200, "application/json", json.dumps({"downloadUrl": f"http://{fields.get('host')}/files/report.txt"})
     if version == "files":
         return 200, "text/plain", "Quarterly report"
     return _page("<p>Not found</p>", 404)
+
+
+def copied_header(path: str, fields: Fields) -> Optional[Header]:
+    version, _, name = path.strip("/").partition("/")
+    if version in ("open", "fixed") and name in HEADER_ROUTES:
+        return HEADER_ROUTES[name](fields, version == "fixed")
+    return None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -154,6 +181,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(data)))
+        copied = copied_header(url.path, fields)
+        if copied:  # written as it is: send_header may refuse a line break
+            self.flush_headers()
+            self.wfile.write("{}: {}\r\n".format(*copied).encode("latin-1", "replace"))
         self.end_headers()
         self.wfile.write(data)
 

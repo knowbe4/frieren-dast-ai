@@ -225,7 +225,7 @@ async function loadScanQueue() {
       const allPending = [...queued, ...waiting];
       pendingEl.innerHTML = allPending.length
         ? allPending.map(i => _scanCard(i, i.status !== 'waiting')).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:var(--fs-sm)">Queue is empty.</div>';
+        : '<div class="blank"><b>Nothing waiting</b><p>Send requests here from History or the Scan menu.</p></div>';
     }
 
     // Running list
@@ -233,7 +233,7 @@ async function loadScanQueue() {
     if (runningEl) {
       runningEl.innerHTML = d.running.length
         ? d.running.map(i => _scanCard(i, false, true)).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:var(--fs-sm)">No active scans.</div>';
+        : '<div class="blank"><b>Nothing running</b></div>';
     }
 
     // Completed list
@@ -241,7 +241,7 @@ async function loadScanQueue() {
     if (completedEl) {
       completedEl.innerHTML = d.completed.length
         ? d.completed.map(i => _completedCard(i)).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:var(--fs-sm)">No completed scans yet.</div>';
+        : '<div class="blank"><b>Nothing finished yet</b></div>';
     }
 
   } catch(e) { console.error('loadScanQueue:', e); }

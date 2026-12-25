@@ -98,6 +98,15 @@ function clearFindingFilters() {
   _renderIssuesPage();
 }
 
+// Opens the list on one state and severity (used by the Overview).
+function openFindings(state, sev) {
+  clearFindingFilters();
+  document.getElementById('issues-state-filter').value = state || 'open';
+  document.getElementById('issues-sev-filter').value = sev || '';
+  filterIssues();
+  navigate('findings', 'list');
+}
+
 function _renderIssuesEntryChip() {
   const chip = document.getElementById('issues-entry-chip');
   const entry = _findingsFilter.entryId ? entries[_findingsFilter.entryId] : null;

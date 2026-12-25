@@ -87,6 +87,8 @@
   const CLOSERS = [
     { id: 'sessions-overlay', fn: 'hideSessionsPanel' },
     { id: 'import-findings-modal', fn: 'closeImportFindingsModal' },
+    { id: 'archive-search-modal', fn: 'closeArchiveSearch' },
+    { id: 'send-ai-popover', fn: 'closeSendToAI' },
   ];
   function isVisible(el) {
     return el && getComputedStyle(el).display !== 'none';

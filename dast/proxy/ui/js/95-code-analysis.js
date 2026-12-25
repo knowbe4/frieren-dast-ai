@@ -521,18 +521,15 @@ async function codeOpenFile(analysisId, filePath) {
   if (!data || data.error) return;
   // Show file content in a simple overlay
   const overlay = document.createElement('div');
-  overlay.style.cssText = 'position:fixed;inset:0;background:var(--scrim);z-index:9999;display:flex;align-items:center;justify-content:center';
-  overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
-  const box = document.createElement('div');
-  box.style.cssText = 'background:var(--bg);border:1px solid var(--bdr);border-radius:4px;width:80%;max-width:900px;height:70vh;display:flex;flex-direction:column;overflow:hidden';
-  box.innerHTML = `
-    <div style="display:flex;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0">
-      <span style="font-size:var(--fs-sm);font-family:monospace;flex:1;overflow:hidden;text-overflow:ellipsis">${esc(filePath)}</span>
-      <button class="tbtn" onclick="this.closest('.code-overlay').remove()" style="font-size:var(--fs-xs);padding:2px 8px">Close</button>
-    </div>
-    <pre style="flex:1;overflow:auto;padding:12px;font-size:var(--fs-sm);line-height:1.5;margin:0;white-space:pre-wrap;word-break:break-all">${esc(data.content)}</pre>`;
-  box.classList.add('code-overlay');
-  overlay.appendChild(box);
+  overlay.className = 'modal-overlay code-overlay';
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true); };
+  const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  document.addEventListener('keydown', onKey, true);
+  overlay.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="File" style="width:min(900px,92vw);height:76vh">
+    <div class="modal-hdr"><span class="grow mono-line">${esc(filePath)}</span><button class="tbtn">Close</button></div>
+    <pre class="modal-body rc-raw">${esc(data.content)}</pre></div>`;
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+  overlay.querySelector('button').onclick = close;
   document.body.appendChild(overlay);
 }
 

@@ -75,22 +75,15 @@
 </div>
 
 <!-- SESSIONS MODAL OVERLAY -->
-<div id="sessions-overlay" style="display:none;position:fixed;inset:0;background:var(--scrim);z-index:1000;
-     align-items:center;justify-content:center;">
-  <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
-              width:700px;max-height:80vh;display:flex;flex-direction:column;overflow:hidden;">
-    <div style="padding:14px 18px;border-bottom:1px solid var(--bdr);display:flex;align-items:center;gap:10px">
-      <span style="font-weight:600;font-size:var(--fs-md);flex:1">Saved Sessions</span>
-      <button class="tbtn" onclick="document.getElementById('session-file-input').click()" title="Open a session JSON from disk">Open from file</button>
+<div id="sessions-overlay" class="modal-overlay" style="display:none">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="sessions-title" style="width:min(700px,94vw)">
+    <div class="modal-hdr"><span id="sessions-title" class="grow">Saved sessions</span>
+      <button class="tbtn" onclick="document.getElementById('session-file-input').click()" title="Open a session file from disk">Open from file</button>
       <button class="tbtn" onclick="hideSessionsPanel()">Close</button>
     </div>
-    <div style="padding:10px 18px;border-bottom:1px solid var(--bdr);display:flex;gap:8px;align-items:center">
-      <input id="new-session-name" placeholder="Session name..."
-             style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                    padding:4px 8px;border-radius:3px;font-size:var(--fs-base);font-family:inherit">
-      <input id="new-session-desc" placeholder="Description (optional)"
-             style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                    padding:4px 8px;border-radius:3px;font-size:var(--fs-base);font-family:inherit">
+    <div class="toolbar">
+      <input id="new-session-name" class="grow" placeholder="Session name" aria-label="Session name">
+      <input id="new-session-desc" class="grow" placeholder="Description (optional)" aria-label="Description">
       <button class="tbtn pri" onclick="saveNamedSessionAs()">Save current session</button>
     </div>
     <div style="flex:1;overflow-y:auto;" id="sessions-list">
@@ -121,39 +114,18 @@
 
   <!-- ══ OVERVIEW / DASHBOARD PANEL ══ -->
   <div class="tpanel" id="panel-overview">
-    <div class="settings-body" style="max-width:none;padding:20px 28px;overflow-y:auto">
-
-      <!-- top stat cards -->
-      <div id="ov-stat-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:22px"></div>
-
-      <!-- middle row: findings by severity + agents status -->
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:22px">
-        <!-- findings breakdown -->
-        <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px">
-          <div style="font-size:var(--fs-sm);color:var(--txt2);font-weight:600;text-transform:uppercase;letter-spacing:.4px;margin-bottom:12px">Findings by Severity</div>
-          <div id="ov-findings-sev" style="display:flex;flex-direction:column;gap:7px"></div>
-        </div>
-        <!-- agent status -->
-        <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px">
-          <div style="font-size:var(--fs-sm);color:var(--txt2);font-weight:600;text-transform:uppercase;letter-spacing:.4px;margin-bottom:12px">Registered Agents</div>
-          <div id="ov-agents" style="display:flex;flex-wrap:wrap;gap:6px"></div>
-        </div>
+    <div class="ov">
+      <div class="ov-main">
+        <section aria-labelledby="ov-todo-title"><h2 id="ov-todo-title">Needs your attention</h2>
+          <div id="ov-todo"><p class="help">Loading…</p></div></section>
+        <section aria-labelledby="ov-top-title"><h2 id="ov-top-title">Most severe findings</h2>
+          <div id="ov-findings"><p class="help">Loading…</p></div></section>
       </div>
-
-      <!-- bottom row: recent findings + scan queue -->
-      <div style="display:grid;grid-template-columns:2fr 1fr;gap:16px">
-        <!-- recent findings -->
-        <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px;min-height:200px">
-          <div style="font-size:var(--fs-sm);color:var(--txt2);font-weight:600;text-transform:uppercase;letter-spacing:.4px;margin-bottom:10px">Recent Findings</div>
-          <div id="ov-recent-findings"></div>
-        </div>
-        <!-- scan engine status -->
-        <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px">
-          <div style="font-size:var(--fs-sm);color:var(--txt2);font-weight:600;text-transform:uppercase;letter-spacing:.4px;margin-bottom:12px">Scan Engine</div>
-          <div id="ov-engine"></div>
-        </div>
+      <div class="ov-side">
+        <section aria-labelledby="ov-sev-title"><h2 id="ov-sev-title">Open findings</h2><div id="ov-severity"></div></section>
+        <section aria-labelledby="ov-act-title"><h2 id="ov-act-title">Activity</h2><dl id="ov-activity"></dl></section>
+        <section><details id="ov-agents-box"><summary>Scan agents <span id="ov-agents-count" class="bar-note"></span></summary><div id="ov-agents"></div></details></section>
       </div>
-
     </div>
   </div>
 
@@ -332,14 +304,13 @@
             <strong>Replay / tamper</strong>
             <label style="display:flex;align-items:center;gap:4px;color:var(--txt2)"
                    title="Re-send the client messages captured before the selected one first (setup / auth / join exchange)">
-              <input type="checkbox" id="ws-replay-preamble" checked style="accent-color:var(--acc)"> include earlier client messages
+              <input type="checkbox" id="ws-replay-preamble" checked> include earlier client messages
             </label>
             <div class="sp" style="flex:1"></div>
             <button class="tbtn" id="ws-replay-btn" onclick="wsReplay()" disabled>Send</button>
           </div>
           <div style="flex:1;display:flex;overflow:hidden">
-            <textarea id="ws-replay-input" class="code-area" spellcheck="false" aria-label="WebSocket message to send"
-                      style="flex:1;resize:none;border:0;border-right:1px solid var(--bdr);padding:8px;background:var(--bg);color:var(--txt);font-size:var(--fs-sm)"
+            <textarea id="ws-replay-input" class="code-area" spellcheck="false" aria-label="WebSocket message to send" style="flex:1;resize:none;border:0;border-right:1px solid var(--bdr)"
                       placeholder="Select a client message to edit and replay it on a fresh socket"></textarea>
             <pre id="ws-replay-output" class="detail-body" style="flex:1;margin:0;padding:8px;overflow:auto;font-size:var(--fs-sm);white-space:pre-wrap"></pre>
           </div>
@@ -407,8 +378,7 @@
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;padding:10px 12px;background:var(--bg2);border:1px solid var(--bdr);border-radius:4px">
         <label style="font-size:var(--fs-sm);color:var(--txt2);white-space:nowrap">Target hosts:</label>
-        <input id="fedramp-targets" type="text" placeholder="e.g. app.example.com, api.example.com"
-               style="flex:1;font-size:var(--fs-sm);background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit">
+        <input id="fedramp-targets" type="text" placeholder="e.g. app.example.com, api.example.com" style="flex:1">
         <span style="font-size:var(--fs-xs);color:var(--txt3)">Comma-separated. Leave blank to use all in-scope hosts.</span>
       </div>
       <p style="font-size:var(--fs-sm);color:var(--txt2);margin-bottom:16px;max-width:800px">
@@ -422,18 +392,14 @@
   </div>
 
   <!-- ══ IMPORT FINDINGS MODAL ══ -->
-  <div id="archive-search-modal" style="display:none;position:fixed;inset:0;background:var(--scrim);
-       z-index:1000;align-items:center;justify-content:center;">
-    <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
-                width:960px;max-width:96vw;height:80vh;display:flex;flex-direction:column;
-                box-shadow:0 8px 40px var(--shadow);">
-      <div style="display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--bdr);">
-        <span style="font-size:var(--fs-md);font-weight:600">Traffic archive — all runs</span>
-        <input id="archive-q" type="search" placeholder="Search URL, headers, bodies across every run..."
-               style="flex:1" onkeydown="if(event.key==='Enter')runArchiveSearch()">
-        <button class="tbtn" onclick="runArchiveSearch()">Search</button>
-        <span id="archive-stats" style="font-size:var(--fs-xs);color:var(--txt2)"></span>
-        <button class="tbtn" onclick="closeArchiveSearch()" style="padding:2px 8px">✕</button>
+  <div id="archive-search-modal" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeArchiveSearch()">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Search past runs" style="width:min(960px,96vw);height:80vh">
+      <div class="modal-hdr">Past runs
+        <input id="archive-q" type="search" class="grow" placeholder="Search URLs, headers and bodies of every run" aria-label="Search past runs"
+               onkeydown="if(event.key==='Enter')runArchiveSearch()">
+        <button class="tbtn pri" onclick="runArchiveSearch()">Search</button>
+        <span id="archive-stats" class="bar-note"></span>
+        <button class="tbtn" onclick="closeArchiveSearch()">Close</button>
       </div>
       <div style="display:flex;flex:1;min-height:0">
         <div id="archive-results" style="flex:1;overflow-y:auto;font-size:var(--fs-sm);border-right:1px solid var(--bdr)"></div>
@@ -442,16 +408,12 @@
     </div>
   </div>
 
-  <div id="import-findings-modal" style="display:none;position:fixed;inset:0;background:var(--scrim);
-       z-index:1000;align-items:center;justify-content:center;">
-    <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;
-                width:620px;max-width:96vw;max-height:90vh;display:flex;flex-direction:column;
-                box-shadow:0 8px 40px var(--shadow);">
-      <div style="display:flex;align-items:center;padding:12px 16px;border-bottom:1px solid var(--bdr);">
-        <span style="font-size:var(--fs-md);font-weight:600;flex:1">Import Findings from External Report</span>
-        <button class="tbtn" onclick="closeImportFindingsModal()" style="padding:2px 8px">✕</button>
+  <div id="import-findings-modal" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeImportFindingsModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="import-title" style="width:min(620px,96vw);max-height:90vh">
+      <div class="modal-hdr"><span id="import-title" class="grow">Import findings from a report</span>
+        <button class="tbtn" onclick="closeImportFindingsModal()">Close</button>
       </div>
-      <div style="padding:16px;overflow-y:auto;flex:1;">
+      <div class="modal-body">
         <p style="font-size:var(--fs-sm);color:var(--txt2);margin:0 0 12px 0">
           Paste or upload any security report — JSON, Markdown, scanner export, ZAP report, SAST output, or plain text.
           The AI infers the endpoint path; findings are tested against every host already seen in the proxy.
@@ -472,9 +434,7 @@
           </label>
           <div style="display:flex;gap:6px;align-items:center">
             <input id="import-manual-host" type="text"
-                   placeholder="https://api.example.com"
-                   style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:4px 8px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm)">
+                   placeholder="https://api.example.com" style="flex:1;font-family:monospace">
             <button class="tbtn" onclick="importAddManualHost()" style="white-space:nowrap">Add host</button>
           </div>
           <div id="import-manual-host-list" style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px"></div>
@@ -482,19 +442,15 @@
         <div style="margin-bottom:10px">
           <label style="font-size:var(--fs-sm);color:var(--txt2);display:block;margin-bottom:4px">Report file <span style="color:var(--txt3)">(or paste text below)</span></label>
           <input type="file" id="import-file-picker" accept=".json,.md,.txt,.xml,.html,.csv"
-                 onchange="importFileSelected(this)"
-                 style="font-size:var(--fs-sm);color:var(--txt2);width:100%">
+                 onchange="importFileSelected(this)" style="color:var(--txt2);width:100%">
         </div>
         <div style="margin-bottom:10px">
           <label style="font-size:var(--fs-sm);color:var(--txt2);display:block;margin-bottom:4px">Report content</label>
-          <textarea id="import-content" rows="12" placeholder="Paste JSON, Markdown, or any report text here..."
-                    style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                           padding:5px 9px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm);
-                           resize:vertical;box-sizing:border-box;white-space:pre;overflow:auto"></textarea>
+          <textarea id="import-content" rows="12" placeholder="Paste JSON, Markdown, or any report text here..." style="width:100%;font-family:monospace;resize:vertical;white-space:pre;overflow:auto"></textarea>
         </div>
         <div id="import-status" style="font-size:var(--fs-sm);color:var(--txt2);min-height:18px"></div>
       </div>
-      <div style="display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--bdr);justify-content:flex-end;">
+      <div class="modal-foot">
         <button class="tbtn" onclick="closeImportFindingsModal()">Cancel</button>
         <button class="tbtn pri" id="import-submit-btn" onclick="submitImportFindings()">Import &amp; Scan</button>
       </div>
@@ -505,17 +461,15 @@
   <div class="tpanel" id="panel-browse" style="flex-direction:column">
     <div id="browse-sub-manual" class="vpane">
     <div class="settings-body">
-      <h2>Manual Browse</h2>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:16px">
+      <h2>Browse</h2>
+      <p class="help">
         Opens a Chromium window routed through the proxy. Browse the target manually —
         every request is recorded and tagged with the session ID so you can scan exactly
         what you visited.
       </p>
 
       <h3>Start URL (optional)</h3>
-      <input id="browse-url" placeholder="https://example.com/app/page"
-             style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                    padding:5px 9px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);margin-bottom:12px">
+      <input id="browse-url" placeholder="https://example.com/app/page" style="width:100%;margin-bottom:12px">
 
       <div style="display:flex;gap:8px;align-items:center;margin-bottom:20px;flex-wrap:wrap">
         <button class="tbtn pri" id="browse-start-btn" onclick="startBrowse()">Open Browser</button>
@@ -524,7 +478,7 @@
       </div>
 
       <div id="browse-session-info" style="display:none">
-        <h3>Active Session</h3>
+        <h3>Active session</h3>
         <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;
                     padding:10px 14px;margin-bottom:10px;font-size:var(--fs-sm)">
           <span style="color:var(--txt2)">Session ID: </span>
@@ -540,8 +494,8 @@
 
       <hr style="border:none;border-top:1px solid var(--bdr);margin:20px 0">
 
-      <h3 style="margin:0 0 4px">Multi-User Testing (IDOR)</h3>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:14px">
+      <h3 style="margin:0 0 4px">Testing with more than one user</h3>
+      <p class="help">
         Add 2 or more sessions — the AI scanner will automatically replay requests
         across sessions to detect privilege escalation and cross-account data leaks.
       </p>
@@ -558,20 +512,14 @@
 
       <!-- ── Named Browser mode ── -->
       <div id="mu-panel-browser">
-        <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:10px">
+        <p class="help">
           Opens an isolated browser window per user. Each window has its own cookie store —
           logging out in one never affects the other.
         </p>
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
-          <input id="nb-name" placeholder="name (e.g. user_a)"
-                 style="width:120px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                        padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
-          <input id="nb-role" placeholder="role (e.g. member)"
-                 style="width:110px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                        padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
-          <input id="nb-url" placeholder="start URL (optional)"
-                 style="width:160px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                        padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+          <input id="nb-name" placeholder="name (e.g. user_a)" style="width:170px">
+          <input id="nb-role" placeholder="role (e.g. member)" style="width:170px">
+          <input id="nb-url" placeholder="start URL (optional)" style="width:160px">
           <button class="tbtn pri" onclick="openNamedBrowser()">Open Browser</button>
         </div>
         <!-- Active named browsers -->
@@ -580,40 +528,30 @@
 
       <!-- ── Credentials mode ── -->
       <div id="mu-panel-creds" style="display:none">
-        <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:10px">
+        <p class="help">
           Headless login — no browser window. Ideal for AI scans where you just need
           cookies from a known username/password.
         </p>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
           <div>
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">Name</div>
-            <input id="cred-name" placeholder="e.g. admin"
-                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+            <input id="cred-name" placeholder="e.g. admin" style="width:100%">
           </div>
           <div>
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">Role</div>
-            <input id="cred-role" placeholder="e.g. admin"
-                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+            <input id="cred-role" placeholder="e.g. admin" style="width:100%">
           </div>
           <div style="grid-column:1/-1">
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">Login URL</div>
-            <input id="cred-url" placeholder="https://example.com/login"
-                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+            <input id="cred-url" placeholder="https://example.com/login" style="width:100%">
           </div>
           <div>
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">Username / Email</div>
-            <input id="cred-username" placeholder="user@example.com"
-                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+            <input id="cred-username" placeholder="user@example.com" style="width:100%">
           </div>
           <div>
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">Password</div>
-            <input id="cred-password" type="password" placeholder="••••••••"
-                   style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                          padding:5px 8px;border-radius:4px;font-family:inherit;font-size:var(--fs-sm)">
+            <input id="cred-password" type="password" placeholder="••••••••" style="width:100%">
           </div>
         </div>
         <!-- Advanced selectors (collapsed) -->
@@ -622,21 +560,15 @@
           <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px">
             <div>
               <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:2px">Username selector</div>
-              <input id="cred-sel-user" placeholder="input[name=email]"
-                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                            padding:4px 7px;border-radius:4px;font-family:monospace;font-size:var(--fs-xs)">
+              <input id="cred-sel-user" placeholder="input[name=email]" style="width:100%;font-family:monospace">
             </div>
             <div>
               <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:2px">Password selector</div>
-              <input id="cred-sel-pass" placeholder="input[type=password]"
-                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                            padding:4px 7px;border-radius:4px;font-family:monospace;font-size:var(--fs-xs)">
+              <input id="cred-sel-pass" placeholder="input[type=password]" style="width:100%;font-family:monospace">
             </div>
             <div>
               <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:2px">Submit selector</div>
-              <input id="cred-sel-submit" placeholder="button[type=submit]"
-                     style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                            padding:4px 7px;border-radius:4px;font-family:monospace;font-size:var(--fs-xs)">
+              <input id="cred-sel-submit" placeholder="button[type=submit]" style="width:100%;font-family:monospace">
             </div>
           </div>
         </details>
@@ -654,8 +586,8 @@
     <!-- ── Crawl (formerly its own top-level tab) ── -->
     <div id="browse-sub-crawl" class="vpane">
     <div class="settings-body">
-      <h2>SPA Crawler</h2>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:8px">
+      <h2>Crawl</h2>
+      <p class="help">
         Opens a Chromium browser, navigates to the target URL, clicks through
         interactive elements and records all API calls into the HTTP history for scanning.
       </p>
@@ -670,20 +602,16 @@
       </div>
 
       <h3>Target URL</h3>
-      <input id="crawl-url" placeholder="https://example.com/app/page"
-             style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                    padding:5px 9px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);margin-bottom:12px">
+      <input id="crawl-url" placeholder="https://example.com/app/page" style="width:100%;margin-bottom:12px">
 
       <h3>Options</h3>
       <div style="display:flex;gap:16px;margin-bottom:12px;flex-wrap:wrap">
         <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-          <input type="checkbox" id="crawl-headless" checked style="accent-color:var(--acc)"> Headless
+          <input type="checkbox" id="crawl-headless" checked> Headless
         </label>
         <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt)">
           Max clicks:
-          <input type="number" id="crawl-max-clicks" value="200" min="10" max="2000"
-                 style="width:70px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                        padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+          <input type="number" id="crawl-max-clicks" value="200" min="10" max="2000" style="width:70px">
         </label>
       </div>
 
@@ -696,17 +624,14 @@
       </div>
 
       <h3>Log</h3>
-      <div id="crawl-log"
-           style="background:var(--bg);border:1px solid var(--bdr);border-radius:4px;
-                  padding:8px 12px;height:360px;overflow-y:auto;font-size:var(--fs-sm);line-height:1.7;
-                  color:var(--txt2);font-family:inherit;white-space:pre-wrap;"></div>
+      <div id="crawl-log" class="log-box"></div>
     </div>
     </div><!-- /browse-sub-crawl -->
 
     <div id="browse-sub-discovery" class="vpane">
     <div class="settings-body">
-      <h2>Content Discovery</h2>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:8px">
+      <h2>Content</h2>
+      <p class="help">
         Forced browsing: probes a curated list of common directories, files, and
         GraphQL endpoint paths against an in-scope host to surface endpoints nothing
         links to. GET-only recon — hits appear in HTTP history (tagged "discovery").
@@ -714,20 +639,18 @@
       </p>
 
       <h3>Target URL</h3>
-      <input id="disc-url" placeholder="https://example.com"
-             style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                    padding:5px 9px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);margin-bottom:12px">
+      <input id="disc-url" placeholder="https://example.com" style="width:100%;margin-bottom:12px">
 
       <h3>Wordlists</h3>
       <div style="display:flex;gap:16px;margin-bottom:12px;flex-wrap:wrap">
         <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-          <input type="checkbox" id="disc-dirs" checked style="accent-color:var(--acc)"> Directories (~100)
+          <input type="checkbox" id="disc-dirs" checked> Directories (~100)
         </label>
         <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-          <input type="checkbox" id="disc-files" checked style="accent-color:var(--acc)"> Files (~100)
+          <input type="checkbox" id="disc-files" checked> Files (~100)
         </label>
         <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-          <input type="checkbox" id="disc-graphql" checked style="accent-color:var(--acc)"> GraphQL paths
+          <input type="checkbox" id="disc-graphql" checked> GraphQL paths
         </label>
       </div>
 
@@ -749,17 +672,14 @@
       </table>
 
       <h3>Log</h3>
-      <div id="disc-log"
-           style="background:var(--bg);border:1px solid var(--bdr);border-radius:4px;
-                  padding:8px 12px;height:280px;overflow-y:auto;font-size:var(--fs-sm);line-height:1.7;
-                  color:var(--txt2);font-family:inherit;white-space:pre-wrap;"></div>
+      <div id="disc-log" class="log-box"></div>
     </div>
     </div><!-- /browse-sub-discovery -->
 
     <div id="browse-sub-logins" class="vpane">
     <div class="settings-body">
-      <h2>Login Profiles</h2>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:16px">
+      <h2>Logins</h2>
+      <p class="help">
         Saved per-site login configuration. Secrets are encrypted at rest. Activate a
         profile to load its saved session into the proxy so scans run authenticated.
         <span id="logins-crypto-warn" style="color:var(--bad);display:none">
@@ -887,15 +807,13 @@
             <button class="tbtn" onclick="codeAddSource()" style="font-size:var(--fs-xs);padding:1px 7px">+ Add</button>
           </div>
           <div id="code-sources-list" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div>
-          <input id="code-token-input" type="password" placeholder="GitLab token (private repos only)"
-            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs);margin-bottom:6px">
+          <input id="code-token-input" type="password" placeholder="GitLab token (private repos only)" style="width:100%;margin-bottom:6px">
           <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">
             Target URLs
             <span style="color:var(--txt3);font-size:var(--fs-xs)"> — where to probe hypotheses. Add one per service when using multiple repos.</span>
           </div>
           <div style="display:flex;gap:4px;margin-bottom:4px">
-            <input id="code-target-url" type="text" placeholder="https://app.example.com (primary)"
-              style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
+            <input id="code-target-url" type="text" placeholder="https://app.example.com (primary)" style="flex:1;min-width:0">
             <button class="tbtn" onclick="codeAddExtraUrl()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Add another target URL for multi-service repos">+ Add</button>
             <button class="tbtn" onclick="codeSetTarget()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Save target URLs to this analysis">Set</button>
           </div>
@@ -910,8 +828,7 @@
         <!-- Search -->
         <div style="padding:8px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0">
           <input id="code-search-input" type="text" placeholder="Search files by path or keyword..."
-            oninput="codeSearch(this.value)"
-            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
+            oninput="codeSearch(this.value)" style="width:100%">
           <div id="code-search-results" style="margin-top:4px;max-height:160px;overflow-y:auto"></div>
         </div>
 
@@ -989,14 +906,25 @@
     <div id="ai-sub-settings" class="vpane">
     <div class="settings-body" style="max-width:860px">
 
-      <h2>AI Settings</h2>
+      <h2>AI &amp; models</h2>
+      <nav class="settings-nav" aria-label="Sections">
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-provider')">Provider</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-model')">Model</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-passive')">Passive scan</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-active')">Active scan</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-oob')">Callbacks</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-pace')">Pace and cost</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-limits')">Limits</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-context')">What the AI knows</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-usage')">Usage</button>
+        <button class="settings-nav-link" onclick="settingsJump('sec-ai-coverage')">Coverage</button>
+      </nav>
 
       <!-- Provider selection -->
-      <h3 style="margin-bottom:4px">Provider</h3>
-      <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:8px">Which backend serves all LLM calls (planner, validator, mutator). Bedrock uses the AWS credential chain; Anthropic, OpenAI, and GLM use an API key you provide below; Gateway reuses the Claude Code CLI login (no key); Local model talks to a model server on your machine (no key, no cloud). Takes effect immediately.</p>
+      <h3 id="sec-ai-provider">Provider</h3>
+      <p class="help">Which backend serves all LLM calls (planner, validator, mutator). Bedrock uses the AWS credential chain; Anthropic, OpenAI, and GLM use an API key you provide below; Gateway reuses the Claude Code CLI login (no key); Local model talks to a model server on your machine (no key, no cloud). Takes effect immediately.</p>
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
-        <select id="sc-ai-provider" onchange="onProviderChange()"
-                style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
+        <select id="sc-ai-provider" onchange="onProviderChange()" style="width:340px">
           <option value="bedrock">AWS Bedrock (SSO / AWS credentials)</option>
           <option value="anthropic">Anthropic API (api.anthropic.com)</option>
           <option value="openai">OpenAI API (api.openai.com or a compatible cloud endpoint)</option>
@@ -1009,15 +937,13 @@
       <div id="provider-anthropic" style="display:none;margin-bottom:12px">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Anthropic API key</p>
-            <input id="sc-anthropic-key" type="password" placeholder="sk-ant-..." autocomplete="off"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Anthropic API key</p>
+            <input id="sc-anthropic-key" type="password" placeholder="sk-ant-..." autocomplete="off" style="width:100%">
             <p id="sc-anthropic-key-set" style="color:var(--green);font-size:var(--fs-xs);margin-top:3px;display:none">A key is configured. Leave blank to keep it.</p>
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Base URL (optional)</p>
-            <input id="sc-anthropic-url" type="text" placeholder="https://api.anthropic.com"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Base URL (optional)</p>
+            <input id="sc-anthropic-url" type="text" placeholder="https://api.anthropic.com" style="width:100%">
           </div>
         </div>
       </div>
@@ -1025,15 +951,13 @@
       <div id="provider-openai" style="display:none;margin-bottom:12px">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">OpenAI API key</p>
-            <input id="sc-openai-key" type="password" placeholder="sk-..." autocomplete="off"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">OpenAI API key</p>
+            <input id="sc-openai-key" type="password" placeholder="sk-..." autocomplete="off" style="width:100%">
             <p id="sc-openai-key-set" style="color:var(--green);font-size:var(--fs-xs);margin-top:3px;display:none">A key is configured. Leave blank to keep it.</p>
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Base URL (OpenAI-compatible)</p>
-            <input id="sc-openai-url" type="text" placeholder="https://api.openai.com/v1"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Base URL (OpenAI-compatible)</p>
+            <input id="sc-openai-url" type="text" placeholder="https://api.openai.com/v1" style="width:100%">
           </div>
         </div>
       </div>
@@ -1044,27 +968,24 @@
       <div id="provider-glm" style="display:none;margin-bottom:12px">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">GLM endpoint</p>
-            <select id="sc-glm-endpoint" onchange="onGlmEndpointChange()"
-                    style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">GLM endpoint</p>
+            <select id="sc-glm-endpoint" onchange="onGlmEndpointChange()" style="width:100%">
               <option value="https://api.z.ai/api/paas/v4">Z.ai (international)</option>
               <option value="https://open.bigmodel.cn/api/paas/v4">Zhipu BigModel (China mainland)</option>
               <option value="">Custom endpoint</option>
             </select>
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Base URL (OpenAI-compatible)</p>
-            <input id="sc-glm-url" type="text" placeholder="https://api.z.ai/api/paas/v4"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Base URL (OpenAI-compatible)</p>
+            <input id="sc-glm-url" type="text" placeholder="https://api.z.ai/api/paas/v4" style="width:100%">
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">GLM API key</p>
-            <input id="sc-glm-key" type="password" placeholder="paste your Zhipu / Z.ai API key" autocomplete="off"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">GLM API key</p>
+            <input id="sc-glm-key" type="password" placeholder="paste your Zhipu / Z.ai API key" autocomplete="off" style="width:100%">
             <p id="sc-glm-key-set" style="color:var(--green);font-size:var(--fs-xs);margin-top:3px;display:none">A key is configured. Leave blank to keep it.</p>
           </div>
         </div>
-        <p style="color:var(--txt2);font-size:var(--fs-xs);margin-top:8px;line-height:1.6">
+        <p class="help">
           Keep the full path including <code>/api/paas/v4</code> in the base URL. GLM is a cloud
           provider (concurrent calls allowed); thinking models can take a while per call, so slow
           answers are normal. Newer models (e.g. glm-5) can be typed into the model field as soon
@@ -1084,9 +1005,8 @@
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Model server</p>
-            <select id="sc-local-server" onchange="onLocalServerChange()"
-                    style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Model server</p>
+            <select id="sc-local-server" onchange="onLocalServerChange()" style="width:100%">
               <option value="http://localhost:11434/v1">Ollama (localhost:11434)</option>
               <option value="http://localhost:1234/v1">LM Studio (localhost:1234)</option>
               <option value="http://localhost:8000/v1">vLLM (localhost:8000)</option>
@@ -1094,14 +1014,12 @@
             </select>
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Server URL (OpenAI-compatible)</p>
-            <input id="sc-local-url" type="text" placeholder="http://localhost:11434/v1"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Server URL (OpenAI-compatible)</p>
+            <input id="sc-local-url" type="text" placeholder="http://localhost:11434/v1" style="width:100%">
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">API key (only if your server requires one)</p>
-            <input id="sc-local-key" type="password" placeholder="leave blank for Ollama / LM Studio" autocomplete="off"
-                   style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">API key (only if your server requires one)</p>
+            <input id="sc-local-key" type="password" placeholder="leave blank for Ollama / LM Studio" autocomplete="off" style="width:100%">
           </div>
         </div>
         <p style="color:var(--orange);font-size:var(--fs-xs);margin-top:8px;line-height:1.6">
@@ -1109,7 +1027,7 @@
           so one endpoint can take minutes, and small models miss real vulnerabilities. Use local for
           running the pipeline without cloud credentials and for dev/CI smoke tests.
         </p>
-        <p style="color:var(--txt2);font-size:var(--fs-xs);margin-top:4px;line-height:1.6">
+        <p class="help">
           Tuned automatically for local servers: schema-constrained output, one LLM call at a time,
           longer per-endpoint budgets (raise <strong>Scan Budget per Endpoint</strong> below to ~900 s).
           Setup and model sizing: <code>docs/AI.md</code> (Local models).
@@ -1118,10 +1036,9 @@
       <!-- Gateway settings (no API key — auth is the CLI OAuth session) -->
       <div id="provider-gateway" style="display:none;margin-bottom:12px">
         <div>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Gateway base URL</p>
-          <input id="sc-gateway-url" type="text" placeholder="set GATEWAY_BASE_URL in .env"
-                 style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-top:4px">Authentication reuses your Claude Code CLI login (macOS Keychain); run <code>claude</code> then <code>/login</code> first. No API key is stored. The internal URL is read from <code>.env</code> and never committed.</p>
+          <p class="field-name">Gateway base URL</p>
+          <input id="sc-gateway-url" type="text" placeholder="set GATEWAY_BASE_URL in .env" style="width:100%">
+          <p class="help">Authentication reuses your Claude Code CLI login (macOS Keychain); run <code>claude</code> then <code>/login</code> first. No API key is stored. The internal URL is read from <code>.env</code> and never committed.</p>
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">
@@ -1132,116 +1049,110 @@
         <span id="ai-test-msg" style="font-size:var(--fs-sm);color:var(--txt2);display:none"></span>
       </div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:16px">
+      <hr>
 
       <!-- Model selection -->
-      <h3 style="margin-bottom:4px">Model</h3>
+      <h3 id="sec-ai-model">Model</h3>
       <p id="sc-model-hint" style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:8px">Model used for the LLM planner, validator, and adaptive mutator. For Bedrock and the gateway, pick from the catalogue; for Anthropic/OpenAI, type the model name. Defaults to Sonnet. Takes effect on the next scan.</p>
       <div style="margin-bottom:8px">
         <input id="sc-model-freeform" type="text" placeholder="e.g. claude-opus-4-8 or gpt-4o"
-               list="sc-model-list" autocomplete="off"
-               style="display:none;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
+               list="sc-model-list" autocomplete="off" style="display:none;width:340px">
         <!-- Populated from GET /api/ai/models for the active provider; the input
              stays free-text so an unlisted model still works. -->
         <datalist id="sc-model-list"></datalist>
       </div>
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">
-        <select id="sc-model-id"
-                style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
+        <select id="sc-model-id" style="width:340px">
         </select>
         <button class="tbtn pri" onclick="saveAiModel()">Apply</button>
         <span id="ai-model-msg" style="font-size:var(--fs-sm);color:var(--green);display:none"></span>
       </div>
       <!-- Tiered model overrides -->
-      <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:8px">
+      <p class="help">
         <strong style="color:var(--txt)">Tiered model overrides</strong> — use a faster model for low-stakes decisions (planning, baseline checks) and a more capable model for exploit validation. Leave blank to use the primary model for all stages.
       </p>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:20px">
         <div>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Fast model — planning &amp; baseline</p>
-          <select id="sc-fast-model-id"
-                  style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:100%">
+          <p class="field-name">Fast model — planning &amp; baseline</p>
+          <select id="sc-fast-model-id" style="width:100%">
             <option value="">(use primary model)</option>
           </select>
         </div>
         <div>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Validation model — exploit proof</p>
-          <select id="sc-validation-model-id"
-                  style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:100%">
+          <p class="field-name">Validation model — exploit proof</p>
+          <select id="sc-validation-model-id" style="width:100%">
             <option value="">(use primary model)</option>
           </select>
         </div>
       </div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:20px">
+      <hr>
 
       <!-- Scan Engine -->
-      <h3 style="margin-bottom:4px">Scan Engine</h3>
+      <h3>Scan engine</h3>
       <div id="scan-config-form" style="margin-bottom:20px">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px">
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Scan Workers</p>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Parallel endpoints scanned at once.</p>
-            <input id="sc-workers" type="number" min="1" max="20" value="2"
-                   style="width:80px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Endpoints at once</p>
+            <p class="help">Parallel endpoints scanned at once.</p>
+            <input id="sc-workers" type="number" min="1" max="20" value="2" style="width:80px">
           </div>
           <div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Probe Concurrency</p>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Simultaneous outgoing HTTP probes per scan.</p>
-            <input id="sc-probe-concurrency" type="number" min="1" max="20" value="3"
-                   style="width:80px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <p class="field-name">Requests at once per endpoint</p>
+            <p class="help">Simultaneous outgoing HTTP probes per scan.</p>
+            <input id="sc-probe-concurrency" type="number" min="1" max="20" value="3" style="width:80px">
           </div>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Passive Scanner</p>
+          <h3 id="sec-ai-passive">Passive scan</h3>
           <div style="display:flex;flex-direction:column;gap:5px">
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-passive-enabled" checked style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-passive-enabled" checked>
               Enable passive scanner (zero-request checks on every proxied response)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-passive-ai" checked style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-passive-ai" checked>
               Use AI validation for ambiguous passive findings
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-passive-aggressive" style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-passive-aggressive">
               Aggressive passive rules (higher coverage, more false positives)
             </label>
           </div>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Active Scan</p>
+          <h3 id="sec-ai-active">Active scan</h3>
           <div style="display:flex;flex-direction:column;gap:5px">
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-active-enabled" checked style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-active-enabled" checked>
               Enable active agent scanning (sends probe requests to in-scope endpoints)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-llm-planner" checked style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-llm-planner" checked>
               Use LLM planner to select agents per endpoint
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-llm-validator" checked style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-llm-validator" checked>
               Use LLM validator to confirm non-deterministic findings
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-discovery-llm-classify" style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-discovery-llm-classify">
               Use LLM to classify content-discovery hits (otherwise generic recon)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-probe-diff" style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-probe-diff">
               Use probe-diff pre-analysis (break/repair pairs classify injection context before agents run)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-variant-hunt" style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-variant-hunt">
               After a proven finding, scan similar endpoints for the same flaw (sends more requests)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer" title="Injection in the user name, with the captured password, plus a few wrong passwords for the captured user. Applications that allow one session per user may sign you out.">
-              <input type="checkbox" id="sc-test-sign-in" style="accent-color:var(--acc)">
+            <label class="opt" title="Injection in the user name, with the captured password, plus a few wrong passwords for the captured user. Applications that allow one session per user may sign you out.">
+              <input type="checkbox" id="sc-test-sign-in">
               Test sign-in forms (each probe is a sign-in attempt; may end your captured session)
             </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-sm);color:var(--txt);cursor:pointer">
-              <input type="checkbox" id="sc-ai-response-cache" style="accent-color:var(--acc)">
+            <label class="opt">
+              <input type="checkbox" id="sc-ai-response-cache">
               Cache AI responses (reuse deterministic LLM decisions for identical inputs)
             </label>
             <p style="color:var(--yellow);font-size:var(--fs-xs);margin:2px 0 0 24px;line-height:1.4">
@@ -1254,18 +1165,15 @@
           </div>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Out-of-band Collaborator</p>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Where blind-vuln callbacks (command injection, SSRF, XXE, deserialization) are received. The built-in listener runs on this machine, which a remote target usually cannot reach; interactsh gives the target a public callback domain instead.</p>
+          <h3 id="sec-ai-oob">Callbacks from the target (out-of-band)</h3>
+          <p class="help">Where blind-vuln callbacks (command injection, SSRF, XXE, deserialization) are received. The built-in listener runs on this machine, which a remote target usually cannot reach; interactsh gives the target a public callback domain instead.</p>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <select id="sc-oob-backend"
-                    style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
+            <select id="sc-oob-backend" style="width:340px">
               <option value="local">local — built-in listener on this host (default)</option>
               <option value="interactsh">interactsh — external OOB server (opt-in)</option>
             </select>
-            <input id="sc-interactsh-url" type="text" placeholder="interactsh server URL (empty = ProjectDiscovery public servers)"
-                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
-            <input id="sc-interactsh-token" type="password" placeholder="interactsh auth token (optional)" autocomplete="off"
-                   style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:220px">
+            <input id="sc-interactsh-url" type="text" placeholder="interactsh server URL (empty = ProjectDiscovery public servers)" style="width:340px">
+            <input id="sc-interactsh-token" type="password" placeholder="interactsh auth token (optional)" autocomplete="off" style="width:220px">
             <span id="sc-interactsh-token-set" style="display:none;color:var(--green);font-size:var(--fs-xs)">token set</span>
           </div>
           <p style="color:var(--yellow);font-size:var(--fs-xs);margin:6px 0 0 0;line-height:1.4">
@@ -1277,18 +1185,16 @@
           <p id="sc-oob-status" style="color:var(--txt2);font-size:var(--fs-xs);margin-top:4px"></p>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Target Noise (egress pacing)</p>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Proactively pace scanner probes against fragile targets (per-host token bucket, in-flight caps, whole-host pause on 429/503). Applies to agent probes, SQLi tools and copilot requests — never to your own browsing. Takes effect on the next request.</p>
+          <h3 id="sec-ai-pace">Pace and cost</h3>
+          <p class="help">Proactively pace scanner probes against fragile targets (per-host token bucket, in-flight caps, whole-host pause on 429/503). Applies to agent probes, SQLi tools and copilot requests — never to your own browsing. Takes effect on the next request.</p>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <select id="sc-noise-profile"
-                    style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 10px;border-radius:3px;font-family:inherit;font-size:var(--fs-base);width:340px">
+            <select id="sc-noise-profile" style="width:340px">
               <option value="off">off — full speed (default)</option>
               <option value="quiet">quiet — 2 req/s/host · 1 in flight · 60s pause cap</option>
               <option value="balanced">balanced — 5 req/s/host · 2 in flight · 30s pause cap</option>
               <option value="aggressive">aggressive — 20 req/s/host · 4 in flight · 10s pause cap</option>
             </select>
-            <input id="sc-noise-ua" type="text" placeholder="Probe User-Agent override (optional)"
-                   style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <input id="sc-noise-ua" type="text" placeholder="Probe User-Agent override (optional)" style="flex:1;min-width:220px">
           </div>
           <div id="noise-status" style="margin-top:8px">
             <span style="color:var(--txt3);font-size:var(--fs-xs)">Governor off — probes run at full speed.</span>
@@ -1296,80 +1202,75 @@
           <!-- Aggression decided with numbers — LLM budget on the same screen -->
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">
             <label for="sc-llm-call-budget" title="A run (the window this budget covers) starts when an autonomous run begins with no other autonomous run already active (concurrent runs share it), or when you change this limit; ambient scanning between runs counts toward the current window; 0 = unlimited" style="color:var(--txt2);font-size:var(--fs-sm)">LLM call budget for this run</label>
-            <input id="sc-llm-call-budget" type="number" min="0" step="50" placeholder="0 = unlimited"
-                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <input id="sc-llm-call-budget" type="number" min="0" step="50" placeholder="0 = unlimited" style="width:130px">
             <span id="llm-budget-status" style="color:var(--txt3);font-size:var(--fs-xs)">Unlimited. Cache hits are free; when spent, every step falls back to its deterministic path.</span>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
             <label for="sc-llm-cost-budget" title="Covers the same run as the call budget. Cost is estimated from public list prices; calls already in flight when the cap is reached still finish. 0 = no cap" style="color:var(--txt2);font-size:var(--fs-sm)">LLM cost cap for this run (US$)</label>
-            <input id="sc-llm-cost-budget" type="number" min="0" step="0.5" placeholder="0 = no cap"
-                   style="width:130px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <input id="sc-llm-cost-budget" type="number" min="0" step="0.5" placeholder="0 = no cap" style="width:130px">
             <span id="llm-cost-status" style="color:var(--txt3);font-size:var(--fs-xs)">No cap. Cost is estimated from public list prices.</span>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px">
             <label for="sc-llm-prices" title="US$ per million tokens: model=input/output, or model=input/output/cached input. Use 0/0 for a model you host yourself. These win over the built-in list" style="color:var(--txt2);font-size:var(--fs-sm)">Model prices</label>
-            <input id="sc-llm-prices" type="text" placeholder="my-model=0.60/2.20, local-model=0/0"
-                   style="flex:1;min-width:220px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-base)">
+            <input id="sc-llm-prices" type="text" placeholder="my-model=0.60/2.20, local-model=0/0" style="flex:1;min-width:220px">
           </div>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Validation Confidence Threshold</p>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Minimum confidence (0.0–1.0) required for the LLM validator to confirm a finding. Higher values reduce false positives.</p>
+          <h3 id="sec-ai-limits">Confidence needed to confirm</h3>
+          <p class="help">Minimum confidence (0.0–1.0) required for the LLM validator to confirm a finding. Higher values reduce false positives.</p>
           <div style="display:flex;align-items:center;gap:10px">
-            <input id="sc-confidence" type="range" min="0" max="1" step="0.05" value="0.5"
-                   style="width:180px;accent-color:var(--acc)"
+            <input id="sc-confidence" type="range" min="0" max="1" step="0.05" value="0.5" style="width:180px"
                    oninput="document.getElementById('sc-confidence-val').textContent = parseFloat(this.value).toFixed(2)">
             <span id="sc-confidence-val" style="font-size:var(--fs-md);font-weight:600;color:var(--txt);min-width:36px">0.50</span>
           </div>
         </div>
         <div style="margin-bottom:14px">
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.4px">Scan Budget per Endpoint (seconds)</p>
-          <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Hard ceiling for a single endpoint scan. The coordinator sets a shorter adaptive budget automatically based on param count and prior findings — this is only the upper bound.</p>
-          <input id="sc-budget" type="number" min="30" max="900" value="300"
-                 style="width:80px;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:4px;font-size:var(--fs-md)">
+          <h3>Time limit per endpoint</h3>
+          <p class="help">Hard ceiling for a single endpoint scan. The coordinator sets a shorter adaptive budget automatically based on param count and prior findings — this is only the upper bound.</p>
+          <input id="sc-budget" type="number" min="30" max="900" value="300" style="width:80px">
           <span style="font-size:var(--fs-sm);color:var(--txt2);margin-left:6px">seconds</span>
         </div>
         <button class="tbtn pri" onclick="saveScanConfig()">Apply</button>
         <span id="scan-config-msg" style="font-size:var(--fs-sm);color:var(--green);margin-left:10px;display:none"></span>
       </div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:20px">
+      <hr>
 
       <!-- App Context -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
-        <h3 style="margin:0">App Context</h3>
+        <h3 id="sec-ai-context" style="margin:0">App context</h3>
         <span style="font-size:var(--fs-xs);color:var(--txt2)">background synthesis — updates every 10 s after 15 requests</span>
       </div>
       <div id="ai-app-context" style="margin-bottom:24px">
         <div style="color:var(--txt2);font-size:var(--fs-sm)">No app context yet — requires 15+ requests through proxy.</div>
       </div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:20px">
+      <hr>
 
       <!-- Threat Model -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
-        <h3 style="margin:0">Threat Model</h3>
+        <h3 style="margin:0">Threat model</h3>
         <span style="font-size:var(--fs-xs);color:var(--txt2)">architectural constraints — what cannot be exploited on this host</span>
       </div>
       <div id="ai-threat-models" style="margin-bottom:24px">
         <div style="color:var(--txt2);font-size:var(--fs-sm)">No threat model yet — requires 15+ requests through proxy.</div>
       </div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:20px">
+      <hr>
 
       <!-- Service graph -->
-      <h3>Service Graph</h3>
+      <h3>Service graph</h3>
       <div id="ai-service-graph" style="margin-bottom:24px"></div>
 
       <!-- Payload sources -->
-      <h3>Payload Sources</h3>
+      <h3>Payload sources</h3>
       <div id="ai-payload-sources" style="margin-bottom:20px"></div>
 
-      <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:20px">
+      <hr>
 
       <!-- LLM usage (round 3-F recorder) -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
-        <h3 style="margin:0">LLM Usage</h3>
+        <h3 id="sec-ai-usage" style="margin:0">Usage</h3>
         <span style="font-size:var(--fs-xs);color:var(--txt2)">every LLM call since dashboard start — totals, purposes, recent attempts</span>
         <button class="tbtn" onclick="clearAiUsage()" style="margin-left:auto">Clear counters</button>
       </div>
@@ -1379,14 +1280,14 @@
 
       <!-- Coverage ledger (3-H) -->
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
-        <h3 style="margin:0">Coverage</h3>
+        <h3 id="sec-ai-coverage" style="margin:0">Coverage</h3>
         <span style="font-size:var(--fs-xs);color:var(--txt2)">what scans examined / ruled out / left open — a class with no entry is untested, never clean</span>
       </div>
       <div id="ai-coverage" style="margin-bottom:20px">
         <div style="color:var(--txt2);font-size:var(--fs-sm)">No coverage recorded yet — run a scan.</div>
       </div>
       <div style="margin:-10px 0 20px">
-        <button type="button" onclick="loadCoveragePlan()" style="font-size:var(--fs-sm)">Show what is not tested yet</button>
+        <button type="button" class="tbtn" onclick="loadCoveragePlan()">Show what is not tested yet</button>
         <div id="ai-coverage-plan" style="margin-top:8px"></div>
       </div>
 
@@ -1411,31 +1312,29 @@
         <!-- Settings save/load bar -->
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--bdr)">
           <span style="font-size:var(--fs-sm);color:var(--txt2);white-space:nowrap">Settings:</span>
-          <input id="inp-project-name" placeholder="settings name"
-                 style="width:160px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+          <input id="inp-project-name" placeholder="settings name" style="width:160px">
           <button class="tbtn pri" style="white-space:nowrap" onclick="saveProject()">Save</button>
           <button class="tbtn" style="white-space:nowrap" onclick="document.getElementById('settings-file-input').click()">Import</button>
-          <select id="sel-preset" onchange="loadPreset(this)"
-                  style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);cursor:pointer">
+          <select id="sel-preset" onchange="loadPreset(this)">
             <option value="">Load preset...</option>
           </select>
         </div>
 
         <!-- Section jump-nav: every settings section is listed here so nothing is
              hidden below the fold (Match & Replace used to be easy to miss). -->
-        <div id="settings-nav">
+        <nav id="settings-nav" class="settings-nav" aria-label="Sections">
           <button class="settings-nav-link" onclick="settingsJump('sec-scope')">Scope</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-window')">Testing hours</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-bypass')">Bypass &amp; Extensions</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-matchreplace')">Match &amp; Replace<span id="mr-active-badge" class="settings-nav-badge" style="display:none">0</span></button>
-        </div>
+        </nav>
 
         <!-- Include in scope -->
-        <div id="sec-scope" style="scroll-margin-top:8px;display:flex;align-items:center;gap:8px;margin-bottom:4px">
+        <div id="sec-scope" style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
           <h3 style="margin:0">Include in scope</h3>
           <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;margin-left:auto" onclick="showAddScopeForm('include')">+ Add rule</button>
         </div>
-        <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px">
+        <p class="help">
           Leave empty to record everything. Host/port/file: wildcards (<code style="color:var(--orange)">*.example.com</code>) or regex.
         </p>
         <div id="add-include-form" style="display:none;margin-bottom:4px"></div>
@@ -1461,7 +1360,7 @@
           <h3 style="margin:0">Exclude from scope</h3>
           <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;margin-left:auto" onclick="showAddScopeForm('exclude')">+ Add rule</button>
         </div>
-        <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:4px">Exclude rules take priority over include rules.</p>
+        <p class="help">Exclude rules take priority over include rules.</p>
         <div id="add-exclude-form" style="display:none;margin-bottom:4px"></div>
         <div style="max-height:150px;overflow-y:auto;overflow-x:auto;border:1px solid var(--bdr);border-radius:3px;margin-bottom:18px">
           <table id="tbl-exclude" style="width:100%;border-collapse:collapse;font-size:var(--fs-sm)">
@@ -1481,35 +1380,34 @@
         </div>
 
         <!-- Authorised testing hours -->
-        <h3 id="sec-window" style="scroll-margin-top:8px;margin:0 0 4px">Testing hours</h3>
-        <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">
+        <h3 id="sec-window" style="margin:0 0 4px">Testing hours</h3>
+        <p class="help">
           Outside these hours no automated traffic is sent: scans wait in the queue and runs pause. Your own browsing and manual replays still work. A window that ends before it starts runs past midnight.
         </p>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;font-size:var(--fs-sm)">
           <label><input type="checkbox" id="win-enabled"> Limit hours</label>
           <span id="win-days" style="display:flex;gap:6px"></span>
           <label for="win-start">from</label>
-          <input id="win-start" type="time" value="22:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:var(--fs-sm)">
+          <input id="win-start" type="time" value="22:00">
           <label for="win-end">to</label>
-          <input id="win-end" type="time" value="06:00" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:var(--fs-sm)">
-          <input id="win-tz" aria-label="Timezone" placeholder="America/Sao_Paulo (blank = this machine)" style="width:240px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:var(--fs-sm)">
+          <input id="win-end" type="time" value="06:00">
+          <input id="win-tz" aria-label="Timezone" placeholder="America/Sao_Paulo (blank = this machine)" style="width:240px">
           <button class="tbtn pri" style="font-size:var(--fs-xs);padding:3px 10px" onclick="saveScanWindow()">Save</button>
         </div>
         <div id="win-status" role="status" style="font-size:var(--fs-sm);color:var(--txt2);margin-bottom:18px"></div>
 
-        <hr style="border:none;border-top:1px solid var(--bdr);margin-bottom:14px">
+        <hr>
 
         <!-- Bypass + Hidden Ext side by side -->
-        <h3 id="sec-bypass" style="scroll-margin-top:8px;margin:0 0 8px">Bypass &amp; Extensions</h3>
+        <h3 id="sec-bypass" style="margin:0 0 8px">Bypass and extensions</h3>
         <div style="display:flex;gap:20px">
           <div style="flex:1;min-width:0">
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
-              <h3 style="margin:0">Bypass Domains</h3>
+              <h3 style="margin:0">Domains not intercepted</h3>
             </div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Forwarded as-is — no MITM, no recording.</p>
+            <p class="help">Forwarded as-is — no MITM, no recording.</p>
             <div style="display:flex;gap:5px;margin-bottom:5px">
-              <input id="inp-bypass" placeholder="e.g. accounts.google.com"
-                     style="flex:1;min-width:0;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+              <input id="inp-bypass" placeholder="e.g. accounts.google.com" style="flex:1;min-width:0">
               <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;white-space:nowrap" onclick="addBypass()">Add</button>
             </div>
             <div id="list-bypass" style="max-height:120px;overflow-y:auto;border:1px solid var(--bdr);border-radius:3px;padding:2px 0"></div>
@@ -1517,12 +1415,11 @@
 
           <div style="flex:1;min-width:0">
             <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
-              <h3 style="margin:0">Hidden Extensions</h3>
+              <h3 style="margin:0">File types hidden from History</h3>
             </div>
-            <p style="color:var(--txt2);font-size:var(--fs-xs);margin-bottom:6px">Not recorded in HTTP history.</p>
+            <p class="help">Not recorded in HTTP history.</p>
             <div style="display:flex;gap:5px;margin-bottom:5px">
-              <input id="inp-ext" placeholder="e.g. .js or js"
-                     style="flex:1;min-width:0;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+              <input id="inp-ext" placeholder="e.g. .js or js" style="flex:1;min-width:0">
               <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;white-space:nowrap" onclick="addExt()">Add</button>
             </div>
             <div id="list-ext" style="max-height:120px;overflow-y:auto;border:1px solid var(--bdr);border-radius:3px;padding:2px 0;display:flex;flex-wrap:wrap;gap:3px;align-content:flex-start"></div>
@@ -1532,7 +1429,7 @@
         <hr style="border:none;border-top:1px solid var(--bdr);margin:14px 0">
 
         <!-- Match & Replace -->
-        <div id="sec-matchreplace" style="scroll-margin-top:8px;display:flex;align-items:center;gap:8px;margin-bottom:4px">
+        <div id="sec-matchreplace" style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
           <h3 style="margin:0">Match and Replace</h3>
           <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;margin-left:auto" onclick="showAddMrForm()">+ Add rule</button>
         </div>
@@ -1681,9 +1578,7 @@
              border:1px solid var(--bdr);border-radius:4px;padding:12px 14px">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
             <label style="font-size:var(--fs-sm);color:var(--txt2)">Bind to port:</label>
-            <input id="bind-port-input" type="number" min="1" max="65535" placeholder="8080"
-                   style="width:100px;background:var(--bg2);border:1px solid var(--bdr);
-                          border-radius:4px;color:var(--txt);padding:3px 8px;font-size:var(--fs-base)">
+            <input id="bind-port-input" type="number" min="1" max="65535" placeholder="8080" style="width:100px">
           </div>
           <div style="font-size:var(--fs-sm);color:var(--txt2);margin-bottom:8px">Bind to address:</div>
           <label style="display:flex;align-items:center;gap:7px;font-size:var(--fs-base);margin-bottom:5px;cursor:pointer">
@@ -1697,9 +1592,7 @@
           <label style="display:flex;align-items:center;gap:7px;font-size:var(--fs-base);margin-bottom:2px;cursor:pointer">
             <input type="radio" name="bind-mode" value="specific" onchange="onBindModeChange()">
             Specific address:
-            <input id="bind-host-input" type="text" placeholder="192.168.0.1"
-                   style="width:150px;background:var(--bg2);border:1px solid var(--bdr);
-                          border-radius:4px;color:var(--txt);padding:3px 8px;font-size:var(--fs-base)"
+            <input id="bind-host-input" type="text" placeholder="192.168.0.1" style="width:150px"
                    oninput="_refreshBindHostWarning()">
           </label>
           <div id="bind-host-warning" style="display:none;font-size:var(--fs-sm);margin:8px 0 0;
@@ -1711,19 +1604,19 @@
           </div>
         </div>
 
-        <p style="color:var(--txt2);font-size:var(--fs-sm);margin-top:10px">
+        <p class="help">
           Chrome/Edge: Settings → System → Open proxy settings → Manual proxy<br>
           Firefox: Preferences → Network Settings → Manual proxy configuration
         </p>
 
-        <h3>AI Engine Status</h3>
+        <h3>AI connection</h3>
         <div id="setup-ai-status" style="background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;
                   padding:10px 14px;margin-bottom:16px;font-size:var(--fs-sm);line-height:1.8"></div>
 
         <h3>2. Install the CA certificate (once)</h3>
         <p>Download and trust the CA so your browser accepts intercepted HTTPS:</p>
         <a class="dlbtn" href="/ca.crt" download="dast-ai-ca.crt">Download CA Certificate</a>
-        <p style="color:var(--txt2);font-size:var(--fs-sm);margin-top:8px">
+        <p class="help">
           The certificate is stored at <code style="color:var(--orange)">~/.dast-ai/ca.crt</code>
           and reused on every restart — you only need to install it once.
         </p>
@@ -1761,7 +1654,7 @@
       <button class="tbtn" onclick="clearCompleted()">Clear completed</button>
       <span id="scan-queue-summary" style="font-size:var(--fs-sm);color:var(--txt2);margin-left:6px"></span>
       <label style="margin-left:auto;font-size:var(--fs-sm);color:var(--txt2);display:flex;align-items:center;gap:4px">
-        <input type="checkbox" id="scan-autoreload" onchange="toggleScanAuto(this)" checked style="accent-color:var(--acc)"> Auto-refresh
+        <input type="checkbox" id="scan-autoreload" onchange="toggleScanAuto(this)" checked> Auto-refresh
       </label>
       <button class="tbtn" onclick="loadScanQueue()">Refresh</button>
     </div>
@@ -1806,7 +1699,7 @@
   <div class="tpanel" id="panel-plugins">
     <div class="settings-body">
       <h2>Plugins</h2>
-      <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:16px">
+      <p class="help">
         Built-in plugins live in <code style="color:var(--orange)">dast/plugins/</code>.
         Drop your own <code style="color:var(--orange)">.py</code> files into
         <code style="color:var(--orange)">~/.dast-ai/plugins/</code> — they load on next restart.
@@ -1829,40 +1722,28 @@
                   display:flex;flex-direction:column;overflow:hidden">
         <div style="padding:10px 14px;border-bottom:1px solid var(--bdr);flex-shrink:0">
           <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">GraphQL endpoint</label>
-          <select id="gql-endpoint-select" onchange="gqlSelectEndpoint(this.value)"
-                  style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                         padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+          <select id="gql-endpoint-select" onchange="gqlSelectEndpoint(this.value)" style="width:100%">
             <option value="">No endpoints discovered yet</option>
           </select>
           <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin:10px 0 4px">
             Headers/cookies for introspection + sending <span style="color:var(--txt3,var(--txt2))">(auto-filled, editable)</span>
           </label>
-          <select id="gql-session-select" onchange="gqlLoadSessionHeaders(this.value)"
-                  style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                         padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-xs);margin-bottom:4px">
+          <select id="gql-session-select" onchange="gqlLoadSessionHeaders(this.value)" style="width:100%;margin-bottom:4px">
             <option value="">Most recent captured request</option>
           </select>
-          <textarea id="gql-headers" rows="3" placeholder="Cookie: ...&#10;Authorization: ..."
-                 style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                 padding:4px 6px;border-radius:3px;font-family:monospace;font-size:var(--fs-xs);resize:vertical"></textarea>
+          <textarea id="gql-headers" rows="3" placeholder="Cookie: ...&#10;Authorization: ..." style="width:100%;font-family:monospace;resize:vertical"></textarea>
           <button class="tbtn pri" style="margin-top:8px;width:100%" onclick="gqlReintrospect()"
                   title="Sends a real introspection request to this endpoint — never automatic">Re-run introspection</button>
           <div style="display:flex;gap:6px;margin-top:10px">
-            <input id="gql-manual-endpoint" placeholder="https://host/graphql" style="flex:1;background:var(--bg);
-                   border:1px solid var(--bdr);color:var(--txt);padding:4px 6px;border-radius:3px;
-                   font-family:inherit;font-size:var(--fs-xs)" onkeydown="if(event.key==='Enter')gqlAddEndpointManually()">
+            <input id="gql-manual-endpoint" placeholder="https://host/graphql" style="flex:1" onkeydown="if(event.key==='Enter')gqlAddEndpointManually()">
             <button class="tbtn" style="font-size:var(--fs-xs);padding:4px 8px" onclick="gqlAddEndpointManually()">Add</button>
           </div>
           <button class="tbtn" style="margin-top:6px;width:100%;font-size:var(--fs-xs)" onclick="gqlRescanHistory()"
                   title="Scans all already-captured HTTP history for GraphQL endpoints missed by live detection">Scan History</button>
         </div>
         <div style="display:flex;gap:6px;margin:8px 8px 0">
-          <input id="gql-op-filter" placeholder="Filter operations..." oninput="gqlFilterOpList()"
-                 style="flex:1;background:var(--bg);border:1px solid var(--bdr);
-                        color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
-          <select id="gql-op-kind-filter" onchange="gqlFilterOpList()"
-                  style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                         padding:4px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+          <input id="gql-op-filter" placeholder="Filter operations..." oninput="gqlFilterOpList()" style="flex:1">
+          <select id="gql-op-kind-filter" onchange="gqlFilterOpList()">
             <option value="all">All</option>
             <option value="query">Queries only</option>
             <option value="mutation">Mutations only</option>
@@ -1876,9 +1757,7 @@
           <button class="tbtn" style="margin-left:auto" onclick="gqlSendToFuzzer()">Send to Fuzzer</button>
           <button class="tbtn pri" onclick="gqlSendToRepeater()">Send to Repeater</button>
         </div>
-        <textarea id="gql-editor" spellcheck="false" placeholder="Select an endpoint, then click an operation on the left to generate a query..."
-          style="flex:1;resize:none;background:var(--bg);border:none;border-bottom:1px solid var(--bdr);color:var(--txt);
-                 font-family:monospace;font-size:var(--fs-base);padding:10px 14px;outline:none"
+        <textarea id="gql-editor" spellcheck="false" placeholder="Select an endpoint, then click an operation on the left to generate a query..." style="flex:1;resize:none;border:none;border-bottom:1px solid var(--bdr);font-family:monospace;outline:none"
           oninput="gqlUpdatePreview()"></textarea>
         <div style="padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);flex-shrink:0">Preview</div>
         <pre id="gql-preview" style="flex:1;overflow:auto;margin:0;padding:10px 14px;font-family:monospace;font-size:var(--fs-base);white-space:pre-wrap"></pre>
@@ -1893,17 +1772,13 @@
           <button class="tbtn" style="flex:1" onclick="gqlFuzzLoadFromRepeater()" title="Load method/URL/headers/body from the active Repeater tab">Load from Repeater</button>
         </div>
         <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">Method</label>
-        <input id="gql-fuzz-method" value="POST" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-               padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);margin-bottom:8px">
+        <input id="gql-fuzz-method" value="POST" style="width:100%;margin-bottom:8px">
         <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">URL</label>
-        <input id="gql-fuzz-url" placeholder="https://example.com/graphql" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-               padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);margin-bottom:8px">
+        <input id="gql-fuzz-url" placeholder="https://example.com/graphql" style="width:100%;margin-bottom:8px">
         <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">Headers (one per line)</label>
-        <textarea id="gql-fuzz-headers" rows="3" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-               padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);margin-bottom:8px;resize:vertical"></textarea>
+        <textarea id="gql-fuzz-headers" rows="3" style="width:100%;margin-bottom:8px;resize:vertical"></textarea>
         <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">Body (JSON — query + variables)</label>
-        <textarea id="gql-fuzz-body" rows="6" oninput="gqlFuzzPreviewVars()" style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-               padding:4px 8px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm);margin-bottom:8px;resize:vertical"></textarea>
+        <textarea id="gql-fuzz-body" rows="6" oninput="gqlFuzzPreviewVars()" style="width:100%;font-family:monospace;margin-bottom:8px;resize:vertical"></textarea>
         <div id="gql-fuzz-vars" style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:10px">No variables detected yet.</div>
 
         <label style="font-size:var(--fs-xs);color:var(--txt2);display:block;margin-bottom:4px">Payload source</label>
@@ -1917,9 +1792,7 @@
                    onchange="document.getElementById('gql-fuzz-custom-payloads').style.display='block'"> Custom
           </label>
         </div>
-        <textarea id="gql-fuzz-custom-payloads" rows="4" placeholder="One payload per line"
-               style="display:none;width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-               padding:4px 8px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm);margin-bottom:8px;resize:vertical"></textarea>
+        <textarea id="gql-fuzz-custom-payloads" rows="4" placeholder="One payload per line" style="display:none;width:100%;font-family:monospace;margin-bottom:8px;resize:vertical"></textarea>
 
         <div style="display:flex;gap:8px;margin-top:4px">
           <button class="tbtn pri" id="gql-fuzz-start-btn" style="flex:1" onclick="gqlFuzzStart()">Start</button>
@@ -2038,7 +1911,7 @@
   <div class="tpanel" id="panel-logs">
     <!-- toolbar -->
     <div style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--bdr);flex-shrink:0;flex-wrap:wrap">
-      <select id="log-filter-level" onchange="loadLogs()" style="background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:3px 8px;border-radius:3px;font-size:var(--fs-sm)">
+      <select id="log-filter-level" onchange="loadLogs()">
         <option value="no-warn">All (hide warnings)</option>
         <option value="">All levels</option>
         <option value="finding">Findings only</option>
@@ -2046,7 +1919,7 @@
         <option value="warn">Warnings only</option>
         <option value="error">Error</option>
       </select>
-      <select id="log-filter-source" onchange="loadLogs()" style="background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:3px 8px;border-radius:3px;font-size:var(--fs-sm)">
+      <select id="log-filter-source" onchange="loadLogs()">
         <option value="">All sources</option>
         <option value="plugin">Plugin</option>
         <option value="agent">Agent</option>
@@ -2054,10 +1927,9 @@
         <option value="crawler">Crawler</option>
         <option value="system">System</option>
       </select>
-      <input id="log-filter-text" placeholder="Filter..." oninput="loadLogs()"
-             style="background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:3px 8px;border-radius:3px;font-size:var(--fs-sm);width:160px">
+      <input id="log-filter-text" placeholder="Filter..." oninput="loadLogs()" style="width:160px">
       <label style="display:flex;align-items:center;gap:4px;font-size:var(--fs-sm);color:var(--txt2);margin-left:auto;cursor:pointer">
-        <input type="checkbox" id="log-autoreload" onchange="toggleLogAuto(this)" style="accent-color:var(--acc)"> Auto
+        <input type="checkbox" id="log-autoreload" onchange="toggleLogAuto(this)"> Auto
       </label>
       <button class="tbtn" onclick="loadLogs()">Refresh</button>
       <button class="tbtn" onclick="clearLogs()">Clear</button>
@@ -2155,9 +2027,7 @@
           <span id="dec-in-len" style="font-weight:400;color:var(--txt2);text-transform:none;letter-spacing:0"></span>
         </div>
         <textarea id="dec-input" oninput="decoderRun()"
-          placeholder="Paste text to encode/decode..."
-          style="flex:1;width:100%;background:var(--bg);border:none;color:var(--txt);box-sizing:border-box;
-                 padding:10px 14px;font-size:var(--fs-sm);font-family:inherit;resize:none;line-height:1.5"></textarea>
+          placeholder="Paste text to encode/decode..." style="flex:1;width:100%;border:none;resize:none;line-height:1.5"></textarea>
       </div>
       <div style="width:190px;min-width:160px;flex-shrink:0;display:flex;flex-direction:column;
                   overflow-y:auto;border-right:1px solid var(--bdr);padding:8px 0">
@@ -2186,29 +2056,21 @@
           <div style="font-size:var(--fs-xs);font-weight:600;color:var(--acc2);text-transform:uppercase;
                       letter-spacing:.5px;margin-bottom:8px">JWT Token</div>
           <textarea id="jwt-input" oninput="jwtDecode()"
-            placeholder="Paste a JWT (eyJ...) to decode its header and payload"
-            style="width:100%;box-sizing:border-box;height:90px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                   padding:8px;border-radius:3px;font-size:var(--fs-xs);font-family:inherit;resize:vertical;line-height:1.4"></textarea>
+            placeholder="Paste a JWT (eyJ...) to decode its header and payload" style="width:100%;height:90px;resize:vertical;line-height:1.4"></textarea>
           <div id="jwt-decode-msg" style="font-size:var(--fs-xs);color:var(--txt2);margin:6px 0"></div>
 
           <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:8px;margin-bottom:4px">Header (JSON)</div>
-          <textarea id="jwt-header"
-            style="width:100%;box-sizing:border-box;height:90px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                   padding:8px;border-radius:3px;font-size:var(--fs-xs);font-family:inherit;resize:vertical;line-height:1.4"></textarea>
+          <textarea id="jwt-header" style="width:100%;height:90px;resize:vertical;line-height:1.4"></textarea>
 
           <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:8px;margin-bottom:4px">Payload (JSON)</div>
-          <textarea id="jwt-payload"
-            style="width:100%;box-sizing:border-box;height:140px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                   padding:8px;border-radius:3px;font-size:var(--fs-xs);font-family:inherit;resize:vertical;line-height:1.4"></textarea>
+          <textarea id="jwt-payload" style="width:100%;height:140px;resize:vertical;line-height:1.4"></textarea>
         </div>
         <div style="flex:1;display:flex;flex-direction:column;overflow-y:auto;padding:12px 14px">
           <div style="font-size:var(--fs-xs);font-weight:600;color:var(--acc2);text-transform:uppercase;
                       letter-spacing:.5px;margin-bottom:8px">Re-sign</div>
 
           <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">Signing mode</div>
-          <select id="jwt-mode" onchange="jwtToggleSecret()"
-            style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                   padding:4px 8px;border-radius:3px;font-size:var(--fs-sm);font-family:inherit;margin-bottom:8px">
+          <select id="jwt-mode" onchange="jwtToggleSecret()" style="width:100%;margin-bottom:8px">
             <option value="hs256">HS256 (HMAC secret)</option>
             <option value="hs384">HS384 (HMAC secret)</option>
             <option value="hs512">HS512 (HMAC secret)</option>
@@ -2217,9 +2079,7 @@
 
           <div id="jwt-secret-row">
             <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">HMAC secret</div>
-            <input id="jwt-secret" placeholder="secret"
-              style="width:100%;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                     padding:4px 8px;border-radius:3px;font-size:var(--fs-sm);font-family:inherit;margin-bottom:8px">
+            <input id="jwt-secret" placeholder="secret" style="width:100%;margin-bottom:8px">
           </div>
 
           <div style="display:flex;gap:6px;margin:4px 0 10px">
@@ -2271,20 +2131,17 @@
         <summary style="cursor:pointer;padding:8px 18px;font-size:var(--fs-sm);font-weight:600;color:var(--acc2)">Autonomous run</summary>
         <div style="padding:4px 18px 12px;display:flex;flex-direction:column;gap:8px">
           <textarea id="cp-auto-objective" rows="2"
-            placeholder="Objective (e.g. 'find broken access control on the GraphQL API')"
-            style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:7px 9px;border-radius:4px;font-size:var(--fs-base);font-family:inherit;resize:vertical"></textarea>
+            placeholder="Objective (e.g. 'find broken access control on the GraphQL API')" style="resize:vertical"></textarea>
           <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:var(--fs-xs);color:var(--txt2)">
-            <label>Hosts <input id="cp-auto-hosts" placeholder="host1, host2"
-              style="width:170px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 6px;border-radius:3px;font-size:var(--fs-sm)"></label>
-            <label>Login <select id="cp-auto-profile"
-              style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 6px;border-radius:3px;font-size:var(--fs-sm)"><option value="">none</option></select></label>
+            <label>Hosts <input id="cp-auto-hosts" placeholder="host1, host2" style="width:170px"></label>
+            <label>Login <select id="cp-auto-profile"><option value="">none</option></select></label>
           </div>
           <details style="font-size:var(--fs-xs);color:var(--txt2)">
             <summary style="cursor:pointer">Budget &amp; limits</summary>
             <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px;align-items:center">
-              <label>Tool calls <input id="cp-auto-tools" type="number" min="1" value="150" style="width:64px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 5px;border-radius:3px"></label>
-              <label>Minutes <input id="cp-auto-mins" type="number" min="1" value="30" style="width:56px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 5px;border-radius:3px"></label>
-              <label>Stuck turns <input id="cp-auto-stuck" type="number" min="1" value="3" style="width:48px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 5px;border-radius:3px"></label>
+              <label>Tool calls <input id="cp-auto-tools" type="number" min="1" value="150" style="width:64px"></label>
+              <label>Minutes <input id="cp-auto-mins" type="number" min="1" value="30" style="width:56px"></label>
+              <label>Stuck turns <input id="cp-auto-stuck" type="number" min="1" value="3" style="width:48px"></label>
               <label><input id="cp-auto-escalate" type="checkbox"> Ask before out-of-scope</label>
               <label title="For targets with strict/single-concurrent sessions (e.g. ASP.NET). Skips ambient auto-scan and caps crawl volume so the shared login cookie isn't invalidated."><input id="cp-auto-session-safe" type="checkbox"> Session-safe (strict sessions)</label>
               <label title="For production targets. Sends only GET/HEAD/OPTIONS, disables probe/attack tools, keeps the crawler off action buttons, and pauses AI auto-scan for the run. Maps and observes without changing anything."><input id="cp-auto-read-only" type="checkbox"> Read-only (production safe)</label>
@@ -2316,9 +2173,7 @@
       <!-- Composer -->
       <div style="border-top:1px solid var(--bdr);padding:10px 14px;display:flex;gap:8px;align-items:flex-end">
         <textarea id="cp-input" rows="2" placeholder="Message the copilot (e.g. 'try to reproduce the SQLi on the login form')..."
-          onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();cpSend();}"
-          style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                 padding:8px 10px;border-radius:4px;font-size:var(--fs-base);font-family:inherit;resize:vertical;max-height:160px"></textarea>
+          onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();cpSend();}" style="flex:1;resize:vertical;max-height:160px"></textarea>
         <button class="tbtn pri" id="cp-send-btn" onclick="cpSend()" style="padding:8px 16px">Send</button>
       </div>
       <div id="cp-send-msg" style="font-size:var(--fs-xs);color:var(--txt2);padding:0 14px 8px"></div>

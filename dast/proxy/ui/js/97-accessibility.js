@@ -104,9 +104,7 @@
   });
 
   document.addEventListener('DOMContentLoaded', function () {
-    // Main tabs, then every sub-tab and detail-tab bar present in the markup.
-    const mainbar = document.getElementById('tabbar');
-    if (mainbar) enhanceTablist(mainbar, '.mtab');
+    // View tabs, then every detail-tab bar present in the markup.
     document.querySelectorAll('.subtab-bar').forEach(function (bar) { enhanceTablist(bar, '.stab'); });
     document.querySelectorAll('.dtab-bar').forEach(function (bar) { enhanceTablist(bar, '.dtab'); });
 

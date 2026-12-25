@@ -118,7 +118,7 @@ async function loadAiStatus() {
     const dot = document.getElementById('ai-dot');
     const lbl = document.getElementById('ai-lbl');
     if (s.ai_enabled) {
-      dot.style.background = 'var(--green)';
+      dot.className = 'status-dot ok';
       const model = s.ai_model_label || _modelLabel(s.ai_model);
       // Show tiered model info if non-default tiers are active
       let tierSuffix = '';
@@ -134,25 +134,16 @@ async function loadAiStatus() {
         }
       } catch(_) {}
       const text = `${model}${tierSuffix}${s.aws_identity ? ' · ' + s.aws_identity : ''}`;
-      lbl.textContent = 'AI: ';
-      if (s.ai_local) {
-        // Make a local model server unmistakable in the top bar (built from DOM
-        // nodes, never innerHTML, so a model name cannot inject markup).
-        const pill = document.createElement('span');
-        pill.textContent = 'LOCAL';
-        pill.style.cssText = 'background:var(--warn-bg);color:var(--warn-fg);font-weight:700;font-size:var(--fs-xs);'
-          + 'letter-spacing:.5px;padding:1px 5px;border-radius:3px;margin-right:5px;vertical-align:1px';
-        lbl.appendChild(pill);
-      }
-      lbl.appendChild(document.createTextNode(text));
-      lbl.style.color  = 'var(--txt)';
+      lbl.textContent = text;
+      // A local model is slower and less accurate, so the top bar always says so.
+      updateConnection({ ai: true, aiText: model, local: !!s.ai_local });
       lbl.title = `${s.ai_local ? 'Local model server (slower, less accurate than Claude)\n' : ''}`
         + `Model: ${s.ai_model}\nAttack types: ${(s.attack_types||[]).join(', ')}`;
     } else {
-      dot.style.background = 'var(--red)';
-      lbl.textContent = 'AI: not connected';
-      lbl.style.color  = 'var(--red)';
-      lbl.title = s.ai_error || 'AWS credentials not found';
+      dot.className = 'status-dot bad';
+      lbl.textContent = s.ai_error || 'AWS credentials not found';
+      lbl.title = '';
+      updateConnection({ ai: false });
     }
 
     // Check if scan queue is paused due to credential expiry
@@ -162,7 +153,7 @@ async function loadAiStatus() {
       _setAiOfflineBanner(!da.available && da.scan_queue_paused);
     } catch(e) { /* ignore */ }
   } catch (e) {
-    document.getElementById('ai-lbl').textContent = 'AI: unknown';
+    document.getElementById('ai-lbl').textContent = 'unknown';
     setTimeout(loadAiStatus, 3000);
   }
 }
@@ -179,22 +170,13 @@ async function loadMcpStatus() {
   if (!dot || !lbl) return;
   try {
     const s = await fetch('/api/mcp/status').then(r => r.json());
-    if (s.connected) {
-      dot.style.background = 'var(--green)';
-      lbl.textContent = 'MCP: connected';
-      lbl.style.color = 'var(--txt)';
-      lbl.title = 'MCP server (dast-ai mcp) connected · last seen '
-                + Math.round(s.last_seen_seconds_ago || 0) + 's ago';
-    } else {
-      dot.style.background = 'var(--txt3)';
-      lbl.textContent = 'MCP: off';
-      lbl.style.color = 'var(--txt2)';
-      lbl.title = 'No MCP server connected. Start one with: uv run dast-ai mcp';
-    }
+    dot.className = 'status-dot' + (s.connected ? ' ok' : '');
+    lbl.textContent = s.connected
+      ? `connected, last seen ${Math.round(s.last_seen_seconds_ago || 0)}s ago`
+      : 'off. Start it with: uv run dast-ai mcp';
   } catch (_) {
-    dot.style.background = 'var(--txt3)';
-    lbl.textContent = 'MCP: off';
-    lbl.style.color = 'var(--txt2)';
+    dot.className = 'status-dot';
+    lbl.textContent = 'unknown';
   }
 }
 

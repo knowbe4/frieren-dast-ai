@@ -620,8 +620,9 @@ function connect() {
   };
 }
 function dot(on) {
-  document.getElementById('ws-dot').className = on ? 'on' : '';
+  document.getElementById('ws-dot').className = 'status-dot ' + (on ? 'ok' : 'bad');
   document.getElementById('ws-lbl').textContent = on ? 'connected' : 'disconnected';
+  updateConnection({ live: !!on });
 }
 
 // Path shown in the history table: path + query string when one exists.

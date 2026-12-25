@@ -42,8 +42,7 @@
 
   function openProxySetup() {
     dismiss();
-    if (typeof switchMain === 'function') switchMain('settings');
-    if (typeof switchSettingsSub === 'function') switchSettingsSub('proxy');
+    navigate('settings', 'setup');
   }
 
   let _overlay = null;

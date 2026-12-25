@@ -7,13 +7,11 @@ let _interactionsSelectedCbIdx = null;  // keep the open raw callback across ref
 let _interactionsSessions = {};
 
 function _interactionsBadgeSet() {
-  const badge = document.getElementById('interactions-badge');
-  if (badge) badge.style.display = '';
+  document.getElementById('interactions-tab-badge').style.display = '';
 }
 
 function _interactionsBadgeClear() {
-  const badge = document.getElementById('interactions-badge');
-  if (badge) badge.style.display = 'none';
+  document.getElementById('interactions-tab-badge').style.display = 'none';
 }
 
 function _interactionsRelTime(ts) {
@@ -354,23 +352,13 @@ function _interactionsOnWsEvent(msg) {
 
   interactionsLoadSessions();
 
-  const isActive = document.getElementById('panel-extras').classList.contains('on')
-    && document.getElementById('st-extras-interactions').classList.contains('on');
-  if (!isActive) {
-    _interactionsBadgeSet();
-    const mtab = document.getElementById('mt-extras');
-    if (mtab) {
-      mtab.style.color = 'var(--red)';
-      setTimeout(() => { mtab.style.color = ''; }, 3000);
-    }
-  }
+  if (!isView('test', 'interactions')) _interactionsBadgeSet();
 
   showToast('Interaction received on ' + oob_url);
 }
 
 setInterval(() => {
-  if (document.getElementById('panel-extras').classList.contains('on')
-      && document.getElementById('st-extras-interactions').classList.contains('on')) {
+  if (isView('test', 'interactions')) {
     interactionsLoadSessions();
     if (_interactionsSelectedId) {
       fetch('/api/interactions/' + _interactionsSelectedId)

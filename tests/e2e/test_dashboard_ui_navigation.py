@@ -379,8 +379,8 @@ def test_crawl_host_shortcut_lands_on_browse_crawl_subtab(dashboard_url):
             page.evaluate("crawlHost('example.com')")
             page.wait_for_timeout(150)
 
-            top_active = page.evaluate("document.getElementById('mt-browse').classList.contains('on')")
-            sub_active = page.evaluate("document.getElementById('st-browse-crawl').classList.contains('on')")
+            top_active = page.evaluate("isView('discover')")
+            sub_active = page.evaluate("isView('discover', 'crawl')")
             crawl_url = page.evaluate("document.getElementById('crawl-url').value")
 
         browser.close()
@@ -408,7 +408,7 @@ def test_browse_and_login_button_inside_crawl_switches_to_manual_subtab(dashboar
             page.click("#browse-sub-crawl >> text=Browse & Login")
             page.wait_for_timeout(150)
 
-            sub_active = page.evaluate("document.getElementById('st-browse-manual').classList.contains('on')")
+            sub_active = page.evaluate("isView('discover', 'browse')")
 
         browser.close()
 

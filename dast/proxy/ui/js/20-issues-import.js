@@ -749,7 +749,7 @@ async function _pollImportJob(jobId, statusEl, btn) {
     statusEl.textContent = msg;
     statusEl.style.color = 'var(--ok-fg)';
 
-    if (document.getElementById('mt-findings')?.classList.contains('on')) renderAllIssues();
+    if (isView('findings', 'list')) renderAllIssues();
 
     // Parsing is done and the scan is now queued on the server — it runs in the
     // background whether or not this modal stays open. Auto-close and surface the

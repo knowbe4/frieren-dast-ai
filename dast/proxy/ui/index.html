@@ -11,78 +11,50 @@
 
 <!-- TOP BAR -->
 <div id="topbar">
-  <span class="logo">Frieren DAST-AI</span><span id="app-version" style="font-size:var(--fs-xs);color:var(--txt2);margin-left:5px;font-weight:400"></span>
-  <button class="tbtn" id="help-btn" title="Getting started" aria-label="Getting started"
-          style="margin-left:6px;padding:2px 8px;font-weight:700">?</button>
-  <!-- Mode switcher -->
-  <div style="display:flex;background:var(--bg3);border:1px solid var(--bdr);border-radius:20px;padding:2px;gap:2px;margin-left:6px">
+  <div class="mode-switch" role="group" aria-label="Scan mode">
     <button id="pill-manual" class="mode-pill on" onclick="setMode('manual')"
-            title="Manual mode — scan only when you click">manual</button>
+            title="Scan only what you pick">Manual</button>
     <button id="pill-ai" class="mode-pill" onclick="setMode('ai')"
-            title="AI mode — auto-scan every intercepted request in scope">ai</button>
+            title="Scan every request in scope as it arrives">AI</button>
   </div>
   <div class="sep"></div>
-  <div id="ws-dot"></div>
-  <span id="ws-lbl">connecting...</span>
-  <div class="sep"></div>
-  <div id="ai-dot" style="width:7px;height:7px;border-radius:50%;background:var(--txt3)"></div>
-  <span id="ai-lbl" style="font-size:var(--fs-sm);color:var(--txt2)">AI checking...</span>
-  <div class="sep"></div>
-  <div id="mcp-dot" style="width:7px;height:7px;border-radius:50%;background:var(--txt3)"></div>
-  <span id="mcp-lbl" style="font-size:var(--fs-sm);color:var(--txt2)" title="MCP server (dast-ai mcp) connection">MCP: off</span>
-  <!-- session bar -->
-  <span style="font-size:var(--fs-sm);color:var(--txt2)">Session:</span>
-  <input id="session-name" value="Untitled session"
-         style="background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);
-                padding:2px 6px;border-radius:3px;font-size:var(--fs-sm);width:160px;font-family:inherit"
-         title="Session name — shown in saved file">
-  <button class="tbtn" onclick="saveSessionAs()" title="Save session — choose where to save">Save</button>
-  <label id="autosave-lbl" title="Auto-save every 5 minutes (requires at least one manual save first)"
-         style="display:none;font-size:var(--fs-sm);color:var(--txt2);user-select:none;cursor:pointer">
-    <input type="checkbox" id="autosave-chk" onchange="toggleAutoSave(this.checked)"
-           style="margin-right:3px;cursor:pointer">Auto-save
-  </label>
-  <span id="autosave-ts" style="display:none;font-size:var(--fs-xs);color:var(--txt2)"></span>
-  <button class="tbtn" onclick="document.getElementById('session-file-input').click()" title="Open session file from disk">Open</button>
+  <label class="top-label" for="session-name">Session</label>
+  <input id="session-name" value="Untitled session" title="Session name, used in the saved file">
+  <button class="tbtn" data-menu="session-menu" aria-haspopup="true" aria-expanded="false" aria-label="Session menu">
+    File <span class="caret" aria-hidden="true"></span></button>
+  <span id="autosave-ts" class="top-label" style="display:none"></span>
   <div class="sp"></div>
-  <div class="sep"></div>
-  <button class="tbtn" id="btn-sel" disabled onclick="scanSelected()" title="Scan checked requests with AI">Scan selected</button>
-  <button class="tbtn pri" onclick="scanAll()" title="Queue all captured requests for AI scan">Scan all</button>
-  <div class="sep"></div>
-  <button class="tbtn del" onclick="clearSession()">Clear</button>
+  <button class="tbtn conn" data-menu="conn-menu" aria-haspopup="true" aria-expanded="false" title="Connection status">
+    <span id="conn-dot" class="status-dot"></span>
+    <span id="conn-local" class="local-pill" hidden>LOCAL</span>
+    <span id="conn-lbl">Connecting…</span></button>
+  <button class="tbtn pri" data-menu="scan-menu" aria-haspopup="true" aria-expanded="false">
+    Scan <span class="caret" aria-hidden="true"></span></button>
 </div>
 
-<!-- MAIN TAB BAR — grouped: Triage | Capture | Analyze | Tools.
-     Group icons are inline SVG (no emoji, themeable via currentColor). -->
-<div id="tabbar">
-  <div class="tab-group" title="Triage">
-    <span class="tab-group-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg></span>
-    <div class="mtab on"  id="mt-overview" onclick="switchMain('overview')">Dashboard</div>
-    <div class="mtab"     id="mt-findings" onclick="switchMain('findings')">Findings<span id="findings-tab-badge" class="findings-tab-badge" style="display:none">0</span></div>
-    <div class="mtab"     id="mt-copilot"  onclick="switchMain('copilot')">Copilot</div>
-  </div>
-  <div class="tab-group-sep"></div>
-  <div class="tab-group" title="Capture">
-    <span class="tab-group-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/></svg></span>
-    <div class="mtab"     id="mt-proxy"    onclick="switchMain('proxy')">Proxy</div>
-    <div class="mtab"     id="mt-browse"   onclick="switchMain('browse')">Discovery</div>
-    <div class="mtab"     id="mt-repeater" onclick="switchMain('repeater')">Repeater</div>
-    <div class="mtab"     id="mt-intruder" onclick="switchMain('intruder')">Intruder</div>
-  </div>
-  <div class="tab-group-sep"></div>
-  <div class="tab-group" title="Analyze">
-    <span class="tab-group-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg></span>
-    <div class="mtab"     id="mt-scan"     onclick="switchMain('scan')">Scan</div>
-    <div class="mtab"     id="mt-graphql"  onclick="switchMain('graphql')">GraphQL</div>
-    <div class="mtab"     id="mt-plugins"  onclick="switchMain('plugins')">Plugins</div>
-  </div>
-  <div class="tab-group-sep"></div>
-  <div class="tab-group" title="Tools">
-    <span class="tab-group-icon" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M10.5 2.5a3 3 0 00-4 4L2 11v3h3l4.5-4.5a3 3 0 004-4l-2 2-2-2z"/></svg></span>
-    <div class="mtab"     id="mt-logs"     onclick="switchMain('logs')">Logs</div>
-    <div class="mtab"     id="mt-settings" onclick="switchMain('settings')">Settings</div>
-    <div class="mtab"     id="mt-extras"   onclick="switchMain('extras')">Extras</div>
-  </div>
+<div class="top-menu" id="session-menu" role="group" aria-label="Session">
+  <button type="button" onclick="document.getElementById('session-file-input').click()">Open…</button>
+  <button type="button" onclick="saveSessionAs()">Save as…</button>
+  <label id="autosave-lbl" class="menu-check" data-keep-open style="display:none"
+         title="Every 5 minutes. Needs one manual save first.">
+    <input type="checkbox" id="autosave-chk" onchange="toggleAutoSave(this.checked)"> Auto-save</label>
+  <button type="button" class="menu-sep danger" onclick="clearSession()">Clear captured requests…</button>
+</div>
+<div class="top-menu" id="scan-menu" role="group" aria-label="Scan">
+  <button type="button" id="btn-sel" disabled onclick="scanSelected()">Requests checked in History</button>
+  <button type="button" onclick="scanAll()">All captured requests</button>
+  <button type="button" class="menu-sep" onclick="navigate('overview','scan')">Open the scan queue</button>
+</div>
+<div class="top-menu" id="conn-menu" role="group" aria-label="Connections" style="width:330px">
+  <div class="conn-row"><span id="ws-dot" class="status-dot"></span><span>Live updates</span><span id="ws-lbl">connecting…</span></div>
+  <div class="conn-row"><span id="ai-dot" class="status-dot"></span><span>AI</span><span id="ai-lbl">checking…</span></div>
+  <div class="conn-row"><span id="mcp-dot" class="status-dot"></span><span>MCP server</span><span id="mcp-lbl">off</span></div>
+  <button type="button" class="menu-sep" onclick="navigate('settings','ai')">AI settings</button>
+</div>
+<div class="top-menu" id="theme-menu" role="group" aria-label="Theme">
+  <button type="button" data-theme-choice="system" onclick="setTheme('system')">Same as system</button>
+  <button type="button" data-theme-choice="dark" onclick="setTheme('dark')">Dark</button>
+  <button type="button" data-theme-choice="light" onclick="setTheme('light')">Light</button>
 </div>
 
 <!-- Persistent copilot-paused banner. Hidden until the copilot broadcasts a
@@ -127,10 +99,28 @@
   </div>
 </div>
 
+<div id="shell">
+<nav id="sidebar" aria-label="Areas">
+  <div class="brand"><span class="brand-name">Frieren</span><span id="app-version"></span></div>
+  <div id="nav-list"></div>
+  <div class="nav-foot">
+    <button type="button" class="nav-item" data-menu="theme-menu" aria-haspopup="true" aria-expanded="false" title="Theme">
+      <svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 000-11z" fill="currentColor"/></svg>
+      <span class="nav-label">Theme</span></button>
+    <button type="button" class="nav-item" id="help-btn" title="Getting started">
+      <svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.2 6.3a1.9 1.9 0 113 1.5c-.7.5-1.2.8-1.2 1.7M8 11.4v.1"/></svg>
+      <span class="nav-label">Getting started</span></button>
+    <button type="button" class="nav-item" id="nav-toggle" onclick="toggleSidebar()" aria-label="Collapse or expand the sidebar">
+      <svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3h11v10h-11zM6 3v10M10.8 6.3L9 8l1.8 1.7"/></svg>
+      <span class="nav-label">Collapse</span></button>
+  </div>
+</nav>
+<div id="main">
+<div id="viewbars"></div>
 <div id="workspace">
 
   <!-- ══ OVERVIEW / DASHBOARD PANEL ══ -->
-  <div class="tpanel on" id="panel-overview">
+  <div class="tpanel" id="panel-overview">
     <div class="settings-body" style="max-width:none;padding:20px 28px;overflow-y:auto">
 
       <!-- top stat cards -->
@@ -169,20 +159,13 @@
 
   <!-- ══ PROXY PANEL ══ -->
   <div class="tpanel" id="panel-proxy">
-    <div class="subtab-bar">
-      <div class="stab on" id="st-history"   onclick="switchProxySub('history')">HTTP history</div>
-      <div class="stab"    id="st-intercept" onclick="switchProxySub('intercept')">
-        Intercept<span id="intercept-badge"></span>
-      </div>
-      <div class="stab"    id="st-sitemap"   onclick="switchProxySub('sitemap')">Site map</div>
-      <div class="stab"    id="st-websockets" onclick="switchProxySub('websockets')">WebSockets</div>
-      <div class="sp"></div>
+    <div id="traffic-actions">
       <button id="intercept-toggle-btn" class="intercept-btn" onclick="interceptToggle()"
               title="Pause matching requests for manual review">Intercept</button>
     </div>
 
     <!-- HTTP history: three columns -->
-    <div id="proxy-history" style="display:flex;flex:1;overflow:hidden;">
+    <div id="proxy-history" class="vpane">
 
       <!-- col 1: hosts -->
       <div class="hosts-col" id="proxy-hosts-col">
@@ -265,7 +248,7 @@
     </div>
 
     <!-- Intercept panel -->
-    <div id="proxy-intercept" style="display:none;flex:1;flex-direction:column;overflow:hidden">
+    <div id="proxy-intercept" class="vpane" style="flex-direction:column">
       <!-- Top: queue list -->
       <div style="display:flex;flex-direction:column;flex:0 0 200px;border-bottom:3px solid var(--bdr);overflow:hidden">
         <div style="display:flex;align-items:center;gap:8px;padding:5px 10px;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0">
@@ -315,7 +298,7 @@
     </div>
 
     <!-- Site map (formerly Target tab) -->
-    <div id="proxy-sitemap" style="display:none;flex:1;overflow:hidden;">
+    <div id="proxy-sitemap" class="vpane">
 
       <!-- host tree -->
       <div class="hosts-col" id="target-hosts-col">
@@ -354,7 +337,7 @@
     </div>
 
     <!-- WebSockets: captured WS connections (relayed by the proxy) + replay/tamper -->
-    <div id="proxy-websockets" style="display:none;flex:1;overflow:hidden;">
+    <div id="proxy-websockets" class="vpane">
       <div class="hosts-col" id="ws-conn-col" style="width:280px">
         <div class="hosts-hdr" style="display:flex;align-items:center;gap:6px">
           <span style="flex:1">Connections</span>
@@ -419,8 +402,6 @@
         <span id="issues-entry-chip" class="issues-entry-chip" style="display:none"></span>
         <span id="issues-match-count" style="font-size:var(--fs-xs);color:var(--txt2);flex-shrink:0"></span>
         <span style="flex:1"></span>
-        <button class="tbtn" onclick="window.open('/api/report/pentest.md','_blank')" title="Deliverable pentest report: executive summary, PoC curl per finding, POE proof levels, retest verdicts (5-B-5)">Pentest report</button>
-        <button class="tbtn" onclick="window.open('/api/export/sarif','_blank')" title="Download findings as SARIF 2.1.0 (GitHub/GitLab Security tab)">Download SARIF</button>
         <button class="tbtn" onclick="openImportFindingsModal()" title="Import findings from external reports (JSON, Markdown, any format)">Import Findings</button>
       </div>
       <div class="issues-wrap" id="issues-wrap">
@@ -432,6 +413,48 @@
         <span id="issues-page-lbl" style="color:var(--txt2)"></span>
         <button class="tbtn" onclick="issuesPage(1)">Next ›</button>
       </div>
+  </div>
+
+  <!-- Reports: everything that leaves Frieren as a document -->
+  <div class="tpanel" id="panel-reports">
+    <div class="settings-body" style="max-width:none">
+      <h2>Reports</h2>
+      <div class="report-grid">
+        <div class="card report-card">
+          <h4>Pentest report</h4>
+          <p>Executive summary, a cURL proof for each finding, proof level and retest result. Markdown.</p>
+          <button class="tbtn pri" onclick="window.open('/api/report/pentest.md','_blank')">Open report</button>
+        </div>
+        <div class="card report-card">
+          <h4>SARIF 2.1.0</h4>
+          <p>Findings for the security tab of GitHub or GitLab, and other tools that read SARIF.</p>
+          <button class="tbtn" onclick="window.open('/api/export/sarif','_blank')">Download SARIF</button>
+        </div>
+      </div>
+    <section id="extras-sub-fedramp">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+        <h2 style="margin:0">FedRAMP penetration test checklist</h2>
+        <span id="fedramp-progress" style="font-size:var(--fs-sm);color:var(--txt2)"></span>
+        <div style="margin-left:auto;display:flex;gap:8px">
+          <button class="tbtn pri" onclick="fedrampRun()">Run Assessment</button>
+          <button class="tbtn" onclick="fedrampExport()">Export Report</button>
+          <button class="tbtn del" onclick="fedrampReset()">Reset</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;padding:10px 12px;background:var(--bg2);border:1px solid var(--bdr);border-radius:4px">
+        <label style="font-size:var(--fs-sm);color:var(--txt2);white-space:nowrap">Target hosts:</label>
+        <input id="fedramp-targets" type="text" placeholder="e.g. app.example.com, api.example.com"
+               style="flex:1;font-size:var(--fs-sm);background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit">
+        <span style="font-size:var(--fs-xs);color:var(--txt3)">Comma-separated. Leave blank to use all in-scope hosts.</span>
+      </div>
+      <p style="font-size:var(--fs-sm);color:var(--txt2);margin-bottom:16px;max-width:800px">
+        Checklist based on FedRAMP Penetration Test Guidance v4.0. Items marked <strong style="color:var(--green)">auto</strong>
+        are tested by Frieren DAST-AI agents. Items marked <strong style="color:var(--yellow)">manual</strong> require external testing
+        and manual sign-off. Click any item to expand details and add evidence notes.
+      </p>
+      <div id="fedramp-checklist"></div>
+      </section>
+    </div>
   </div>
 
   <!-- ══ IMPORT FINDINGS MODAL ══ -->
@@ -516,13 +539,7 @@
 
   <!-- ══ BROWSE PANEL ══ -->
   <div class="tpanel" id="panel-browse" style="flex-direction:column">
-    <div class="subtab-bar">
-      <div class="stab on" id="st-browse-manual"    onclick="switchBrowseSub('manual')">Manual Browse</div>
-      <div class="stab"    id="st-browse-crawl"     onclick="switchBrowseSub('crawl')">Crawl</div>
-      <div class="stab"    id="st-browse-discovery" onclick="switchBrowseSub('discovery')">Content Discovery</div>
-      <div class="stab"    id="st-browse-logins"    onclick="switchBrowseSub('logins')">Logins</div>
-    </div>
-    <div id="browse-sub-manual" style="flex:1;overflow-y:auto;display:block">
+    <div id="browse-sub-manual" class="vpane">
     <div class="settings-body">
       <h2>Manual Browse</h2>
       <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:16px">
@@ -671,7 +688,7 @@
     </div><!-- /browse-sub-manual -->
 
     <!-- ── Crawl (formerly its own top-level tab) ── -->
-    <div id="browse-sub-crawl" style="flex:1;overflow-y:auto;display:none">
+    <div id="browse-sub-crawl" class="vpane">
     <div class="settings-body">
       <h2>SPA Crawler</h2>
       <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:8px">
@@ -722,7 +739,7 @@
     </div>
     </div><!-- /browse-sub-crawl -->
 
-    <div id="browse-sub-discovery" style="flex:1;overflow-y:auto;display:none">
+    <div id="browse-sub-discovery" class="vpane">
     <div class="settings-body">
       <h2>Content Discovery</h2>
       <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:8px">
@@ -775,7 +792,7 @@
     </div>
     </div><!-- /browse-sub-discovery -->
 
-    <div id="browse-sub-logins" style="flex:1;overflow-y:auto;display:none">
+    <div id="browse-sub-logins" class="vpane">
     <div class="settings-body">
       <h2>Login Profiles</h2>
       <p style="color:var(--txt2);font-size:var(--fs-sm);margin-bottom:16px">
@@ -893,23 +910,119 @@
       </div>
     </div>
     </div><!-- /browse-sub-logins -->
+    <div id="extras-sub-code" class="vpane">
+    <div style="display:flex;flex:1;min-width:0;height:100%;overflow:hidden">
+
+      <!-- Left: input + job list -->
+      <div data-rz="extras-code" style="width:340px;min-width:240px;border-right:1px solid var(--bdr);display:flex;flex-direction:column;flex-shrink:0">
+        <div style="padding:12px 12px 10px;border-bottom:1px solid var(--bdr)">
+          <div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);letter-spacing:.5px;margin-bottom:8px">REGISTER SOURCE CODE</div>
+          <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">The DAST scanner uses this code to find hidden params, protections, and vuln patterns.</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0 4px">
+            <div style="font-size:var(--fs-xs);color:var(--txt2)">Repositories</div>
+            <button class="tbtn" onclick="codeAddSource()" style="font-size:var(--fs-xs);padding:1px 7px">+ Add</button>
+          </div>
+          <div id="code-sources-list" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div>
+          <input id="code-token-input" type="password" placeholder="GitLab token (private repos only)"
+            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs);margin-bottom:6px">
+          <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">
+            Target URLs
+            <span style="color:var(--txt3);font-size:var(--fs-xs)"> — where to probe hypotheses. Add one per service when using multiple repos.</span>
+          </div>
+          <div style="display:flex;gap:4px;margin-bottom:4px">
+            <input id="code-target-url" type="text" placeholder="https://app.example.com (primary)"
+              style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
+            <button class="tbtn" onclick="codeAddExtraUrl()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Add another target URL for multi-service repos">+ Add</button>
+            <button class="tbtn" onclick="codeSetTarget()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Save target URLs to this analysis">Set</button>
+          </div>
+          <div id="code-extra-urls" style="display:flex;flex-direction:column;gap:3px;margin-bottom:6px"></div>
+          <div style="display:flex;gap:6px">
+            <button class="tbtn pri" onclick="codeStartAnalysis()" id="code-load-btn" style="flex:1">Load &amp; Scan</button>
+            <button class="tbtn" onclick="codeEnrich()" id="code-enrich-btn" style="flex:1" title="Run AI endpoint extraction and hypothesis generation (uses LLM credits)">AI Enrich</button>
+          </div>
+          <div id="code-status-msg" style="font-size:var(--fs-xs);color:var(--txt2);margin-top:6px;min-height:14px"></div>
+        </div>
+
+        <!-- Search -->
+        <div style="padding:8px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0">
+          <input id="code-search-input" type="text" placeholder="Search files by path or keyword..."
+            oninput="codeSearch(this.value)"
+            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
+          <div id="code-search-results" style="margin-top:4px;max-height:160px;overflow-y:auto"></div>
+        </div>
+
+        <div style="flex:1;overflow-y:auto">
+          <div style="padding:6px 12px 3px;font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.5px">History</div>
+          <div id="code-job-list" style="padding:0 0 6px"></div>
+        </div>
+      </div>
+
+      <!-- Right: results -->
+      <div style="flex:1;display:flex;flex-direction:column;overflow:hidden">
+
+        <!-- Tabs: Patterns / Endpoints / Hypotheses -->
+        <div style="display:flex;border-bottom:1px solid var(--bdr);background:var(--bg2);flex-shrink:0;align-items:center">
+          <div class="code-rtab on" id="code-rt-patterns" onclick="codeSelectTab('patterns')">Patterns</div>
+          <div class="code-rtab" id="code-rt-endpoints" onclick="codeSelectTab('endpoints')">Endpoints</div>
+          <div class="code-rtab" id="code-rt-hypotheses" onclick="codeSelectTab('hypotheses')">Hypotheses</div>
+          <div id="code-stats" style="margin-left:auto;padding:6px 14px;font-size:var(--fs-xs);color:var(--txt2)"></div>
+        </div>
+
+        <!-- Patterns table (shown first — available after Phase 1) -->
+        <div id="code-pane-patterns" style="flex:1;overflow:auto;display:block">
+          <div id="code-patterns-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Register a repository and click "Load &amp; Scan" to detect insecure code patterns.</div>
+          <table id="code-patterns-table" style="display:none;width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
+            <thead>
+              <tr style="background:var(--bg2);position:sticky;top:0">
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:70px">Severity</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Title</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">File</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:50px">Line</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Code</th>
+              </tr>
+            </thead>
+            <tbody id="code-patterns-body"></tbody>
+          </table>
+        </div>
+
+        <!-- Endpoints table (available after AI Enrich) -->
+        <div id="code-pane-endpoints" style="flex:1;overflow:auto;display:none">
+          <div id="code-endpoints-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Run "AI Enrich" after loading to extract HTTP endpoints from source code.</div>
+          <table id="code-endpoints-table" style="display:none;width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
+            <thead>
+              <tr style="background:var(--bg2);position:sticky;top:0">
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:60px">Method</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Path</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Controller</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Params</th>
+                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:80px">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="code-endpoints-body"></tbody>
+          </table>
+        </div>
+
+        <!-- Hypotheses list (available after AI Enrich) -->
+        <div id="code-pane-hypotheses" style="flex:1;overflow:auto;display:none;flex-direction:column">
+          <div id="code-hypotheses-toolbar" style="display:none;padding:6px 8px;border-bottom:1px solid var(--bdr);background:var(--bg2);flex-shrink:0;gap:6px;align-items:center">
+            <button class="tbtn" onclick="codeValidateAllHypotheses()" style="font-size:var(--fs-xs);padding:3px 10px">Validate All</button>
+            <span id="code-hyp-count" style="font-size:var(--fs-xs);color:var(--txt2)"></span>
+          </div>
+          <div id="code-hypotheses-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Run "AI Enrich" after loading to generate vulnerability hypotheses.</div>
+          <div id="code-hypotheses-body" style="padding:8px;overflow:auto;flex:1"></div>
+        </div>
+
+      </div>
+    </div>
+    </div>
   </div><!-- /panel-browse -->
 
   <!-- ══ PLUGINS PANEL ══ -->
   <!-- ══ AI PANEL ══ -->
   <div class="tpanel" id="panel-settings" style="flex-direction:column;overflow:hidden">
 
-    <!-- Settings sub-tabs: AI & Models (provider/model/scan-engine) and Scope &
-         Rules (scope/bypass/match-replace/presets/setup). Relocated here from the
-         old AI top-level tab and the Proxy sub-tab; all ids/handlers are
-         unchanged, so every existing save/load keeps working. -->
-    <div class="subtab-bar">
-      <div class="stab on" id="st-set-ai"    onclick="switchSettingsSub('ai')">AI &amp; Models</div>
-      <div class="stab"    id="st-set-proxy" onclick="switchSettingsSub('proxy')">Scope &amp; Rules</div>
-    </div>
-
     <!-- ── AI Settings ── -->
-    <div id="ai-sub-settings" style="flex:1;overflow-y:auto">
+    <div id="ai-sub-settings" class="vpane">
     <div class="settings-body" style="max-width:860px">
 
       <h2>AI Settings</h2>
@@ -1327,9 +1440,9 @@
     </div><!-- end ai-sub-settings -->
 
     <!-- Proxy Settings -->
-    <div id="proxy-settings" style="display:none;flex:1;overflow:hidden;">
+    <div id="proxy-settings" class="vpane">
       <div class="settings-body">
-        <h2>Proxy Settings</h2>
+        <h2>Scope &amp; rules</h2>
 
         <!-- Settings save/load bar -->
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--bdr)">
@@ -1351,7 +1464,6 @@
           <button class="settings-nav-link" onclick="settingsJump('sec-window')">Testing hours</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-bypass')">Bypass &amp; Extensions</button>
           <button class="settings-nav-link" onclick="settingsJump('sec-matchreplace')">Match &amp; Replace<span id="mr-active-badge" class="settings-nav-badge" style="display:none">0</span></button>
-          <button class="settings-nav-link" onclick="settingsJump('sec-setup')">Setup</button>
         </div>
 
         <!-- Include in scope -->
@@ -1561,7 +1673,13 @@
         <hr style="border:none;border-top:1px solid var(--bdr);margin:20px 0">
 
         <!-- ── Setup (formerly its own top-level tab) ── -->
-        <h2 id="sec-setup" style="scroll-margin-top:8px">Setup</h2>
+      </div>
+    </div>
+
+    <!-- Proxy setup: address, certificate and per-system instructions -->
+    <div id="settings-sub-setup" class="vpane">
+      <div class="settings-body">
+        <h2>Proxy setup</h2>
 
         <h3>1. Configure browser proxy</h3>
         <p style="color:var(--txt2);font-size:var(--fs-sm);margin:0 0 8px">
@@ -1736,9 +1854,9 @@
 
   <!-- ══ GRAPHQL PANEL ══ -->
   <div class="tpanel" id="panel-graphql" style="flex-direction:column;overflow:hidden">
-    <div class="subtab-bar">
-      <div class="stab on" id="st-graphql-explorer" onclick="switchGraphqlSub('explorer')">Schema Explorer</div>
-      <div class="stab"    id="st-graphql-fuzzer"   onclick="switchGraphqlSub('fuzzer')">Fuzzer</div>
+    <div class="segmented" role="group" aria-label="GraphQL mode">
+      <button type="button" class="on" id="st-graphql-explorer" onclick="switchGraphqlSub('explorer')">Schema explorer</button>
+      <button type="button" id="st-graphql-fuzzer" onclick="switchGraphqlSub('fuzzer')">Fuzzer</button>
     </div>
 
     <!-- Schema Explorer + Query Builder (fused: one operation list, one editor) -->
@@ -2049,146 +2167,9 @@
     </div>
   </div>
 
-  <!-- ══ EXTRAS PANEL (Code / FedRAMP / Interactions) ══ -->
+  <!-- ══ DECODER AND INTERACTIONS ══ -->
   <div class="tpanel" id="panel-extras" style="flex-direction:column;overflow:hidden">
-    <div class="subtab-bar">
-      <div class="stab on" id="st-extras-code"          onclick="switchExtrasSub('code')">Code</div>
-      <div class="stab"    id="st-extras-fedramp"       onclick="switchExtrasSub('fedramp')">FedRAMP</div>
-      <div class="stab"    id="st-extras-interactions"  onclick="switchExtrasSub('interactions')">Interactions</div>
-      <div class="stab"    id="st-extras-decoder"        onclick="switchExtrasSub('decoder')">Decoder</div>
-      <div class="stab"    id="st-extras-jwt"            onclick="switchExtrasSub('jwt')">JWT</div>
-    </div>
-    <div id="extras-sub-code" style="flex:1;overflow:hidden;display:flex">
-    <div style="display:flex;gap:0;height:100%;overflow:hidden">
-
-      <!-- Left: input + job list -->
-      <div data-rz="extras-code" style="width:340px;min-width:240px;border-right:1px solid var(--bdr);display:flex;flex-direction:column;flex-shrink:0">
-        <div style="padding:12px 12px 10px;border-bottom:1px solid var(--bdr)">
-          <div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);letter-spacing:.5px;margin-bottom:8px">REGISTER SOURCE CODE</div>
-          <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">The DAST scanner uses this code to find hidden params, protections, and vuln patterns.</div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0 4px">
-            <div style="font-size:var(--fs-xs);color:var(--txt2)">Repositories</div>
-            <button class="tbtn" onclick="codeAddSource()" style="font-size:var(--fs-xs);padding:1px 7px">+ Add</button>
-          </div>
-          <div id="code-sources-list" style="display:flex;flex-direction:column;gap:4px;margin-bottom:6px"></div>
-          <input id="code-token-input" type="password" placeholder="GitLab token (private repos only)"
-            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs);margin-bottom:6px">
-          <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:3px">
-            Target URLs
-            <span style="color:var(--txt3);font-size:var(--fs-xs)"> — where to probe hypotheses. Add one per service when using multiple repos.</span>
-          </div>
-          <div style="display:flex;gap:4px;margin-bottom:4px">
-            <input id="code-target-url" type="text" placeholder="https://app.example.com (primary)"
-              style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
-            <button class="tbtn" onclick="codeAddExtraUrl()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Add another target URL for multi-service repos">+ Add</button>
-            <button class="tbtn" onclick="codeSetTarget()" style="font-size:var(--fs-xs);padding:2px 7px;flex-shrink:0" title="Save target URLs to this analysis">Set</button>
-          </div>
-          <div id="code-extra-urls" style="display:flex;flex-direction:column;gap:3px;margin-bottom:6px"></div>
-          <div style="display:flex;gap:6px">
-            <button class="tbtn pri" onclick="codeStartAnalysis()" id="code-load-btn" style="flex:1">Load &amp; Scan</button>
-            <button class="tbtn" onclick="codeEnrich()" id="code-enrich-btn" style="flex:1" title="Run AI endpoint extraction and hypothesis generation (uses LLM credits)">AI Enrich</button>
-          </div>
-          <div id="code-status-msg" style="font-size:var(--fs-xs);color:var(--txt2);margin-top:6px;min-height:14px"></div>
-        </div>
-
-        <!-- Search -->
-        <div style="padding:8px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0">
-          <input id="code-search-input" type="text" placeholder="Search files by path or keyword..."
-            oninput="codeSearch(this.value)"
-            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)">
-          <div id="code-search-results" style="margin-top:4px;max-height:160px;overflow-y:auto"></div>
-        </div>
-
-        <div style="flex:1;overflow-y:auto">
-          <div style="padding:6px 12px 3px;font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.5px">History</div>
-          <div id="code-job-list" style="padding:0 0 6px"></div>
-        </div>
-      </div>
-
-      <!-- Right: results -->
-      <div style="flex:1;display:flex;flex-direction:column;overflow:hidden">
-
-        <!-- Tabs: Patterns / Endpoints / Hypotheses -->
-        <div style="display:flex;border-bottom:1px solid var(--bdr);background:var(--bg2);flex-shrink:0;align-items:center">
-          <div class="code-rtab on" id="code-rt-patterns" onclick="codeSelectTab('patterns')">Patterns</div>
-          <div class="code-rtab" id="code-rt-endpoints" onclick="codeSelectTab('endpoints')">Endpoints</div>
-          <div class="code-rtab" id="code-rt-hypotheses" onclick="codeSelectTab('hypotheses')">Hypotheses</div>
-          <div id="code-stats" style="margin-left:auto;padding:6px 14px;font-size:var(--fs-xs);color:var(--txt2)"></div>
-        </div>
-
-        <!-- Patterns table (shown first — available after Phase 1) -->
-        <div id="code-pane-patterns" style="flex:1;overflow:auto;display:block">
-          <div id="code-patterns-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Register a repository and click "Load &amp; Scan" to detect insecure code patterns.</div>
-          <table id="code-patterns-table" style="display:none;width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
-            <thead>
-              <tr style="background:var(--bg2);position:sticky;top:0">
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:70px">Severity</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Title</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">File</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:50px">Line</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Code</th>
-              </tr>
-            </thead>
-            <tbody id="code-patterns-body"></tbody>
-          </table>
-        </div>
-
-        <!-- Endpoints table (available after AI Enrich) -->
-        <div id="code-pane-endpoints" style="flex:1;overflow:auto;display:none">
-          <div id="code-endpoints-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Run "AI Enrich" after loading to extract HTTP endpoints from source code.</div>
-          <table id="code-endpoints-table" style="display:none;width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
-            <thead>
-              <tr style="background:var(--bg2);position:sticky;top:0">
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:60px">Method</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Path</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Controller</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr)">Params</th>
-                <th style="padding:5px 8px;text-align:left;border-bottom:1px solid var(--bdr);width:80px">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="code-endpoints-body"></tbody>
-          </table>
-        </div>
-
-        <!-- Hypotheses list (available after AI Enrich) -->
-        <div id="code-pane-hypotheses" style="flex:1;overflow:auto;display:none;flex-direction:column">
-          <div id="code-hypotheses-toolbar" style="display:none;padding:6px 8px;border-bottom:1px solid var(--bdr);background:var(--bg2);flex-shrink:0;gap:6px;align-items:center">
-            <button class="tbtn" onclick="codeValidateAllHypotheses()" style="font-size:var(--fs-xs);padding:3px 10px">Validate All</button>
-            <span id="code-hyp-count" style="font-size:var(--fs-xs);color:var(--txt2)"></span>
-          </div>
-          <div id="code-hypotheses-empty" style="padding:24px;color:var(--txt2);font-size:var(--fs-xs)">Run "AI Enrich" after loading to generate vulnerability hypotheses.</div>
-          <div id="code-hypotheses-body" style="padding:8px;overflow:auto;flex:1"></div>
-        </div>
-
-      </div>
-    </div>
-    </div>
-    <div id="extras-sub-fedramp" style="flex:1;overflow:hidden;display:none">
-    <div class="settings-body" style="padding:16px 24px;overflow-y:auto">
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
-        <h2 style="margin:0;font-size:var(--fs-lg)">FedRAMP Penetration Test Assessment</h2>
-        <span id="fedramp-progress" style="font-size:var(--fs-sm);color:var(--txt2)"></span>
-        <div style="margin-left:auto;display:flex;gap:8px">
-          <button class="tbtn pri" onclick="fedrampRun()">Run Assessment</button>
-          <button class="tbtn" onclick="fedrampExport()">Export Report</button>
-          <button class="tbtn del" onclick="fedrampReset()">Reset</button>
-        </div>
-      </div>
-      <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px;padding:10px 12px;background:var(--bg2);border:1px solid var(--bdr);border-radius:4px">
-        <label style="font-size:var(--fs-sm);color:var(--txt2);white-space:nowrap">Target hosts:</label>
-        <input id="fedramp-targets" type="text" placeholder="e.g. app.example.com, api.example.com"
-               style="flex:1;font-size:var(--fs-sm);background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit">
-        <span style="font-size:var(--fs-xs);color:var(--txt3)">Comma-separated. Leave blank to use all in-scope hosts.</span>
-      </div>
-      <p style="font-size:var(--fs-sm);color:var(--txt2);margin-bottom:16px;max-width:800px">
-        Checklist based on FedRAMP Penetration Test Guidance v4.0. Items marked <strong style="color:var(--green)">auto</strong>
-        are tested by Frieren DAST-AI agents. Items marked <strong style="color:var(--yellow)">manual</strong> require external testing
-        and manual sign-off. Click any item to expand details and add evidence notes.
-      </p>
-      <div id="fedramp-checklist"></div>
-    </div>
-    </div>
-    <div id="extras-sub-interactions" style="flex:1;overflow:hidden;display:none;flex-direction:column">
+    <div id="extras-sub-interactions" class="vpane" style="flex-direction:column">
 
     <!-- header bar -->
     <div style="display:flex;align-items:center;gap:10px;padding:10px 14px;
@@ -2249,7 +2230,12 @@
     </div>
 
     <!-- Decoder / Encoder — client-side transform toolbelt -->
-    <div id="extras-sub-decoder" style="flex:1;overflow:hidden;display:none">
+    <div id="extras-sub-decoder" class="vpane" style="flex-direction:column">
+      <div class="segmented" role="group" aria-label="Decoder mode">
+        <button type="button" id="decoder-mode-decoder" class="on" onclick="switchDecoderMode('decoder')">Text</button>
+        <button type="button" id="decoder-mode-jwt" onclick="switchDecoderMode('jwt')">JWT</button>
+      </div>
+      <div id="decoder-mode-pane" style="flex:1;overflow:hidden;display:flex">
       <div style="flex:1;display:flex;flex-direction:column;overflow:hidden;border-right:1px solid var(--bdr)">
         <div style="padding:8px 14px;font-size:var(--fs-xs);font-weight:600;color:var(--acc2);
                     text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid var(--bdr);
@@ -2282,9 +2268,8 @@
                  font-size:var(--fs-sm);font-family:inherit;color:var(--orange);white-space:pre-wrap;word-break:break-all"></pre>
       </div>
     </div>
-
     <!-- JWT editor — decode, edit, re-sign, send to Repeater -->
-    <div id="extras-sub-jwt" style="flex:1;overflow:hidden;display:none">
+      <div id="jwt-mode-pane" style="flex:1;overflow:hidden;display:none">
         <div data-rz="extras-jwt" style="width:46%;min-width:340px;flex-shrink:0;display:flex;flex-direction:column;
                     overflow-y:auto;border-right:1px solid var(--bdr);padding:12px 14px">
           <div style="font-size:var(--fs-xs);font-weight:600;color:var(--acc2);text-transform:uppercase;
@@ -2341,6 +2326,7 @@
                    border:1px solid var(--bdr);border-radius:3px;min-height:70px;
                    font-size:var(--fs-xs);font-family:inherit;color:var(--orange);white-space:pre-wrap;word-break:break-all"></pre>
         </div>
+    </div>
     </div>
   </div><!-- /panel-extras -->
 
@@ -2428,10 +2414,13 @@
     </div>
   </div><!-- /panel-copilot -->
 
-</div><!-- workspace -->
+</div><!-- /workspace -->
+</div><!-- /main -->
+</div><!-- /shell -->
 
 <script src="/ui/js/10-state-core.js"></script>
 <script src="/ui/js/20-issues-import.js"></script>
+<script src="/ui/js/25-navigation.js"></script>
 <script src="/ui/js/30-repeater-intruder.js"></script>
 <script src="/ui/js/40-graphql.js"></script>
 <script src="/ui/js/50-settings-fedramp-scan.js"></script>

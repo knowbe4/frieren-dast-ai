@@ -1,31 +1,3 @@
-// ── Extras sub-tabs (Code / FedRAMP / Interactions / Decoder / JWT) ──
-function switchExtrasSub(sub) {
-  ['code', 'fedramp', 'interactions', 'decoder', 'jwt'].forEach(s => {
-    const pane = document.getElementById('extras-sub-' + s);
-    const tab  = document.getElementById('st-extras-' + s);
-    if (pane) pane.style.display = s === sub ? 'flex' : 'none';
-    if (tab)  tab.classList.toggle('on', s === sub);
-  });
-  if (sub === 'code')         { codeRenderJobList(); if (_codeCurrentId) codeLoadResults(_codeCurrentId); }
-  if (sub === 'fedramp')      fedrampLoad();
-  if (sub === 'interactions') { interactionsLoadSessions(); _interactionsBadgeClear(); }
-  if (sub === 'decoder')      decoderInit();
-  if (sub === 'jwt')          jwtToggleSecret();
-}
-
-// ── Browse sub-tabs (Manual / Crawl) ─────────────────────────────────────
-function switchBrowseSub(sub) {
-  const panes = { manual: 'browse-sub-manual', crawl: 'browse-sub-crawl', discovery: 'browse-sub-discovery', logins: 'browse-sub-logins' };
-  const tabs  = { manual: 'st-browse-manual', crawl: 'st-browse-crawl', discovery: 'st-browse-discovery', logins: 'st-browse-logins' };
-  for (const [key, paneId] of Object.entries(panes)) {
-    document.getElementById(paneId).style.display = (key === sub) ? 'block' : 'none';
-    document.getElementById(tabs[key]).classList.toggle('on', key === sub);
-  }
-  if (sub === 'manual')      { loadNamedSessions(); loadNamedBrowsers(); }
-  else if (sub === 'crawl')  updateCrawlCookieStatus();
-  else if (sub === 'logins') loadLoginProfiles();
-}
-
 // ── AI panel (settings) ────────────────────────────────────────────────
 async function loadAiPanel() {
   try {

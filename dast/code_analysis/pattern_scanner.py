@@ -12,6 +12,9 @@ Each pattern has:
 
 Patterns are evaluated line by line. Line content is truncated at 200 chars
 in PatternMatch to avoid sending large chunks to downstream consumers.
+
+Server-side fetches of a URL the application does not control need more than one
+line of context; ``url_fetch_rule`` finds them and they are reported here too.
 """
 
 from __future__ import annotations
@@ -20,11 +23,19 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional
 
+from dast.code_analysis.url_fetch_rule import (
+    BACKEND_SELECTOR,
+    EXTERNAL_RESPONSE,
+    REQUEST,
+    find_untrusted_fetches,
+)
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 _MAX_LINE_LENGTH = 200
+
+_FETCH_PATTERN_IDS = {EXTERNAL_RESPONSE: "URL001", BACKEND_SELECTOR: "URL002", REQUEST: "URL003"}
 
 
 @dataclass
@@ -39,6 +50,7 @@ class PatternMatch:
     severity: str           # critical / high / medium / low
     cwe: str
     language: str
+    detail: str = ""        # why it was reported, when one line does not show it
 
 
 # ── Pattern definitions ────────────────────────────────────────────────────
@@ -292,5 +304,21 @@ def _scan_file(
                 cwe=pattern.cwe,
                 language=language,
             ))
+
+    reported = {match.line_number for match in matches if match.cwe == "CWE-918"}
+    for lead in find_untrusted_fetches(content, language):
+        if lead.line_number in reported:
+            continue
+        matches.append(PatternMatch(
+            file_path=file_path,
+            line_number=lead.line_number,
+            line_content=lines[lead.line_number - 1].strip()[:_MAX_LINE_LENGTH],
+            pattern_id=_FETCH_PATTERN_IDS[lead.source_kind],
+            title=lead.title,
+            severity=lead.severity,
+            cwe="CWE-918",
+            language=language,
+            detail=lead.detail,
+        ))
 
     return matches

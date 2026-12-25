@@ -109,6 +109,24 @@ Choose it in Settings > AI & Models > Out-of-band Collaborator:
 Extras > Interactions tab and the `oob_generate` tool always use interactsh:
 `INTERACTSH_SERVER` first, then the public servers.
 
+### When the caller chooses the backend
+
+Some requests name the server the application talks to: `/r/<id>@<host>`, a `keyServer`
+parameter. The SSRF agent puts a server of its own there, answers in place of the real one
+(JSON or SOAP), and checks whether the application fetches the URL in that answer, including
+`file://` and loopback addresses.
+
+By default that server listens on loopback, so it works only when the target runs on this
+machine. For any other target set `OOB_RESPONDER_HOST` (an address the target reaches),
+`OOB_RESPONDER_BIND` and `OOB_RESPONDER_PORT`. Without them the scan only notes the value, or
+proves the contact through interactsh when that backend is selected.
+
+To do it by hand, with the copilot or over MCP: `find_backend_selectors`, `responder_set`,
+`send_request`, `responder_poll`. `responder_set` accepts `steps`, which change the URL after a
+number of requests or seconds, for an application that checks a URL once and fetches it later.
+A product with its own format can add a responder with `register_protocol` in
+`dast/scanners/mock_upstream.py`.
+
 ## Checks that are off by default
 
 | Check | Turn it on | Why it is off |

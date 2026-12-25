@@ -42,6 +42,9 @@ only, **make** = the make command line or the shell. Provider setup: [AI](AI.md)
 | `DAST_CHROMIUM_NO_SANDBOX` | unset (sandbox on) | `1`: launch Chromium without its sandbox; only for containers that cannot run a sandboxed browser | env |
 | `INTERACTSH_SERVER` | empty (public servers) | interactsh server URL | env |
 | `INTERACTSH_TOKEN` | empty | interactsh auth token | env |
+| `OOB_RESPONDER_HOST` | empty (loopback) | address at which the target reaches the backend Frieren impersonates | env |
+| `OOB_RESPONDER_BIND` | `127.0.0.1` | address it listens on | env |
+| `OOB_RESPONDER_PORT` | `0` (any free port) | port it listens on; a fixed port runs one probe at a time | env |
 | `NOISE_PROFILE` | `off` | ignored by `dast-ai proxy`; use the dashboard | env |
 | `NOISE_USER_AGENT` | empty | ignored by `dast-ai proxy`; use the dashboard | env |
 | `DAST_PROBE_DELAY_MS` | `200` | delay between agent probes | env |

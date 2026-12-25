@@ -493,7 +493,9 @@ async def test_ssrf_http_callback_confirms_and_skips_redirect_chain(monkeypatch)
     (finding,) = findings
     assert finding.title == "Server-Side Request Forgery (SSRF)" and finding.bypass_validation
     assert all("/redirect/" not in s for s in sent)  # interactsh cannot serve our 302
-    assert all(urlparse(s).hostname.endswith(f".{collaborator.host}") for s in sent)
+    # Once the fetch is proven the agent also asks for local files and loopback ports.
+    external = [s for s in sent if (urlparse(s).hostname or "127.0.0.1") not in ("127.0.0.1", "localhost", "example.com")]
+    assert external and all(urlparse(s).hostname.endswith(f".{collaborator.host}") for s in external)
 
 
 @pytest.mark.asyncio

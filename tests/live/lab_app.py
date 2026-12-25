@@ -16,6 +16,7 @@ import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Tuple
 from urllib.parse import parse_qsl, urlsplit
+from urllib.request import urlopen
 
 from tests.unit.query_injection_lab import PEOPLE, FilterError, XpathError, ldap_escape, ldap_match, xpath_people
 
@@ -76,6 +77,40 @@ def sign_in(fields: Fields, fixed: bool) -> Answer:
         {"message": "Welcome back", "session": "s-1"} if ok else {"message": "Wrong user or password"})
 
 
+def _fetch(url: str) -> bytes:
+    with urlopen(url, timeout=3) as answered:  # noqa: S310 - file:// is the flaw
+        return answered.read(20_000)
+
+
+def _own(url: str, host: str) -> bool:
+    return urlsplit(url).scheme == "http" and urlsplit(url).netloc == host
+
+
+def reader(fields: Fields, fixed: bool) -> Answer:
+    """Opens ``<package>@<key server>``: asks that server where the package is, then gets it."""
+    package, _, server = str(fields.get("package", "")).partition("@")
+    trusted = str(fields.get("host", ""))
+    try:
+        if fixed and server != trusted:
+            raise ValueError("unknown key server")
+        location = json.loads(_fetch(f"http://{server}/packages/{package}"))["downloadUrl"]
+        if fixed and not _own(location, trusted):
+            raise ValueError("unknown location")
+        return _page(f"<pre>{html.escape(_fetch(location).decode('utf-8', 'replace'))}</pre>")
+    except (OSError, ValueError, KeyError) as exc:
+        return _page(f"<p>Package not available: {'refused' if fixed else html.escape(str(exc))}</p>")
+
+
+def preview(fields: Fields, fixed: bool) -> Answer:
+    url = str(fields.get("url", ""))
+    try:
+        if fixed and not _own(url, str(fields.get("host", ""))):
+            raise ValueError("unknown host")
+        return _page(f"<pre>{html.escape(_fetch(url).decode('utf-8', 'replace'))}</pre>")
+    except (OSError, ValueError) as exc:
+        return _page(f"<p>No preview: {'refused' if fixed else html.escape(str(exc))}</p>")
+
+
 def shop(_fields: Fields, fixed: bool) -> Answer:
     config = "{cdn: '/static/'}" if fixed else "window.shopConfig || {cdn: '/static/'}"
     return _page(f"<h1>Shop</h1><script>{_LOADER % config}</script>")
@@ -83,6 +118,7 @@ def shop(_fields: Fields, fixed: bool) -> Answer:
 
 ROUTES: Dict[str, Callable[[Fields, bool], Answer]] = {
     "directory": directory, "register": register, "orders": orders, "sign-in": sign_in, "shop": shop,
+    "reader": reader, "preview": preview,
 }
 
 
@@ -90,6 +126,10 @@ def answer(path: str, fields: Fields) -> Answer:
     version, _, name = path.strip("/").partition("/")
     if version in ("open", "fixed") and name in ROUTES:
         return ROUTES[name](fields, version == "fixed")
+    if version == "packages":  # the lab is its own key server
+        return 200, "application/json", json.dumps({"downloadUrl": f"http://{fields.get('host')}/files/report.txt"})
+    if version == "files":
+        return 200, "text/plain", "Quarterly report"
     return _page("<p>Not found</p>", 404)
 
 
@@ -108,6 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
         else:
             fields.update(parse_qsl(body, keep_blank_values=True))
+        fields["host"] = "%s:%s" % self.server.server_address[:2]
         status, content_type, text = answer(url.path, fields)
         data = text.encode()
         self.send_response(status)

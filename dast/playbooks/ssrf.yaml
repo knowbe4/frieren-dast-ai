@@ -5,6 +5,9 @@ steps:
 - Run the ssrf agent.
 - Use an address from oob_generate and check oob_poll for the token.
 - Compare a closed and an open internal port by answer, not by time alone.
+- Look for a server the caller names, with find_backend_selectors, then answer in its place with
+  responder_set. The URL to abuse is in that server's answer, not in the request.
+- Try file:///etc/passwd and file:///C:/Windows/win.ini, and compare with a file that does not exist.
 - Test redirects from an allowed host, and other spellings of an internal address.
 proof: A callback whose source is the server, or internal content in the answer.
 not_proof:
@@ -15,6 +18,9 @@ tools:
 - dispatch_agents
 - oob_generate
 - oob_poll
+- find_backend_selectors
+- responder_set
+- responder_poll
 - send_request
 related:
 - open_redirect

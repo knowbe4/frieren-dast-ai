@@ -333,6 +333,7 @@ def build_app(
     from dast.proxy.api.intercept_routes import make_router as intercept_router
     from dast.proxy.api.graphql_routes import make_router as graphql_router
     from dast.proxy.api.interactions_routes import make_router as interactions_router
+    from dast.proxy.api.responder_routes import make_router as responder_router
     from dast.proxy.api.fedramp_routes import make_router as fedramp_router
     from dast.proxy.api.jwt_routes import make_router as jwt_router
     from dast.proxy.api.websocket_routes import make_router as websocket_router
@@ -428,6 +429,7 @@ def build_app(
     app.include_router(intercept_router(ctx))
     app.include_router(graphql_router(ctx))
     app.include_router(interactions_router(ctx))
+    app.include_router(responder_router(ctx))
     app.include_router(fedramp_router(ctx))
     app.include_router(jwt_router(ctx))
     app.include_router(websocket_router(ctx))

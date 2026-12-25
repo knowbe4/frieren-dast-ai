@@ -48,6 +48,7 @@ from dast.tools import playbook_tools as _playbook_tools  # noqa: F401
 from dast.tools import prime_tools as _prime_tools  # noqa: F401
 from dast.tools import profile_tools as _profile_tools  # noqa: F401
 from dast.tools import recon_tools as _recon_tools  # noqa: F401
+from dast.tools import responder_tools as _responder_tools  # noqa: F401
 from dast.tools import resume_session_tools as _resume_session_tools  # noqa: F401
 from dast.tools import record_finding_tools as _record_finding_tools  # noqa: F401
 from dast.tools import scan_tools as _scan_tools  # noqa: F401

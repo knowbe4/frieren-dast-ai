@@ -125,6 +125,7 @@ class CodeAnalysisResult:
                     "severity": pm.severity,
                     "cwe": pm.cwe,
                     "language": pm.language,
+                    "detail": pm.detail,
                 }
                 for pm in self.pattern_matches
             ],
@@ -215,6 +216,11 @@ suggested_payload: <payload>
 
 Rules:
 - Only produce hypotheses backed by concrete evidence from the code.
+- SSRF does not need a URL parameter. When the server fetches a URL that it received from another
+  service, or from a backend whose host the caller names (a value such as id@host, or a server,
+  host or endpoint parameter), whoever controls that service chooses the URL. Report it as ssrf on
+  the endpoint that reaches the fetch, unless the code allows only fixed schemes AND fixed hosts;
+  a check of one of them alone still leaves file:// or internal addresses reachable.
 - Do not repeat the same endpoint+vuln_type pair.
 - Maximum 15 hypotheses.
 - Do not include exploits — suggested_payload is a detection probe only.
@@ -225,6 +231,7 @@ Rules:
 # Larger chunks = fewer LLM calls = faster overall (Haiku handles 20 files easily)
 _FILES_PER_CHUNK = 20
 _TOP_ENDPOINTS_FOR_HYPOTHESIS = 30
+_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 
 def _source_label(source: str, index: int) -> str:
@@ -424,8 +431,8 @@ async def _generate_hypotheses(
     ]
     match_lines = [
         f"[{pm.severity.upper()}] {pm.title} ({pm.cwe}) in {pm.file_path}:{pm.line_number}"
-        f" — {pm.line_content}"
-        for pm in pattern_matches[:30]
+        f" — {pm.line_content}" + (f" — {pm.detail}" if pm.detail else "")
+        for pm in sorted(pattern_matches, key=lambda pm: _SEVERITY_ORDER.get(pm.severity, 4))[:30]
     ]
 
     # Endpoints, notes and matched lines all come from the target's source code,

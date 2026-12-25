@@ -69,7 +69,7 @@ _MAX_HEADER_STRIPS = 2
 # protection is unchanged; only the "identical twice" suppression is lifted for these tools.
 _DETERMINISTIC_PROBE_TOOLS = frozenset({
     "sqli_probe", "xss_probe", "idor_probe", "authz_differential_probe", "oob_generate",
-    "oob_poll", "web_cache_deception_probe", "prototype_pollution_probe",
+    "oob_poll", "web_cache_deception_probe", "prototype_pollution_probe", "responder_poll",
 })
 
 # Read-only observation tools exempt from the no-progress watchdog: they return the
@@ -767,6 +767,7 @@ _TOOL_PHASES: Dict[str, set] = {
              "graphql_fuzz", "graphql_sweep", "graphql_scope_probe", "graphql_mutation_probe"},
     "escalate": {"send_request", "test_unauth", "diff_responses", "extract_response",
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
+                 "find_backend_selectors", "responder_set", "responder_poll", "responder_stop",
                  "match_replace", "browser_fill", "browser_click", "browser_fetch",
                  "browser_wait_for", "attack_finding", "invent_chain", "validate_chain",
                  "get_findings", "get_playbook", "url_encode", "url_decode", "base64_encode",

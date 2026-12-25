@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Optional
 
+from dast.discovery.backend_selector import path_selectors
 from dast.utils.destructive_paths import destructive_segment
 from dast.utils.logger import get_logger
 
@@ -227,8 +228,10 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
     # segments (numeric IDs, UUID/hex, or alphanumeric identifiers carrying a
     # digit) are emitted; static route tokens (users, v1, api) and file-like
     # segments are skipped so the probe surface and false-positive risk stay low.
+    # A segment that names a server (/r/<id>@<host>) is a value too, dots and all.
+    names_server = {selector.path_index for selector in path_selectors(entry.url)}
     for index, segment in enumerate(seg for seg in parsed.path.split("/") if seg):
-        if _is_value_like_path_segment(segment):
+        if _is_value_like_path_segment(segment) or index in names_server:
             params.append(
                 {"name": segment, "location": "path", "value": segment, "path_index": index}
             )

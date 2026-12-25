@@ -22,7 +22,6 @@ It is not a way to send a target to a third party: the URL of a plan is this ser
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import re
 import secrets
@@ -32,6 +31,7 @@ from typing import Dict, List, Optional, Protocol, Set
 from urllib.parse import parse_qsl, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
+from dast.utils.internal_url import is_ambiguous, is_internal_url
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -173,23 +173,14 @@ def allowed_url(url: str, own_authority: str) -> bool:
     """Only this server, a local file or an internal address: never a third party."""
     if not url:
         return True
-    lowered = url.strip().lower()
+    if is_ambiguous(url):
+        return False
+    lowered = url.lower()
     if lowered.startswith("file:"):
         return True
-    if not lowered.startswith(("http://", "https://")):
+    if not lowered.startswith(("http:", "https:")):
         return "//" not in lowered     # a plain value, not an address
-    try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".")
-    except ValueError:
-        return False
-    if parts.netloc == own_authority or host == "localhost" or host.endswith((".localhost", ".internal")):
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return not address.is_global and not address.is_multicast
+    return url.startswith(f"http://{own_authority}/") or is_internal_url(url)
 
 
 class MockUpstream:

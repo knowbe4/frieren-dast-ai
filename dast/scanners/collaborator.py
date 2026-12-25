@@ -27,33 +27,13 @@ from __future__ import annotations
 
 import asyncio
 import random
-import re
 from typing import Any, Optional, Set
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
+from dast.utils.internal_url import is_internal_url
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-# Redirect-chain targets (5-B-2) are restricted to internal/private space — the
-# collaborator must never become an open redirect to attacker infrastructure.
-# External `to` values get a 403 and no redirect.
-_INTERNAL_HOSTNAME_RE = re.compile(
-    r"^(localhost|127\.|10\.|192\.168\.|169\.254\.|100\.100\.100\.|"
-    r"172\.(1[6-9]|2\d|3[01])\.|\[::1\]|.*\.internal|.*\.localhost)",
-    re.IGNORECASE,
-)
-
-
-def _is_internal_redirect_target(to_url: str) -> bool:
-    """True when ``to_url`` is an http(s) URL to private/internal space."""
-    try:
-        parsed = urlparse(to_url)
-    except Exception:  # noqa: BLE001 — malformed values just fail the gate
-        return False
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
-    return bool(_INTERNAL_HOSTNAME_RE.match(parsed.hostname.lower()))
 
 
 def _backend_method(collaborator: Any, name: str) -> Any:
@@ -223,7 +203,7 @@ class CollaboratorService:
                     # open redirect to the outside.
                     _, _, to_value = target_path.partition("?to=")
                     to_url = unquote(to_value)
-                    if _is_internal_redirect_target(to_url):
+                    if is_internal_url(to_url):
                         writer.write(
                             f"HTTP/1.0 302 Found\r\nLocation: {to_url}\r\n"
                             "Content-Length: 0\r\n\r\n".encode()

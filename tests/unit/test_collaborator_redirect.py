@@ -11,10 +11,8 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import MagicMock
 
-from dast.scanners.collaborator import (
-    CollaboratorService,
-    _is_internal_redirect_target,
-)
+from dast.scanners.collaborator import CollaboratorService
+from dast.utils.internal_url import is_internal_url
 
 
 def _run_handle(service: CollaboratorService, request_line: str):
@@ -65,6 +63,15 @@ def test_external_redirect_target_gets_403():
     assert raw.startswith("HTTP/1.0 403 Forbidden")
 
 
+def test_an_encoded_line_break_cannot_add_a_response_header():
+    raw = _run_handle(
+        CollaboratorService(),
+        "GET /redirect/t?to=http%3A%2F%2F127.0.0.1%2F%0D%0ASet-Cookie:%20a=b HTTP/1.1\r\n\r\n",
+    )
+    assert raw.startswith("HTTP/1.0 403 Forbidden")
+    assert "Set-Cookie" not in raw
+
+
 def test_follow_path_records_bare_token_for_was_hit():
     service = CollaboratorService()
     _run_handle(service, "GET /follow/dast789 HTTP/1.1\r\n\r\n")
@@ -90,7 +97,7 @@ def test_gate_allows_internal_and_metadata_hosts():
         "http://172.20.3.4/",
         "http://169.254.170.2/v2/metadata",
     ):
-        assert _is_internal_redirect_target(url), url
+        assert is_internal_url(url), url
 
 
 def test_gate_refuses_external_hosts_and_schemes():
@@ -101,5 +108,15 @@ def test_gate_refuses_external_hosts_and_schemes():
         "javascript:alert(1)",
         "not a url",
         "",
+        # Names that only begin like an internal host.
+        "http://localhost.evil.com/",
+        "http://127.0.0.1.evil.com/",
+        "http://10.evil.com/",
+        "http://a.internal.evil.com/",
+        "http://127.0.0.1@evil.com/",
+        "http://[::ffff:8.8.8.8]/",
+        # Read as another host, or as another header, by the client.
+        "http://evil.com\\@127.0.0.1/",
+        "http://127.0.0.1/\r\nLocation: http://evil.com/",
     ):
-        assert not _is_internal_redirect_target(url), url
+        assert not is_internal_url(url), url

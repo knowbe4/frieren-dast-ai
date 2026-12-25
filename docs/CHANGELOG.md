@@ -86,6 +86,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   model no longer counts as proof of impact, so reports may show fewer findings as validated.
 
 ### Security
+- **collaborator: strict check of redirect targets (`dast/utils/internal_url.py`)** — names such as
+  `localhost.example.com`, an encoded line break or a backslash passed as internal, which made it an open redirect.
 - **proxy: CA key and saved sessions are owner-only** — written as 0600, and older files are corrected
   when opened.
 - **hidden text and control tokens in target content** — invisible Unicode and chat-template tokens are

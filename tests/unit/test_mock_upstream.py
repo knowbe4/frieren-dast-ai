@@ -129,6 +129,9 @@ async def test_stopping_does_not_wait_for_an_open_connection():
     ("http://evil.example.com/", False), ("http://127.0.0.1.evil.example.com/", False),
     ("http://localhost.evil.example.com/", False), ("//evil.example.com/", False), ("ftp://10.0.0.1/", False),
     ("http://8.8.8.8/", False), ("http://127.0.0.1@evil.example.com/", False),
+    ("http://evil.example.com\\@127.0.0.1/", False), ("/\\evil.example.com", False),
+    ("https:evil.example.com", False), ("http://127.0.0.1/\r\nX: y", False),
+    ("http://10.0.0.5:81@evil.example.com/", False),
 ])
 def test_no_third_party_is_ever_handed_out(url, allowed):
     assert allowed_url(url, "10.0.0.5:81") is allowed

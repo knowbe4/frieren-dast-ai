@@ -293,11 +293,12 @@ def _post(body: str, content_type: str = _FORM["content-type"]) -> CheckTarget:
     ("host_header", _target("/invite")),
     ("hpp", _target("/x?role=reader")),
     ("deserialization", _post("state_blob=abc")),
+    ("discovery", _target("/x?lang=en")),
     ("llm_injection", _post('{"model": "openai"}', "application/json")),
 ])
 def test_a_flaw_of_one_handler_is_looked_for_on_every_handler(attack_type, target):
     intel = _missed(attack_type, params=("id", "q", "ref", "url", "next", "address", "coupon", "pin",
-                                          "active", "role", "state_blob"))
+                                          "active", "role", "state_blob", "lang"))
     notes = SelectionNotes()
     assert attack_type in _select_attack_types_for_params(target, intel, notes)
     assert notes.behind == {attack_type}
@@ -320,6 +321,16 @@ def test_a_header_alone_does_not_bring_xss_back():
     notes = SelectionNotes()
     assert "xss" not in _select_attack_types_for_params(target, intel, notes)
     assert "xss" in notes.not_tested
+
+
+@pytest.mark.parametrize("location", [None, "header", "cookie"])
+def test_discovery_comes_back_only_for_a_query_parameter(location):
+    """It tries CRLF injection in query parameters; a header or a cookie gives it nothing new."""
+    target = _target("/x?lang=en" if location else "/x", location=location or "query")
+    assert "discovery" in _select_attack_types_for_params(target, HostIntel(host="lab.test"))
+    notes = SelectionNotes()
+    assert "discovery" not in _select_attack_types_for_params(target, _missed("discovery", params=("lang",)), notes)
+    assert "discovery" in notes.not_tested
 
 
 @pytest.mark.parametrize("intel", [HostIntel(host="lab.test"), _missed("sqli")])

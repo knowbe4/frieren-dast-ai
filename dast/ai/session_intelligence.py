@@ -47,7 +47,7 @@ _CONSISTENT_INEFFECTIVE_MIN_PATHS = 2
 ENDPOINT_LOCAL_CLASSES = frozenset({
     # a parameter reaches an interpreter, a page or a fetch
     "sqli", "cmdi", "lfi", "xpath", "ldap", "nosql", "ssti", "xss", "ssrf", "open_redirect", "xxe",
-    "prototype_pollution", "deserialization", "hpp", "llm_injection",
+    "prototype_pollution", "deserialization", "hpp", "llm_injection", "discovery",
     # a check that one handler forgot
     "idor", "cross_session_idor", "bfla", "authz_ladder", "auth_bypass", "csrf", "race_condition", "type_juggling",
     # what one answer contains

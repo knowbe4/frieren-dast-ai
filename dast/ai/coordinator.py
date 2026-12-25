@@ -1064,7 +1064,7 @@ def _select_attack_types_for_params(
 
     notes = notes if notes is not None else SelectionNotes()
     candidate_types: set = set()  # classes that this request calls for
-    from_headers: set = set()     # classes that only a header or a cookie calls for: every request has them
+    common_types: set = set()     # classes that only something every request has calls for, such as a header or a cookie
 
     is_graphql = "graphql" in target.url.lower()
     if is_graphql:
@@ -1076,7 +1076,7 @@ def _select_attack_types_for_params(
         if pname.lower() in _AUTH_TOKEN_PARAMS:
             continue
         ptype = _classify_param(pname, pval)
-        called_for = from_headers if param.get("location") in ("header", "cookie") else candidate_types
+        called_for = common_types if param.get("location") in ("header", "cookie") else candidate_types
         called_for.update(_PARAM_ATTACK_MAP.get(ptype, []))
         # A name such as "uid" reads as a numeric id, but with text in it, it is how a
         # directory is searched.
@@ -1212,10 +1212,12 @@ def _select_attack_types_for_params(
     # the agent itself bails fast if the response is not cacheable.
     if target.method == "GET":
         candidate_types.add("cache_poisoning")
-        # Discovery sweeps (SSTI/open-redirect/CRLF/method-tampering subchecks,
-        # each self-gating) and Blazor (the agent probes base-URL assets and bails
-        # fast when the app is not Blazor) are cheap GET-side additions.
-        candidate_types.update(["discovery", "blazor"])
+        # Blazor: the agent probes base-URL assets and bails fast when the app is not Blazor.
+        candidate_types.add("blazor")
+        # Discovery tries CRLF injection in each query parameter. Without one, only its
+        # TRACE/TRACK check is left, and that is decided for the whole host.
+        has_query = any(p.get("location") == "query" for p in (target.params or []))
+        (candidate_types if has_query else common_types).add("discovery")
         # Opens a browser only when a page script reads a global that HTML can replace.
         if "text/html" in {k.lower(): v for k, v in (target.headers or {}).items()}.get("accept", ""):
             candidate_types.add("dom_clobbering")
@@ -1279,7 +1281,7 @@ def _select_attack_types_for_params(
     _retest = getattr(host_intel, "allow_suppressed_retest", None) if host_intel else None
     from urllib.parse import urlparse as _up
     _path = _up(target.url).path or "/"
-    for at in sorted(candidate_types | from_headers):
+    for at in sorted(candidate_types | common_types):
         waf_blocked = waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective
         if waf_blocked:
             why_not = f"a firewall blocked it {waf_blocks[at]} times on this host"

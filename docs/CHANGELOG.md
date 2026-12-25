@@ -145,6 +145,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   other classes. It sends up to 158 more requests there, so a clean chat endpoint uses the whole scan time (120 s) and
   XSS may not finish; with several text fields SQL, NoSQL and command injection may not finish either. The result
   names them.
+- **CRLF injection missed after two clean endpoints** — the discovery agent now runs on every GET endpoint with a
+  query parameter. A clean endpoint with one parameter gets 5 or 6 more requests (1-2 s). Without a query parameter
+  it is still left out after two clean endpoints, and named.
 - **an agent cut off halfway was not mentioned** — when the scan time ends before a class is finished, the result
   now says so.
 - **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what

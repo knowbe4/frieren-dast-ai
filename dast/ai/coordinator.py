@@ -392,6 +392,10 @@ _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 # so the ones that queue many requests for a less common flaw wait for them.
 _SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "sensitive_data"})
 _STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
+# On a host where it found nothing twice, xss waits for every other agent: it sends about 34
+# requests per text field, and on a form with three fields the scan time ended before sqli
+# and cmdi were done.
+_LAST_WHEN_BEHIND = frozenset({"xss"})
 
 # Classes that one canary request cannot rule out: a blind flaw shows nothing in the answer,
 # and a filter or an allow-list that stops the canary may still let another form through.
@@ -1036,8 +1040,9 @@ def _select_attack_types_for_params(
     Rules:
     1. Skip params that are auth tokens or have class "token"/"boolean"
     2. Map each param to a set of candidate attack types from _PARAM_ATTACK_MAP
-    3. Apply host intelligence: skip types consistently ineffective, except an injection
-       class that fits a parameter, which only loses priority. ``notes`` receives both
+    3. Apply host intelligence: skip types consistently ineffective, except a class of
+       ENDPOINT_LOCAL_CLASSES that this request calls for, which only loses priority.
+       ``notes`` receives both
     4. For GraphQL: always include sqli + nosql; add business_logic for mutations
     5. For state-changing methods (POST/PUT/PATCH/DELETE): add csrf + business_logic
     """
@@ -1057,13 +1062,12 @@ def _select_attack_types_for_params(
         waf_blocks[at] = waf_blocks.get(at, 0) + 1
 
     notes = notes if notes is not None else SelectionNotes()
-    candidate_types: set = set()
-    fits_param: set = set()  # classes that a parameter of this endpoint calls for
+    candidate_types: set = set()  # classes that this request calls for
+    from_headers: set = set()     # classes that only a header or a cookie calls for: every request has them
 
     is_graphql = "graphql" in target.url.lower()
     if is_graphql:
         candidate_types.update(["sqli", "nosql"])
-        fits_param.update(["sqli", "nosql"])
 
     for param in (target.params or []):
         pname = param.get("name", "")
@@ -1071,15 +1075,12 @@ def _select_attack_types_for_params(
         if pname.lower() in _AUTH_TOKEN_PARAMS:
             continue
         ptype = _classify_param(pname, pval)
-        for at in _PARAM_ATTACK_MAP.get(ptype, []):
-            candidate_types.add(at)
-            # Every request has headers and cookies: they would fit everywhere.
-            if param.get("location") not in ("header", "cookie"):
-                fits_param.add(at)
+        called_for = from_headers if param.get("location") in ("header", "cookie") else candidate_types
+        called_for.update(_PARAM_ATTACK_MAP.get(ptype, []))
         # A name such as "uid" reads as a numeric id, but with text in it, it is how a
         # directory is searched.
         if ptype == "numeric_id" and pval and not str(pval).isdigit():
-            candidate_types.add("ldap")
+            called_for.add("ldap")
 
     # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
     # A body param named `id` holding an opaque seed string classifies as
@@ -1091,7 +1092,6 @@ def _select_attack_types_for_params(
         p.get("location") == "body" for p in (target.params or [])
     ):
         candidate_types.add("nosql")
-        fits_param.add("nosql")
 
     # A value that names the server the target talks to is an SSRF surface whatever it looks
     # like: "<guid>@<host>" reads as an identifier.
@@ -1278,7 +1278,7 @@ def _select_attack_types_for_params(
     _retest = getattr(host_intel, "allow_suppressed_retest", None) if host_intel else None
     from urllib.parse import urlparse as _up
     _path = _up(target.url).path or "/"
-    for at in sorted(candidate_types):
+    for at in sorted(candidate_types | from_headers):
         waf_blocked = waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective
         if waf_blocked:
             why_not = f"a firewall blocked it {waf_blocks[at]} times on this host"
@@ -1295,7 +1295,7 @@ def _select_attack_types_for_params(
                          if p.get("location") not in ("header", "cookie")]):
                 result.append(at)
                 continue
-            if at in ENDPOINT_LOCAL_CLASSES and at in fits_param and not waf_blocked:
+            if at in ENDPOINT_LOCAL_CLASSES and at in candidate_types and not waf_blocked:
                 notes.behind.add(at)
                 result.append(at)
                 continue
@@ -2132,12 +2132,18 @@ class Coordinator:
         dispatch_started = time.monotonic()
 
         async def _run_and_tag(agent: VulnAgent) -> Tuple[VulnAgent, List[AgentFinding]]:
-            if agent.attack_type in _STARTS_AFTER_SHORT_AGENTS or agent.attack_type in selection.behind:
-                short = [t for a, t in zip(agents, agent_tasks) if a.attack_type in _SHORT_AGENTS]
-                if short:
-                    await asyncio.wait(short)
+            behind = agent.attack_type in selection.behind
+            first: frozenset = frozenset()
+            if behind and agent.attack_type in _LAST_WHEN_BEHIND:
+                first = frozenset(a.attack_type for a in agents) - _LAST_WHEN_BEHIND
+            elif agent.attack_type not in _SHORT_AGENTS and (  # a short one would wait for itself
+                    behind or agent.attack_type in _STARTS_AFTER_SHORT_AGENTS):
+                first = _SHORT_AGENTS
+            waited_for = [t for a, t in zip(agents, agent_tasks) if a.attack_type in first]
+            if waited_for:
+                await asyncio.wait(waited_for)
             tested = (_shorter_target(target, host_intel, agent.attack_type)
-                      if agent.attack_type in selection.behind and not _restricted else target)
+                      if behind and not _restricted else target)
             result = await agent.run_safe(tested, client, collaborator)
             findings_out = result if isinstance(result, list) else []
             logger.info("Agent finished", url=target.url, agent=agent.attack_type,
@@ -2225,11 +2231,13 @@ class Coordinator:
                                 probes=int(getattr(agent, "probe_count", 0) or 0))
                     task.cancel()
                     # Cut off before its first request: not tested.
-                    if (not getattr(agent, "probe_count", 0) and agent.attack_type not in canary_probed_types
+                    started = bool(getattr(agent, "probe_count", 0))
+                    if (not started and agent.attack_type not in canary_probed_types
                             and agent.attack_type in (target.attempted_attack_types or [])):
                         target.attempted_attack_types.remove(agent.attack_type)
-                        if outcome_sink is not None:
-                            outcome_sink.not_tested[agent.attack_type] = "the scan time ended before it started"
+                    if outcome_sink is not None:
+                        outcome_sink.not_tested[agent.attack_type] = (
+                            f"the scan time ended before it {'finished' if started else 'started'}")
 
         # Write back scan results to session intelligence
         if host_intel is not None and session_intelligence is not None:

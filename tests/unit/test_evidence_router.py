@@ -81,16 +81,17 @@ def test_injection_class_is_recommended_whatever_other_endpoints_showed():
 
 
 def test_confirmed_and_ineffective_are_excluded():
-    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor"})
+    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor", "llm_injection"})
     ev = RouterEvidence(
         call_edges=[_edge("https://h/api/u", "id", "123")],
+        llm_endpoints=[("https://h/v1/chat", "/v1/chat")],
         host_intel=intel,
     )
     plan = route(ev)
-    # idor ruled out host-wide, but sqli still recommended
-    assert ("idor_probe", "idor") not in _kinds(plan)
-    assert ("run_scan", "sqli") in _kinds(plan)
-    assert any(a.attack_type == "idor" for a in plan.avoid)
+    # llm_injection ruled out host-wide; idor is a flaw of one handler, so it stays
+    assert ("run_scan", "llm_injection") not in _kinds(plan)
+    assert {("idor_probe", "idor"), ("run_scan", "sqli")} <= _kinds(plan)
+    assert [a.attack_type for a in plan.avoid] == ["llm_injection"]
 
 
 def test_empty_evidence_is_empty_plan():

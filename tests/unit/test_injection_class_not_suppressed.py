@@ -114,6 +114,78 @@ async def test_a_class_left_out_is_named_in_the_outcome(registry, monkeypatch):
     assert asked.not_tested == {}  # the caller chose the classes
 
 
+class _AuthBypass(_Agent):
+    name, attack_type = "auth_bypass", "auth_bypass"
+
+
+@pytest.mark.asyncio
+async def test_a_short_agent_that_was_put_behind_does_not_wait_for_itself(registry, monkeypatch):
+    """The agents put behind wait for the short ones; auth_bypass is both."""
+    monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay", _no_delay)
+    Coordinator.register(_AuthBypass)
+    intel = SessionIntelligence()
+    for path in ("/a", "/b"):
+        intel.get("lab.test").record_scan_result("auth_bypass", found=False, path=path, params=("id",))
+    target = _target("/open/orders?id=1")
+    target.headers = {"Cookie": "session=s-1"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_lab)) as client:
+        outcome = await Coordinator.run(target, client, use_llm_planner=False, use_llm_validator=False,
+                                        budget_seconds=5.0, session_intelligence=intel, return_outcome=True)
+    assert {run.attack_type for run in outcome.agent_runs} >= {"auth_bypass", "sqli"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("known_host", [True, False])
+async def test_xss_takes_no_time_from_the_injection_agents(registry, monkeypatch, known_host):
+    """With xss beside them, sqli and cmdi were cut off on a form with three fields."""
+    monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay", _no_delay)
+    order: list[str] = []
+
+    class _Slow(_Agent):
+        name, attack_type = "sqli", "sqli"
+
+        async def run(self, target, client, collaborator=None):
+            await asyncio.sleep(0.05)
+            order.append("sqli done")
+            return []
+
+    class _Xss(_Agent):
+        name, attack_type = "xss", "xss"
+
+        async def run(self, target, client, collaborator=None):
+            order.append("xss starts")
+            return []
+
+    Coordinator.register(_Slow)
+    Coordinator.register(_Xss)
+    intel = SessionIntelligence()
+    if known_host:
+        for path in ("/a", "/b"):
+            intel.get("lab.test").record_scan_result("xss", found=False, path=path, params=("q",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_lab)) as client:
+        await _scan("/x?q=tea", intel, client)
+    assert order == (["sqli done", "xss starts"] if known_host else ["xss starts", "sqli done"])
+
+
+@pytest.mark.asyncio
+async def test_an_agent_cut_off_halfway_is_named(registry, monkeypatch):
+    monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay", _no_delay)
+
+    class _Endless(_Agent):
+        name, attack_type = "xss", "xss"
+
+        async def run(self, target, client, collaborator=None):
+            await _send(client, "GET", target.url, {}, None)
+            await asyncio.sleep(30)
+
+    Coordinator.register(_Endless)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_lab)) as client:
+        outcome = await Coordinator.run(_target("/x?q=tea"), client, use_llm_planner=False, use_llm_validator=False,
+                                        budget_seconds=1.0, session_intelligence=SessionIntelligence(),
+                                        return_outcome=True)
+    assert outcome.not_tested == {"xss": "the scan time ended before it finished"}
+
+
 async def _no_delay(*_args, **_kwargs):
     return 0
 
@@ -122,10 +194,10 @@ async def _no_delay(*_args, **_kwargs):
 
 @pytest.mark.parametrize("attack_type, query", [
     ("sqli", "/x?id=1"), ("xpath", "/x?id=1"), ("ldap", "/x?q=a"), ("cmdi", "/x?host=x"),
-    ("lfi", "/x?file=a.txt"), ("ssti", "/x?greeting=hey"),
+    ("lfi", "/x?file=a.txt"), ("ssti", "/x?greeting=hey"), ("ldap", "/x?uid=alice"),
 ])
 def test_kept_and_put_behind_when_a_parameter_fits(attack_type, query):
-    intel = _missed(attack_type, params=("id", "q", "host", "file", "greeting"))
+    intel = _missed(attack_type, params=("id", "q", "host", "file", "greeting", "uid"))
     notes = SelectionNotes()
     assert attack_type in _select_attack_types_for_params(_target(query), intel, notes)
     assert notes.behind == {attack_type}
@@ -155,11 +227,66 @@ def test_headers_and_cookies_do_not_count_as_a_fitting_parameter():
     assert "sqli" in notes.not_tested
 
 
-def test_other_classes_are_still_left_out():
-    intel = _missed("xss")
+@pytest.mark.parametrize("attack_type", ["cors", "rate_limit_trust", "cache_poisoning"])
+def test_classes_of_the_whole_host_are_still_left_out(attack_type):
+    intel = _missed(attack_type)
     notes = SelectionNotes()
-    assert "xss" not in ENDPOINT_LOCAL_CLASSES
-    assert "xss" not in _select_attack_types_for_params(_target("/x?q=a"), intel, notes)
+    assert attack_type not in ENDPOINT_LOCAL_CLASSES
+    assert attack_type not in _select_attack_types_for_params(_target("/x?q=a"), intel, notes)
+    assert attack_type in notes.not_tested
+
+
+# Not injections, but the same mistake: the flaw is in one handler, and two others were clean.
+COOKIE = {"Cookie": "session=s-1"}
+_FORM = {"content-type": "application/x-www-form-urlencoded", **COOKIE}
+
+
+def _post(body: str, content_type: str = _FORM["content-type"]) -> CheckTarget:
+    params = [{"name": n, "value": v, "location": "body"} for n, v in parse_qsl(body)]
+    return CheckTarget(method="POST", url=LAB + "/x", headers={**_FORM, "content-type": content_type},
+                       body=body, params=params)
+
+
+@pytest.mark.parametrize("attack_type, target", [
+    ("xss", _target("/x?q=a")),
+    ("idor", _target("/x?id=1")),
+    ("idor", _target("/x?ref=6f9619ff-8b86-4011-b42d-00cf4fc964ff")),
+    ("ssrf", _target("/x?url=http://lab.test/a.txt")),
+    ("open_redirect", _target("/x?next=/home")),
+    ("csrf", _post("address=High+Street")),
+    ("race_condition", _post("coupon=SPRING")),
+    ("type_juggling", _post("pin=4821")),
+    ("xxe", _post("<r><a>1</a></r>", "application/xml")),
+    ("sensitive_data", _target("/x")),
+    ("prototype_pollution", _target("/x?active=true")),
+    ("host_header", _target("/invite")),
+    ("hpp", _target("/x?role=reader")),
+    ("deserialization", _post("state_blob=abc")),
+])
+def test_a_flaw_of_one_handler_is_looked_for_on_every_handler(attack_type, target):
+    intel = _missed(attack_type, params=("id", "q", "ref", "url", "next", "address", "coupon", "pin",
+                                          "active", "role", "state_blob"))
+    notes = SelectionNotes()
+    assert attack_type in _select_attack_types_for_params(target, intel, notes)
+    assert notes.behind == {attack_type}
+    assert attack_type not in notes.not_tested
+
+
+def test_auth_bypass_is_looked_for_where_the_request_is_signed_in():
+    intel = _missed("auth_bypass")
+    signed_in = _target("/x?id=1")
+    signed_in.headers = dict(COOKIE)
+    assert "auth_bypass" in _select_attack_types_for_params(signed_in, intel)
+    assert "auth_bypass" not in _select_attack_types_for_params(_target("/x?id=1"), intel)
+
+
+def test_a_header_alone_does_not_bring_xss_back():
+    intel = _missed("xss", params=("q", "User-Agent"))
+    target = _target("/x?id=1")
+    target.params.append({"name": "User-Agent", "value": "x", "location": "header"})
+    intel.ineffective_params["xss"].add("id")
+    notes = SelectionNotes()
+    assert "xss" not in _select_attack_types_for_params(target, intel, notes)
     assert "xss" in notes.not_tested
 
 

@@ -134,6 +134,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   them. After two clean paths they start behind the short agents and do not repeat the headers and cookies they
   already tried on that host. On the local lab a clean endpoint scanned after that point takes 22-24 s with an id
   parameter and 35 s with a text one, instead of 12 s.
+- **other flaws missed after two clean endpoints (`dast/ai/session_intelligence.py`)** — the same rule hid XSS, IDOR,
+  SSRF, open redirect, XXE, prototype pollution, missing authentication or authorization, CSRF, race conditions,
+  loose comparison, parameter pollution, deserialization, host header injection, DOM clobbering and secrets in an
+  answer. They now run on every endpoint whose request calls for them. On the local lab a later clean endpoint gets 6
+  more requests (2 s) with an id parameter, about 38 (18 s) with a text one and 50 (8 s) with a URL. XSS runs last
+  there, so that a form with several fields still has time for the injection classes. CORS, JWT, cache poisoning,
+  rate limit trust and prompt injection are still left out after two clean endpoints, and named.
+- **an agent cut off halfway was not mentioned** — when the scan time ends before a class is finished, the result
+  now says so.
 - **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what
   was not tested and why (no signal on other paths, blocked by a firewall, no time left) next to `safe`.
 - **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.

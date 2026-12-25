@@ -171,6 +171,50 @@ def test_snapshot_prune_keeps_cap(monkeypatch):
     assert "sid004" in loaded and "sid000" not in loaded  # newest kept
 
 
+def test_remove_session_deletes_snapshot_so_it_does_not_return_after_restart():
+    from dast.proxy.api.copilot_service import CopilotService
+    copilot_persist.save_snapshot("abc123def456", _fake_session())
+    service = CopilotService(SimpleNamespace(store=None, settings=None))
+    assert service.has("abc123def456")
+
+    assert service.remove_session("abc123def456") is True
+    assert not service.has("abc123def456")
+    assert "abc123def456" not in copilot_persist.load_snapshots()
+    # A fresh service (a restarted dashboard) must NOT bring it back.
+    assert not CopilotService(SimpleNamespace(store=None, settings=None)).has("abc123def456")
+
+
+def test_remove_session_deletes_an_orphan_snapshot_with_no_live_session():
+    from dast.proxy.api.copilot_service import CopilotService
+    copilot_persist.save_snapshot("orphan123456", _fake_session("orphan123456"))
+    service = CopilotService(SimpleNamespace(store=None, settings=None))
+    service._sessions.pop("orphan123456", None)  # never opened in memory this run
+
+    assert service.remove_session("orphan123456") is True
+    assert "orphan123456" not in copilot_persist.load_snapshots()
+
+
+def test_remove_session_unknown_returns_false():
+    from dast.proxy.api.copilot_service import CopilotService
+    service = CopilotService(SimpleNamespace(store=None, settings=None))
+    assert service.remove_session("ghost00000000") is False
+
+
+def test_remove_all_sessions_clears_memory_and_snapshots():
+    from dast.proxy.api.copilot_service import CopilotService
+    for i in range(3):
+        copilot_persist.save_snapshot(f"sid{i:03d}", _fake_session(sid=f"sid{i:03d}"))
+    service = CopilotService(SimpleNamespace(store=None, settings=None))
+    live = service.new_session()  # a live interactive session with no snapshot
+
+    removed = service.remove_all_sessions()
+
+    assert removed >= 3
+    assert service.list_summaries() == []
+    assert copilot_persist.load_snapshots() == {}
+    assert not service.has(live)
+
+
 def test_resume_copilot_session_tool_registered():
     import dast.tools  # noqa: F401
     from dast.tools.base import get_tool

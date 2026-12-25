@@ -378,11 +378,33 @@ async function cpLoadSessions() {
           <span style="width:7px;height:7px;border-radius:50%;background:${dot};flex-shrink:0"></span>
           <span style="font-size:var(--fs-sm);color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.session_id)}</span>
           <span style="font-size:var(--fs-xs);color:var(--txt2);margin-left:auto">${s.message_count || 0} msg</span>
+          <span onclick="event.stopPropagation();cpDeleteSession(${jsArg(s.session_id)})"
+                title="Remove this conversation" role="button"
+                style="flex-shrink:0;cursor:pointer;color:var(--txt2);font-size:var(--fs-sm);line-height:1;padding:0 2px">&times;</span>
         </div>
         <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:2px;text-transform:uppercase;letter-spacing:.3px">${esc(s.status || 'idle')}</div>
       </div>`;
     }).join('');
   } catch (e) { /* ignore */ }
+}
+
+async function cpDeleteSession(sid) {
+  if (!sid) return;
+  try {
+    await fetch(`/api/copilot/session/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+  } catch (e) { /* best-effort; refresh reflects the real state */ }
+  if (_cpActive === sid) { _cpActive = null; cpNewChat(); }
+  cpLoadSessions();
+}
+
+async function cpClearSessions() {
+  if (!confirm('Remove every conversation and its saved snapshot? This cannot be undone.')) return;
+  try {
+    await fetch('/api/copilot/sessions', { method: 'DELETE' });
+  } catch (e) { /* best-effort */ }
+  _cpActive = null;
+  cpNewChat();
+  cpLoadSessions();
 }
 
 async function cpSelectSession(sid) {

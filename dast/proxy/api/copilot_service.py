@@ -679,6 +679,32 @@ class CopilotService:
     def get(self, sid: str) -> Optional[dict]:
         return self._sessions.get(sid)
 
+    def remove_session(self, sid: str) -> bool:
+        """Cancel the run, release resources, drop the session from memory, and
+        delete its persisted snapshot so it does NOT reappear after a restart
+        (the snapshot is deleted even when there is no live session left).
+        Returns True when a live session or a snapshot was removed."""
+        from dast.proxy.api.copilot_persist import delete_snapshot
+        session = self._sessions.pop(sid, None)
+        if session is not None:
+            task = session.get("_task")
+            if task is not None and not task.done():
+                task.cancel()
+            self._cleanup_session(session)
+        deleted = delete_snapshot(sid)
+        return session is not None or deleted
+
+    def remove_all_sessions(self) -> int:
+        """Remove every session and its snapshot, including orphan snapshots with
+        no live session (e.g. terminal runs restored at boot but never opened).
+        Returns how many distinct sessions/snapshots were removed."""
+        from dast.proxy.api.copilot_persist import delete_snapshot, load_snapshots
+        removed = {sid for sid in list(self._sessions.keys()) if self.remove_session(sid)}
+        for sid in load_snapshots().keys():
+            if sid not in removed and delete_snapshot(sid):
+                removed.add(sid)
+        return len(removed)
+
     def _gc(self) -> None:
         if len(self._sessions) > _MAX_SESSIONS:
             oldest = sorted(self._sessions.keys(),

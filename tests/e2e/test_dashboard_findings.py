@@ -218,3 +218,17 @@ def test_hostile_content_never_runs(ui, sample_dashboard):
         .filter(a => { try { new Function(a.value); return a.name === 'onerror'; } catch (_) { return true; } }).map(a => a.value)""")
     assert broken == []
     assert ui.evaluate("window.__pwned") is None
+
+
+def test_summary_leaves_out_headers_the_scanner_client_adds(ui, sample_dashboard):
+    """They stay in the Requests tab; the Summary names the change that matters."""
+    ui.evaluate("""id => {
+        const finding = entries[id].findings.find(f => f.probe_request);
+        finding.probe_request = finding.probe_request.replace('\\r\\n', '\\r\\nX-Dast-Source: agent\\r\\nAccept-Encoding: gzip\\r\\n');
+        goToFinding(id, finding.title);
+        showFindingTab('summary');
+    }""", sample_dashboard.ids.sqli)
+    ui.wait_for_selector("#finding-changes:not([hidden])")
+    assert ui.locator(".fd-change code").all_inner_texts() == ["id", "1", "1' OR '1'='1"]
+    ui.click("#finding-changes >> text=See all 3 changes")
+    ui.wait_for_function("document.getElementById('finding-compare').innerText.toLowerCase().includes('x-dast-source')")

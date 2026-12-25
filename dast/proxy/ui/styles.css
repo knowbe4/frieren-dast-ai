@@ -691,7 +691,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: var(--fs-sm); lin
 .findings-tab-badge { display: inline-flex; align-items: center; justify-content: center;
                       min-width: 16px; height: 15px; margin-left: 6px; padding: 0 4px;
                       font-size: var(--fs-xs); font-weight: 700; line-height: 1; border-radius: 8px;
-                      color: var(--on-acc); vertical-align: middle; }
+                      vertical-align: middle; }
 .cblk { background: var(--bg2); border: 1px solid var(--bdr); border-radius: 6px;
         padding: 8px 12px; margin-bottom: 10px; font-size: var(--fs-sm); color: var(--orange);
         white-space: pre; overflow-x: auto; }

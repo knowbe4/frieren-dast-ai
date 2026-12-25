@@ -592,8 +592,9 @@ function connect() {
         }).catch(() => {});
       }
     }
-    // Notify when a manually-queued (Send to AI) scan finishes
-    if (entry.ai_queued && entry.scan_result && (!prev || !prev.scan_result)) {
+    // Notify when a manually-queued (Send to AI) scan finishes. Without prev the entry is
+    // being loaded with the page, and its scan finished long ago.
+    if (entry.ai_queued && entry.scan_result && prev && !prev.scan_result) {
       const method = entry.method || '';
       const path   = (entry.path || entry.url || '').slice(0, 60);
       if (entry.scan_result === 'vulnerable') {

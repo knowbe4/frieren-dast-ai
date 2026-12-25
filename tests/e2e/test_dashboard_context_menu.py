@@ -110,3 +110,19 @@ def test_menu_works_from_the_keyboard(ui, sample_dashboard, key):
     ui.keyboard.press("Escape")
     assert _menu(ui) == []
     assert ui.evaluate("document.activeElement.id") == f"row-{sample_dashboard.ids.order}"
+
+
+def test_menu_survives_a_live_update_and_closes_when_the_list_is_scrolled(ui, sample_dashboard):
+    ui.set_viewport_size({"width": 1100, "height": 420})
+    ui.evaluate("navigate('findings', 'list')")
+    ui.evaluate("document.getElementById('issues-wrap').scrollTop = 40")
+    ui.wait_for_timeout(100)
+    ui.locator("#issues-wrap .fl-item").nth(1).click(button="right")
+    ui.evaluate("(() => { _buildIssuesList(); _renderIssuesPage(); })()")
+    ui.wait_for_timeout(200)
+    assert ui.locator("#ctx-menu").is_visible()
+    ui.keyboard.press("Escape")
+    ui.locator("#issues-wrap .fl-item").nth(1).click(button="right")
+    assert ui.locator("#ctx-menu").is_visible()
+    ui.evaluate("document.getElementById('issues-wrap').scrollTop += 60")
+    ui.wait_for_selector("#ctx-menu", state="hidden")

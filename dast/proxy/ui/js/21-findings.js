@@ -300,7 +300,7 @@ function _findingSummary(f) {
     + '<section id="finding-changes" hidden></section>'
     + section('Details', facts.length ? `<dl>${facts.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>` : '')
     + section(f.dismissed ? 'Why it was rejected' : 'Reasoning', f.reasoning ? `<p>${esc(f.reasoning)}</p>` : '')
-    + section(`Source, line ${esc(f.line_no ?? '?')}`, f.snippet ? `<pre class="fd-evidence">${esc(f.snippet)}</pre>` : '')
+    + section(f.line_no ? `Source, line ${esc(f.line_no)}` : 'Where it shows', f.snippet ? `<pre class="fd-evidence">${esc(f.snippet)}</pre>` : '')
     + section('How it was proven', `<ul class="fd-proof">${_findingProof(f).map(([label, detail]) =>
         `<li><b>${esc(label)}</b>${detail ? `<span>${esc(detail)}</span>` : ''}</li>`).join('')}</ul>`);
 }
@@ -360,6 +360,8 @@ async function _findingSides(item) {
     : 'Seen in this request as it was, so there is nothing to compare.' };
 }
 
+const _CLIENT_HEADERS = new Set(['accept-encoding', 'connection', 'content-length', 'x-dast-source']);
+
 async function _loadFindingRequests(item, tab) {
   const { sides, note } = await _findingSides(item);
   if (_findingSelected !== item.key) return;  // another finding was opened meanwhile
@@ -372,14 +374,17 @@ async function _loadFindingRequests(item, tab) {
   }
   const box = document.getElementById('finding-changes');
   if (!box || sides.length < 2 || sides.some(s => s.text)) return;
-  const changes = rcCompare(...sides).changes;
+  // What the scanner's own client adds is not part of the attack. The Requests tab shows it.
+  const all = rcCompare(...sides).changes;
+  const attack = all.filter(c => !(c.where === 'Header' && c.from === null && _CLIENT_HEADERS.has(String(c.name).toLowerCase())));
+  const changes = attack.length ? attack : all;
   if (!changes.length) return;
   const short = v => v === null ? '<i>absent</i>' : v === '' ? '<i>empty</i>' : esc(String(v).length > 160 ? String(v).slice(0, 160) + '…' : v);
   box.hidden = false;
   box.innerHTML = `<h4>What changed in the request</h4>
     <div class="fd-changes">${changes.slice(0, 6).map(c => `<div class="fd-change"><span>${c.where}${c.name ? ` <code>${esc(c.name)}</code>` : ''}</span>
       <code class="rc-del">${short(c.from)}</code><code class="rc-add">${short(c.to)}</code></div>`).join('')}</div>
-    <button class="link" onclick="showFindingTab('requests')">${changes.length > 6 ? `See all ${changes.length} changes` : 'Compare the requests'}</button>`;
+    <button class="link" onclick="showFindingTab('requests')">${all.length > Math.min(changes.length, 6) ? `See all ${all.length} changes` : 'Compare the requests'}</button>`;
 }
 
 // ── Actions ─────────────────────────────────────────────────────────────────

@@ -270,12 +270,15 @@
 
   // ── Menu ──────────────────────────────────────────────────────────────────
 
+  let _anchor = null;  // what was clicked, and where it was
+
   function openMenu(target, x, y, fromKeyboard) {
     const m = menu();
     if (!m) return;
     const row = target.closest('tr[id^="row-"]');
     if (row) selectRow(row.id.replace('row-', ''));
     _returnFocus = document.activeElement;
+    _anchor = { el: target, top: target.getBoundingClientRect().top, left: target.getBoundingClientRect().left };
     m.replaceChildren();
     groupsFor(target).forEach((group, groupIndex) => group.forEach((item, index) => {
       const button = document.createElement('button');
@@ -307,7 +310,13 @@
   }, true);
   window.addEventListener('blur', () => hideMenu());
   window.addEventListener('resize', () => hideMenu());
-  document.addEventListener('scroll', e => { if (isOpen() && e.target !== menu()) hideMenu(); }, true);
+  // Close when what was clicked scrolls away. A list redrawn by live updates also
+  // fires scroll events, and those must not take the menu from under the pointer.
+  document.addEventListener('scroll', e => {
+    if (!isOpen() || e.target === menu() || !_anchor.el.isConnected) return;
+    const box = _anchor.el.getBoundingClientRect();
+    if (Math.abs(box.top - _anchor.top) > 4 || Math.abs(box.left - _anchor.left) > 4) hideMenu();
+  }, true);
 
   document.addEventListener('keydown', e => {
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {

@@ -323,16 +323,14 @@
   <!-- ══ FINDINGS ══ list on the left, the selected finding on the right -->
   <div class="tpanel" id="panel-findings">
     <div class="toolbar">
-      <input id="issues-filter" type="search" placeholder="Filter by title, host, path or parameter"
-             oninput="filterIssues()" aria-label="Filter findings">
-      <select id="issues-state-filter" onchange="filterIssues()" aria-label="Filter by state">
+      <select id="issues-state-filter" class="filter-select" onchange="filterIssues()" aria-label="Filter by state">
         <option value="open" data-label="Open">Open</option>
         <option value="confirmed" data-label="Confirmed">Confirmed</option>
         <option value="review" data-label="Needs review">Needs review</option>
         <option value="fixed" data-label="Fixed">Fixed</option>
         <option value="fp" data-label="False positives">False positives</option>
       </select>
-      <select id="issues-sev-filter" onchange="filterIssues()" aria-label="Filter by severity">
+      <select id="issues-sev-filter" class="filter-select" onchange="filterIssues()" aria-label="Filter by severity">
         <option value="">All severities</option>
         <option value="critical">Critical</option>
         <option value="high">High</option>
@@ -340,6 +338,8 @@
         <option value="low">Low</option>
         <option value="info">Info</option>
       </select>
+      <input id="issues-filter" type="search" placeholder="Filter by title, host, path or parameter"
+             oninput="filterIssues()" aria-label="Filter findings">
       <span id="issues-entry-chip" class="issues-entry-chip" style="display:none"></span>
       <span class="sp"></span>
       <button class="tbtn" onclick="openImportFindingsModal()" title="From a JSON, Markdown or text report">Import findings</button>

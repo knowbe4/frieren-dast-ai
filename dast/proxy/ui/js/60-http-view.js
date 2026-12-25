@@ -12,17 +12,17 @@
 function _buildFindingSteps(f, rrvId, detailsId) {
   const steps = Array.isArray(f.steps) ? f.steps : null;
   if (!steps || !steps.length) return '';
-  const mColor = m => ({ GET: '#4ec9b0', POST: '#569cd6', PUT: '#d7ba7d',
-    PATCH: '#d7ba7d', DELETE: '#ff6b6b' }[(m || '').toUpperCase()] || 'var(--txt)');
+  const mColor = m => ({ GET: 'var(--ok-fg)', POST: 'var(--info-fg)', PUT: 'var(--warn-fg)',
+    PATCH: 'var(--warn-fg)', DELETE: 'var(--bad-fg)' }[(m || '').toUpperCase()] || 'var(--txt)');
   const sColor = s => {
     const n = parseInt(s, 10);
-    return n >= 500 ? '#ff6b6b' : n >= 400 ? '#e5a23b'
-      : (n >= 200 && n < 300) ? '#7ec87e' : 'var(--txt2)';
+    return n >= 500 ? 'var(--bad-fg)' : n >= 400 ? 'var(--warn-fg)'
+      : (n >= 200 && n < 300) ? 'var(--ok-fg)' : 'var(--txt2)';
   };
   const canLink = !!rrvId;
   let anyLinked = false;
   const rows = steps.map((s, i) => {
-    const note = s.note ? `<div style="color:var(--txt2);font-size:9px;margin-top:1px">${esc(s.note)}</div>` : '';
+    const note = s.note ? `<div style="color:var(--txt2);font-size:var(--fs-xs);margin-top:1px">${esc(s.note)}</div>` : '';
     const eid = s.entry_id ? String(s.entry_id) : '';
     const clickable = canLink && eid;
     if (clickable) anyLinked = true;
@@ -31,7 +31,7 @@ function _buildFindingSteps(f, rrvId, detailsId) {
         + ` onclick="_rrvChainClick(${jsArg(rrvId)},${jsArg(detailsId)},${jsArg(eid)})"`
       : ` style="border-bottom:1px solid var(--bdr)"`;
     const openCell = clickable
-      ? `<td style="padding:3px 6px;color:var(--acc);vertical-align:top">${esc(s.label || '')} <span style="font-size:9px">▸</span></td>`
+      ? `<td style="padding:3px 6px;color:var(--acc);vertical-align:top">${esc(s.label || '')} <span style="font-size:var(--fs-xs)">▸</span></td>`
       : `<td style="padding:3px 6px;color:var(--txt2);vertical-align:top">${esc(s.label || '')}</td>`;
     return `<tr${rowAttrs}>
       <td style="padding:3px 6px;color:var(--txt2);text-align:right;vertical-align:top">${i + 1}</td>
@@ -42,11 +42,11 @@ function _buildFindingSteps(f, rrvId, detailsId) {
     </tr>`;
   }).join('');
   const hint = anyLinked
-    ? '<span style="font-size:9px;color:var(--acc);text-transform:none;letter-spacing:0;margin-left:6px">click a row to open its request/response</span>'
+    ? '<span style="font-size:var(--fs-xs);color:var(--acc);text-transform:none;letter-spacing:0;margin-left:6px">click a row to open its request/response</span>'
     : '';
   return `<div style="margin-top:8px">
-    <div style="font-size:9px;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">Evidence — ${steps.length}-request chain${hint}</div>
-    <table style="width:100%;border-collapse:collapse;font-size:10px;background:#111;border:1px solid var(--bdr);border-radius:3px">
+    <div style="font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">Evidence — ${steps.length}-request chain${hint}</div>
+    <table style="width:100%;border-collapse:collapse;font-size:var(--fs-xs);background:var(--code-bg);border:1px solid var(--bdr);border-radius:3px">
       <tbody>${rows}</tbody>
     </table>
   </div>`;
@@ -91,30 +91,30 @@ function _gqlKeyword(q) {
     const commentIdx = line.indexOf('#');
     let prefix = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
     const commentPart = commentIdx >= 0
-      ? `<span style="color:#546e7a;font-style:italic">${line.slice(commentIdx)}</span>`
+      ? `<span style="color:var(--txt3);font-style:italic">${line.slice(commentIdx)}</span>`
       : '';
 
     // String literals — pull out first so identifiers inside strings aren't coloured
-    prefix = prefix.replace(/"([^"]*)"/g, '<span style="color:#c3e88d">"$1"</span>');
+    prefix = prefix.replace(/"([^"]*)"/g, '<span style="color:var(--ok-fg)">"$1"</span>');
 
     // Field names and argument names: word followed by ( or :
     // Only applied to non-string, non-comment segments
     prefix = prefix.replace(/\b([A-Za-z_]\w*)(\s*)([:(])/g, (m, name, sp, after) => {
       if (_KW.has(name)) return m;      // keywords handled below
       if (_INTRO.has(name)) return m;   // introspection handled below
-      return `<span style="color:#82aaff">${name}</span>${sp}${after}`;
+      return `<span style="color:var(--info-fg)">${name}</span>${sp}${after}`;
     });
 
     // Keywords
     prefix = prefix.replace(
       /\b(query|mutation|subscription|fragment|on)\b(?![^<]*>)/g,
-      '<span style="color:#c792ea">$1</span>'
+      '<span style="color:var(--alt-fg)">$1</span>'
     );
 
     // Introspection built-ins
     prefix = prefix.replace(
       /\b(__schema|__type|__typename)\b(?![^<]*>)/g,
-      '<span style="color:#f07178">$1</span>'
+      '<span style="color:var(--bad-fg)">$1</span>'
     );
 
     return prefix + commentPart;
@@ -135,8 +135,8 @@ function _buildGQLView(reqBody, respBody) {
   let html = '';
 
   if (isBatch) {
-    html += `<div style="padding:4px 8px;background:#2a1a00;border-bottom:1px solid var(--bdr);
-      font-size:10px;color:#ff9800">Batch request — ${ops.length} operations</div>`;
+    html += `<div style="padding:4px 8px;background:var(--warn-bg);border-bottom:1px solid var(--bdr);
+      font-size:var(--fs-xs);color:var(--warn-fg)">Batch request — ${ops.length} operations</div>`;
   }
 
   ops.forEach((op, idx) => {
@@ -147,7 +147,7 @@ function _buildGQLView(reqBody, respBody) {
     // Determine operation type
     const opTypeM = query.match(/^\s*(query|mutation|subscription)/);
     const opType = opTypeM ? opTypeM[1] : 'query';
-    const opTypeColor = opType === 'mutation' ? '#f07178' : opType === 'subscription' ? '#c792ea' : '#82aaff';
+    const opTypeColor = opType === 'mutation' ? 'var(--bad-fg)' : opType === 'subscription' ? 'var(--alt-fg)' : 'var(--info-fg)';
 
     // Response data for this operation
     let opResp = null;
@@ -158,16 +158,16 @@ function _buildGQLView(reqBody, respBody) {
     const respErrors = opResp?.errors || (idx === 0 && respData?.errors) || null;
     const respDataVal = opResp?.data || (idx === 0 && respData?.data) || null;
 
-    html += `<div style="border-bottom:1px solid var(--bdr3,#252525)">`;
+    html += `<div style="border-bottom:1px solid var(--line)">`;
 
     // Operation header
     html += `<div style="display:flex;align-items:center;gap:8px;padding:6px 10px;
-      background:var(--bg2);border-bottom:1px solid var(--bdr);font-size:11px">
-      <span style="padding:1px 7px;border-radius:3px;background:${opTypeColor}22;
-        color:${opTypeColor};border:1px solid ${opTypeColor}55;font-size:10px;
+      background:var(--bg2);border-bottom:1px solid var(--bdr);font-size:var(--fs-sm)">
+      <span style="padding:1px 7px;border-radius:3px;background:color-mix(in srgb, ${opTypeColor} 14%, transparent);
+        color:${opTypeColor};border:1px solid color-mix(in srgb, ${opTypeColor} 35%, transparent);font-size:var(--fs-xs);
         font-weight:600;text-transform:uppercase">${esc(opType)}</span>
       ${opName ? `<span style="color:var(--txt);font-weight:600">${esc(opName)}</span>` : ''}
-      ${isBatch ? `<span style="color:var(--txt2);font-size:10px">#${idx+1}</span>` : ''}
+      ${isBatch ? `<span style="color:var(--txt2);font-size:var(--fs-xs)">#${idx+1}</span>` : ''}
     </div>`;
 
     // Two-column: query left, response right
@@ -175,43 +175,43 @@ function _buildGQLView(reqBody, respBody) {
 
     // Query panel
     html += `<div style="border-right:1px solid var(--bdr);display:flex;flex-direction:column">
-      <div style="padding:3px 8px;font-size:9px;color:var(--txt2);text-transform:uppercase;
-        letter-spacing:.4px;border-bottom:1px solid var(--bdr3,#252525);background:var(--bg)">
+      <div style="padding:3px 8px;font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;
+        letter-spacing:.4px;border-bottom:1px solid var(--line);background:var(--bg)">
         Query</div>
-      <pre style="margin:0;padding:8px;font-size:10.5px;overflow:auto;white-space:pre;
+      <pre style="margin:0;padding:8px;font-size:var(--fs-xs);overflow:auto;white-space:pre;
         color:var(--txt);flex:1;line-height:1.5">${_gqlKeyword(query)}</pre>`;
 
     if (vars) {
-      html += `<div style="border-top:1px solid var(--bdr3,#252525);padding:3px 8px;
-        font-size:9px;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;
+      html += `<div style="border-top:1px solid var(--line);padding:3px 8px;
+        font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;
         background:var(--bg)">Variables</div>
-        <pre style="margin:0;padding:8px;font-size:10.5px;overflow:auto;
+        <pre style="margin:0;padding:8px;font-size:var(--fs-xs);overflow:auto;
           color:var(--txt);max-height:120px">${_fmtJsonTree(JSON.stringify(vars))}</pre>`;
     }
     html += `</div>`;
 
     // Response panel
     html += `<div style="display:flex;flex-direction:column">
-      <div style="padding:3px 8px;font-size:9px;color:var(--txt2);text-transform:uppercase;
-        letter-spacing:.4px;border-bottom:1px solid var(--bdr3,#252525);background:var(--bg)">
+      <div style="padding:3px 8px;font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;
+        letter-spacing:.4px;border-bottom:1px solid var(--line);background:var(--bg)">
         Response data</div>`;
 
     if (respErrors && respErrors.length) {
-      html += `<div style="padding:6px 8px;background:#2a1a1a;border-bottom:1px solid var(--bdr)">`;
+      html += `<div style="padding:6px 8px;background:var(--bad-bg);border-bottom:1px solid var(--bdr)">`;
       respErrors.forEach(err => {
         const msg = (err.message || err) + '';
         const locs = err.locations ? ` (line ${err.locations[0]?.line}, col ${err.locations[0]?.column})` : '';
-        html += `<div style="color:#ef5350;font-size:10px;margin-bottom:3px">
+        html += `<div style="color:var(--bad-fg);font-size:var(--fs-xs);margin-bottom:3px">
           &#9888; ${esc(msg)}${esc(locs)}</div>`;
       });
       html += `</div>`;
     }
 
     if (respDataVal !== null && respDataVal !== undefined) {
-      html += `<pre style="margin:0;padding:8px;font-size:10.5px;overflow:auto;
+      html += `<pre style="margin:0;padding:8px;font-size:var(--fs-xs);overflow:auto;
         color:var(--txt);flex:1;line-height:1.5">${_fmtJsonTree(JSON.stringify(respDataVal))}</pre>`;
     } else if (!respErrors) {
-      html += `<div style="padding:16px 8px;color:var(--txt2);font-size:11px">No response yet</div>`;
+      html += `<div style="padding:16px 8px;color:var(--txt2);font-size:var(--fs-sm)">No response yet</div>`;
     }
     html += `</div></div></div>`;
   });

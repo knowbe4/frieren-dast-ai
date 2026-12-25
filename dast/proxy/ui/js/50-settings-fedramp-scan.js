@@ -51,7 +51,7 @@ async function saveScanWindow() {
   const d = await r.json();
   if (r.ok) { showScanWindowStatus(d); return; }
   const el = document.getElementById('win-status');
-  el.style.color = 'var(--red, #e5534b)';
+  el.style.color = 'var(--red)';
   el.textContent = `Not saved: ${d.error || r.status}`;
 }
 
@@ -89,7 +89,7 @@ function renderScopeTable(rules, kind, tbodyId, emptyId) {
         <td style="padding:4px 8px;color:var(--txt2)">${esc(rule.port || '*')}</td>
         <td style="padding:4px 8px;font-family:monospace;color:var(--txt2)">${esc(rule.file || '/*')}</td>
         <td style="padding:4px 6px;text-align:center">
-          <button class="tbtn del" style="padding:1px 7px;font-size:10px" onclick="removeScopeRule(${idx})">x</button>
+          <button class="tbtn del" style="padding:1px 7px;font-size:var(--fs-xs)" onclick="removeScopeRule(${idx})">x</button>
         </td>
       </tr>`;
     }).join('');
@@ -103,19 +103,19 @@ function showAddScopeForm(kind) {
   el.style.display = 'block';
   el.innerHTML = `
     <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 0;border:1px solid var(--bdr);border-radius:3px;padding:6px 8px;background:var(--bg2)">
-      <select id="inp-${kind}-proto" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:11px">
+      <select id="inp-${kind}-proto" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-size:var(--fs-sm)">
         <option value="any">Any</option>
         <option value="https">HTTPS</option>
         <option value="http">HTTP</option>
       </select>
       <input id="inp-${kind}-host" placeholder="Host / IP range (e.g. *.example.com)"
-             style="flex:2;min-width:140px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:monospace;font-size:11px">
+             style="flex:2;min-width:140px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm)">
       <input id="inp-${kind}-port" placeholder="Port (e.g. 443)"
-             style="width:80px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:11px">
+             style="width:80px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-size:var(--fs-sm)">
       <input id="inp-${kind}-file" placeholder="File (e.g. /api/.*)"
-             style="flex:2;min-width:100px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:monospace;font-size:11px">
-      <button class="tbtn pri" style="font-size:10px;padding:3px 10px" onclick="submitAddScopeRule(${jsArg(kind)})">Add</button>
-      <button class="tbtn" style="font-size:10px;padding:3px 10px" onclick="document.getElementById(${jsArg(formId)}).style.display='none'">Cancel</button>
+             style="flex:2;min-width:100px;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 7px;border-radius:3px;font-family:monospace;font-size:var(--fs-sm)">
+      <button class="tbtn pri" style="font-size:var(--fs-xs);padding:3px 10px" onclick="submitAddScopeRule(${jsArg(kind)})">Add</button>
+      <button class="tbtn" style="font-size:var(--fs-xs);padding:3px 10px" onclick="document.getElementById(${jsArg(formId)}).style.display='none'">Cancel</button>
     </div>`;
 }
 
@@ -200,28 +200,28 @@ async function saveProject() {
 function renderBypassList(items) {
   const el = document.getElementById('list-bypass');
   if (!items.length) {
-    el.innerHTML = '<div style="padding:4px 8px;font-size:10px;color:var(--txt2)">None configured</div>';
+    el.innerHTML = '<div style="padding:4px 8px;font-size:var(--fs-xs);color:var(--txt2)">None configured</div>';
     return;
   }
   el.innerHTML = items.map(d =>
     `<div style="display:flex;align-items:center;padding:2px 8px;border-bottom:1px solid var(--bdr)">
-      <span style="flex:1;font-size:11px;color:var(--txt);font-family:monospace">${esc(d)}</span>
-      <button class="tbtn del" style="padding:1px 6px;font-size:10px;flex-shrink:0" onclick="removeBypass(${jsArg(d)})">x</button>
+      <span style="flex:1;font-size:var(--fs-sm);color:var(--txt);font-family:monospace">${esc(d)}</span>
+      <button class="tbtn del" style="padding:1px 6px;font-size:var(--fs-xs);flex-shrink:0" onclick="removeBypass(${jsArg(d)})">x</button>
     </div>`).join('');
 }
 function renderExtList(items) {
   const el = document.getElementById('list-ext');
   if (!items.length) {
-    el.innerHTML = '<div style="padding:4px 8px;font-size:10px;color:var(--txt2)">None configured</div>';
+    el.innerHTML = '<div style="padding:4px 8px;font-size:var(--fs-xs);color:var(--txt2)">None configured</div>';
     el.style.display = 'block';
     return;
   }
   // Render as chips for compact display
   el.innerHTML = items.map(e =>
     `<div style="display:inline-flex;align-items:center;gap:3px;background:var(--bg3);border:1px solid var(--bdr);
-                border-radius:3px;padding:1px 4px 1px 7px;font-size:10px;font-family:monospace;color:var(--txt)">
+                border-radius:3px;padding:1px 4px 1px 7px;font-size:var(--fs-xs);font-family:monospace;color:var(--txt)">
       ${esc(e)}
-      <button style="background:none;border:none;color:var(--txt2);cursor:pointer;padding:0 2px;font-size:11px;line-height:1"
+      <button style="background:none;border:none;color:var(--txt2);cursor:pointer;padding:0 2px;font-size:var(--fs-sm);line-height:1"
               onclick="removeExt(${jsArg(e)})" title="Remove">x</button>
     </div>`).join('');
 }
@@ -298,7 +298,7 @@ async function fedrampLoad() {
       const covColor = _COV_COLOR[item.coverage] || 'var(--txt2)';
       html += `<div style="border:1px solid var(--bdr);border-radius:4px;padding:8px 12px;margin-bottom:6px;background:var(--bg2)">
         <div style="display:flex;align-items:center;gap:8px;cursor:pointer" onclick="fedrampToggleDetail(${jsArg(item.id)})">
-          <span style="color:${color};font-size:14px" title="${item.status}">${icon}</span>
+          <span style="color:${color};font-size:var(--fs-md)" title="${item.status}">${icon}</span>
           <span style="font-size:var(--fs-sm);font-weight:600;color:var(--txt)">${esc(item.title)}</span>
           <span style="font-size:var(--fs-xs);color:${covColor};padding:1px 6px;border:1px solid ${covColor};border-radius:3px">${item.coverage}</span>
           <span style="font-size:var(--fs-xs);color:var(--txt2)">${item.mitre_id} ${esc(item.mitre_name)}</span>
@@ -310,11 +310,11 @@ async function fedrampLoad() {
           ${item.evidence ? `<div style="font-size:var(--fs-xs);color:var(--green);margin-bottom:6px">Evidence: ${esc(item.evidence)}</div>` : ''}
           ${item.scanned_count ? `<div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:6px">Scanned: ${item.scanned_count} URL(s)</div>` : ''}
           ${(item.tested_urls && item.tested_urls.length) ? `<div style="margin-bottom:8px;max-height:120px;overflow-y:auto;border:1px solid var(--bdr);border-radius:3px;background:var(--bg)">
-            ${item.tested_urls.map(u => `<div style="padding:3px 8px;font-size:var(--fs-xs);border-bottom:1px solid #222;display:flex;gap:6px;align-items:center">
+            ${item.tested_urls.map(u => `<div style="padding:3px 8px;font-size:var(--fs-xs);border-bottom:1px solid var(--line);display:flex;gap:6px;align-items:center">
               <span style="color:${u.confirmed ? 'var(--red)' : 'var(--green)'};font-weight:600">${u.confirmed ? 'VULN' : 'SAFE'}</span>
               <span style="color:var(--txt2)">${esc(u.method)}</span>
               <span style="color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" title="${esc(u.url)}">${esc(u.url)}</span>
-              ${u.finding ? `<span style="color:var(--orange);font-size:9px">${esc(u.finding)}</span>` : ''}
+              ${u.finding ? `<span style="color:var(--orange);font-size:var(--fs-xs)">${esc(u.finding)}</span>` : ''}
             </div>`).join('')}
           </div>` : ''}
           <div style="display:flex;gap:6px;align-items:center;margin-top:6px">

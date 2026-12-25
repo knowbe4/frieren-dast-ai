@@ -800,9 +800,9 @@ function renderHostItem(host) {
       ${crawlBadge}
     </div>
     <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
-      <button class="tbtn" style="font-size:10px;padding:1px 6px"
+      <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
         onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
-      <button class="tbtn" style="font-size:10px;padding:1px 6px"
+      <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
         onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
     </div>`;
   el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';
@@ -887,7 +887,7 @@ function renderRow(entry, isNew) {
     + 'Detection is based on the server\'s RESPONSE, not on reaching this address. '
     + 'Reserved test hosts (.invalid) never resolve, so nothing is actually visited.';
   const probeBdg = _isProbe
-    ? `<span class="sbdg" style="background:#3b6ea5;color:#e8f0ff;margin-right:4px" title="${esc(_probeTip)}">probe</span>`
+    ? `<span class="sbdg" style="background:var(--info-bg);color:var(--info-fg);margin-right:4px" title="${esc(_probeTip)}">probe</span>`
     : '';
   const bodyCell = entry.body_preview
     ? `<span title="${esc(entry.body_preview)}">${esc(entry.body_preview.slice(0,80))}${entry.body_preview.length > 80 ? '…' : ''}</span>`
@@ -915,7 +915,7 @@ function renderRow(entry, isNew) {
     <td class="ch" title="${esc(entry.host)}">${esc(entry.host)}</td>
     <td class="cp" title="${esc(pathWithQuery(entry))}">${esc(pathWithQuery(entry))}${scanBdg}</td>
     <td class="cb">${bodyCell}</td>
-    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
+    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:var(--warn-bg);color:var(--warn-fg);margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
     <td class="cz" style="${ms > 2000 ? 'color:var(--red)' : ms > 500 ? 'color:var(--yellow)' : ''}">${ms != null ? ms.toFixed(0) : ''}</td>`;
   applyColOrderToRow(tr);  // keep cell order in sync with the (persisted) header order
   applyFilterRow(tr, entry);
@@ -1137,9 +1137,9 @@ function renderSmHostList() {
         ${crawlerCnt ? `<span class="host-cnt" style="color:var(--blue)" title="Crawler">C:${crawlerCnt}</span>` : ''}
       </div>
       <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
-        <button class="tbtn" style="font-size:10px;padding:1px 6px"
+        <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
           onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
-        <button class="tbtn" style="font-size:10px;padding:1px 6px"
+        <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
           onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
       </div>`;
     el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';

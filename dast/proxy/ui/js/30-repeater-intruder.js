@@ -110,18 +110,18 @@ function _repBuildPane(tab) {
   toolbar.innerHTML = `
     <button id="rep-back-${tab.id}" class="tbtn" onclick="_repHistNav(${tab.id},-1)" title="Previous request (back)" disabled style="padding:3px 8px">‹</button>
     <button id="rep-fwd-${tab.id}" class="tbtn" onclick="_repHistNav(${tab.id},1)" title="Next request (forward)" disabled style="padding:3px 8px">›</button>
-    <select id="rep-method-${tab.id}" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:11px;width:90px">
+    <select id="rep-method-${tab.id}" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);width:90px">
       ${['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'].map(m =>
         `<option${m===tab.method?' selected':''}>${m}</option>`).join('')}
     </select>
     <input id="rep-url-${tab.id}" value="${esc(tab.url)}" placeholder="https://example.com/path"
-      style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:11px">
-    <label style="font-size:10px;color:var(--txt2);display:flex;align-items:center;gap:3px;white-space:nowrap;cursor:pointer" title="Follow 3xx redirects automatically">
+      style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
+    <label style="font-size:var(--fs-xs);color:var(--txt2);display:flex;align-items:center;gap:3px;white-space:nowrap;cursor:pointer" title="Follow 3xx redirects automatically">
       <input type="checkbox" id="rep-follow-${tab.id}"${tab.followRedirects?' checked':''} style="margin:0"> follow redirects
     </label>
     <button class="tbtn pri" onclick="_repSendTab(${tab.id})">Send</button>
     <button class="tbtn" onclick="_repClearTab(${tab.id})">Clear</button>
-    <span id="rep-status-${tab.id}" style="font-size:10px;color:var(--txt2);min-width:90px"></span>`;
+    <span id="rep-status-${tab.id}" style="font-size:var(--fs-xs);color:var(--txt2);min-width:90px"></span>`;
   pane.appendChild(toolbar);
 
   // Left (request) | drag handle | Right (response)
@@ -134,7 +134,7 @@ function _repBuildPane(tab) {
   left.style.cssText = 'flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:120px';
 
   const hdrLabel = document.createElement('div');
-  hdrLabel.style.cssText = 'padding:4px 14px;font-size:10px;color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
+  hdrLabel.style.cssText = 'padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
   hdrLabel.textContent = 'Headers (one per line):';
 
   const hdrArea = document.createElement('textarea');
@@ -142,7 +142,7 @@ function _repBuildPane(tab) {
   hdrArea.spellcheck = false;
   hdrArea.placeholder = 'Content-Type: application/json\nAuthorization: Bearer token';
   hdrArea.value = tab.headers;
-  hdrArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;border-bottom:1px solid var(--bdr);color:var(--txt);font-family:monospace;font-size:11px;padding:8px 14px;outline:none;min-height:40px';
+  hdrArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;border-bottom:1px solid var(--bdr);color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none;min-height:40px';
 
   // Horizontal drag handle between headers and body
   const hDrag = document.createElement('div');
@@ -150,7 +150,7 @@ function _repBuildPane(tab) {
   hDrag.title = 'Drag to resize';
 
   const bodyLabel = document.createElement('div');
-  bodyLabel.style.cssText = 'padding:4px 14px;font-size:10px;color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
+  bodyLabel.style.cssText = 'padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
   bodyLabel.textContent = 'Body:';
 
   const bodyArea = document.createElement('textarea');
@@ -158,7 +158,7 @@ function _repBuildPane(tab) {
   bodyArea.spellcheck = false;
   bodyArea.placeholder = '{"query": "...", "variables": {}}';
   bodyArea.value = tab.body;
-  bodyArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;color:var(--txt);font-family:monospace;font-size:11px;padding:8px 14px;outline:none;min-height:40px';
+  bodyArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none;min-height:40px';
 
   left.appendChild(hdrLabel);
   left.appendChild(hdrArea);
@@ -177,7 +177,7 @@ function _repBuildPane(tab) {
   right.style.cssText = 'flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:120px';
 
   const respLabel = document.createElement('div');
-  respLabel.style.cssText = 'padding:3px 10px;font-size:10px;color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;display:flex;align-items:center';
+  respLabel.style.cssText = 'padding:3px 10px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;display:flex;align-items:center';
   respLabel.innerHTML = `Response <div class="pane-view-toggle" id="rep-resp-toggle-${tab.id}" style="display:none">` +
     `<button id="rep-resp-btn-raw-${tab.id}" class="on" onclick="_setRepView(${tab.id},'raw')">Raw</button>` +
     `<button id="rep-resp-btn-pretty-${tab.id}" onclick="_setRepView(${tab.id},'pretty')">Pretty</button>` +
@@ -185,7 +185,7 @@ function _repBuildPane(tab) {
 
   const respPre = document.createElement('pre');
   respPre.id = `rep-response-${tab.id}`;
-  respPre.style.cssText = 'flex:1;margin:0;padding:8px 14px;overflow:auto;font-size:11px;color:var(--txt);white-space:pre-wrap;word-break:break-all';
+  respPre.style.cssText = 'flex:1;margin:0;padding:8px 14px;overflow:auto;font-size:var(--fs-sm);color:var(--txt);white-space:pre-wrap;word-break:break-all';
   respPre.innerHTML = tab.response
     ? esc(tab.response)
     : '<span style="color:var(--txt2)">Send a request to see the response here.</span>';
@@ -692,8 +692,8 @@ function _itrRenderResults(results) {
   tbody.innerHTML = '';
   for (const r of results) {
     const tr = document.createElement('tr');
-    const rowColor = r.finding ? 'background:rgba(220,50,50,.12)' :
-                     r.hit     ? 'background:rgba(255,140,0,.12)' : '';
+    const rowColor = r.finding ? 'background:var(--bad-bg)' :
+                     r.hit     ? 'background:var(--warn-bg)' : '';
     if (rowColor) tr.style.cssText = rowColor;
     // Payloads are attack strings by design (built-in, custom or LLM lists):
     // esc() covers the quotes too, so "  onmouseover=..." cannot leave title="".

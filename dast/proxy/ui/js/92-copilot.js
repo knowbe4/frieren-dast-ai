@@ -155,16 +155,16 @@ async function cpLoadHypotheses() {
     const prioColor = { high: 'var(--red)', medium: 'var(--orange)', low: 'var(--txt2)' };
     el.style.display = '';
     el.innerHTML =
-      `<div style="font-size:10px;font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.3px;margin-bottom:6px">Hypotheses to explore (${rows.length})</div>` +
+      `<div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.3px;margin-bottom:6px">Hypotheses to explore (${rows.length})</div>` +
       rows.slice(0, 12).map(h => `
         <div style="display:flex;align-items:baseline;gap:8px;padding:3px 0;border-top:1px solid var(--bdr)">
-          <span style="color:${prioColor[h.priority] || 'var(--txt2)'};font-size:9px;text-transform:uppercase;width:40px;flex-shrink:0">${esc(h.priority || '')}</span>
-          <span style="color:var(--orange);font-family:monospace;font-size:10px;width:84px;flex-shrink:0">${esc(h.attack_type || '')}</span>
-          <span style="color:var(--txt);font-family:monospace;font-size:10px;white-space:nowrap">${esc(h.endpoint || '')}</span>
-          ${h.parameter && h.parameter !== '*' ? `<span style="color:var(--blue);font-size:10px">[${esc(h.parameter)}]</span>` : ''}
-          <span style="color:var(--txt2);font-size:10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.rationale || '')}</span>
+          <span style="color:${prioColor[h.priority] || 'var(--txt2)'};font-size:var(--fs-xs);text-transform:uppercase;width:40px;flex-shrink:0">${esc(h.priority || '')}</span>
+          <span style="color:var(--orange);font-family:monospace;font-size:var(--fs-xs);width:84px;flex-shrink:0">${esc(h.attack_type || '')}</span>
+          <span style="color:var(--txt);font-family:monospace;font-size:var(--fs-xs);white-space:nowrap">${esc(h.endpoint || '')}</span>
+          ${h.parameter && h.parameter !== '*' ? `<span style="color:var(--blue);font-size:var(--fs-xs)">[${esc(h.parameter)}]</span>` : ''}
+          <span style="color:var(--txt2);font-size:var(--fs-xs);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.rationale || '')}</span>
           <button onclick="exploreHypothesis(${jsArg(h.host)},${jsArg(h.attack_type)},${jsArg(h.endpoint)},${jsArg(h.parameter)},${jsArg(h.rationale)})"
-                  style="font-size:9px;padding:1px 7px;background:var(--blue);color:#fff;border:none;border-radius:3px;cursor:pointer;flex-shrink:0">Explore</button>
+                  style="font-size:var(--fs-xs);padding:1px 7px;background:var(--acc);color:var(--on-acc);border:none;border-radius:3px;cursor:pointer;flex-shrink:0">Explore</button>
         </div>`).join('');
   } catch (e) { /* ignore — hypotheses are best-effort */ }
 }
@@ -366,7 +366,7 @@ async function cpLoadSessions() {
     const r = await fetch('/api/copilot/sessions');
     const sessions = await r.json();
     if (!sessions.length) {
-      el.innerHTML = '<div style="padding:12px 14px;color:var(--txt2);font-size:11px">No conversations yet</div>';
+      el.innerHTML = '<div style="padding:12px 14px;color:var(--txt2);font-size:var(--fs-sm)">No conversations yet</div>';
       return;
     }
     el.innerHTML = sessions.map(s => {
@@ -376,10 +376,10 @@ async function cpLoadSessions() {
                    style="padding:8px 12px;cursor:pointer;border-bottom:1px solid var(--bdr);${active}">
         <div style="display:flex;gap:6px;align-items:center">
           <span style="width:7px;height:7px;border-radius:50%;background:${dot};flex-shrink:0"></span>
-          <span style="font-size:11px;color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.session_id)}</span>
-          <span style="font-size:9px;color:var(--txt2);margin-left:auto">${s.message_count || 0} msg</span>
+          <span style="font-size:var(--fs-sm);color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.session_id)}</span>
+          <span style="font-size:var(--fs-xs);color:var(--txt2);margin-left:auto">${s.message_count || 0} msg</span>
         </div>
-        <div style="font-size:9px;color:var(--txt2);margin-top:2px;text-transform:uppercase;letter-spacing:.3px">${esc(s.status || 'idle')}</div>
+        <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:2px;text-transform:uppercase;letter-spacing:.3px">${esc(s.status || 'idle')}</div>
       </div>`;
     }).join('');
   } catch (e) { /* ignore */ }
@@ -587,15 +587,15 @@ function cpRenderAutonomous(session) {
        </div>`;
   el.innerHTML = `
     <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;padding:8px 10px;margin-top:4px">
-      <div style="display:flex;gap:8px;align-items:center;font-size:10px">
+      <div style="display:flex;gap:8px;align-items:center;font-size:var(--fs-xs)">
         <span style="width:7px;height:7px;border-radius:50%;background:${color};flex-shrink:0"></span>
         <span style="font-weight:600;text-transform:uppercase;letter-spacing:.3px;color:${color}">${esc(st || 'idle')}</span>
         ${auto.detail ? `<span style="color:var(--txt2)">— ${esc(auto.detail)}</span>` : ''}
       </div>
-      <div style="font-size:10px;color:var(--txt2);margin-top:4px">
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:4px">
         ${auto.turns || 0} turns · ${auto.tool_calls || 0}/${(auto.config || {}).max_tool_calls || '?'} tool calls · ${auto.seconds_remaining || 0}s left
       </div>
-      <div id="cp-ui-routes" style="font-size:10px;color:var(--txt2);margin-top:4px"></div>
+      <div id="cp-ui-routes" style="font-size:var(--fs-xs);color:var(--txt2);margin-top:4px"></div>
       ${controls}
     </div>`;
   // SPA exploration map (complete-mode frontier). Fire-and-forget refresh.
@@ -628,8 +628,8 @@ function cpBubble(m) {
   const who = isOp ? 'you' : 'copilot';
   return `<div style="display:flex;justify-content:${align}">
       <div style="max-width:78%;background:${bg};border:1px solid ${border};border-radius:8px;padding:8px 12px">
-        <div style="font-size:9px;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">${who}</div>
-        <div style="font-size:12px;color:var(--txt);line-height:1.55;white-space:pre-wrap;word-break:break-word">${esc(m.content || '')}</div>
+        <div style="font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">${who}</div>
+        <div style="font-size:var(--fs-base);color:var(--txt);line-height:1.55;white-space:pre-wrap;word-break:break-word">${esc(m.content || '')}</div>
       </div>
     </div>`;
 }
@@ -658,12 +658,12 @@ async function cpRefreshSession(sid, btnEl) {
 function cpBlockedBadge(reason) {
   const sid = _cpActive ? esc(_cpActive) : '';
   const refreshBtn = sid
-    ? `<button class="tbtn" style="font-size:9px;padding:2px 8px"
+    ? `<button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px"
          onclick="cpRefreshSession(${jsArg(sid)}, this)">Refresh Session</button>`
     : '';
   return `<div style="align-self:flex-start;display:flex;align-items:center;gap:6px;margin-left:2px">
-      <span style="font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;color:var(--yellow);
-                   border:1px solid #7a6000;background:#3a2d00;border-radius:3px;padding:2px 7px">blocked: ${esc(reason)}</span>
+      <span style="font-size:var(--fs-xs);font-weight:600;text-transform:uppercase;letter-spacing:.4px;color:var(--yellow);
+                   border:1px solid var(--warn-bdr);background:var(--warn-bg);border-radius:3px;padding:2px 7px">blocked: ${esc(reason)}</span>
       ${refreshBtn}
     </div>`;
 }
@@ -676,7 +676,7 @@ function cpRenderActivity(session, inProgress) {
   const latest = steps.length ? steps[steps.length - 1] : null;
 
   const live = inProgress
-    ? `<div style="display:flex;align-items:center;gap:8px;color:var(--acc2);font-size:11px;padding:2px">
+    ? `<div style="display:flex;align-items:center;gap:8px;color:var(--acc2);font-size:var(--fs-sm);padding:2px">
          <div style="width:8px;height:8px;border-radius:50%;background:var(--acc2);animation:cp-pulse 1s infinite"></div>
          <span>${esc((latest && latest.thought) || 'working...')}</span>
        </div>`
@@ -687,7 +687,7 @@ function cpRenderActivity(session, inProgress) {
   const actKey = `activity:${sid}`;
   const actOpen = cpOpenDetails.has(actKey) ? ' open' : '';
   const log = items
-    ? `<details${actOpen} ontoggle="cpToggleDetails(${jsArg(actKey)}, this.open)" style="font-size:10px;color:var(--txt2)">
+    ? `<details${actOpen} ontoggle="cpToggleDetails(${jsArg(actKey)}, this.open)" style="font-size:var(--fs-xs);color:var(--txt2)">
          <summary style="cursor:pointer;padding:2px 0">Tool activity (${steps.length} step${steps.length === 1 ? '' : 's'})</summary>
          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px">${items}</div>
        </details>`
@@ -700,19 +700,19 @@ function cpTraceEvent(ev, sid) {
   if (ev.type === 'step') {
     return `<div style="border-left:2px solid var(--orange);padding:3px 9px;background:var(--bg2);border-radius:0 3px 3px 0">
         <div style="display:flex;gap:6px;align-items:center">
-          <span style="font-size:9px;color:var(--txt2)">step ${ev.step}</span>
-          <span style="font-size:9px;font-weight:600;text-transform:uppercase;color:var(--orange)">${esc(ev.action || '')}</span>
+          <span style="font-size:var(--fs-xs);color:var(--txt2)">step ${ev.step}</span>
+          <span style="font-size:var(--fs-xs);font-weight:600;text-transform:uppercase;color:var(--orange)">${esc(ev.action || '')}</span>
         </div>
-        ${ev.thought ? `<div style="font-size:10px;color:var(--txt);margin-top:2px">${esc(ev.thought)}</div>` : ''}
+        ${ev.thought ? `<div style="font-size:var(--fs-xs);color:var(--txt);margin-top:2px">${esc(ev.thought)}</div>` : ''}
       </div>`;
   }
   if (ev.type === 'observation') {
     const obsKey = `obs:${sid}:${ev.step}`;
     const obsOpen = cpOpenDetails.has(obsKey) ? ' open' : '';
     return `<details${obsOpen} ontoggle="cpToggleDetails(${jsArg(obsKey)}, this.open)" style="margin-left:9px">
-        <summary style="cursor:pointer;font-size:9px;color:var(--txt2)">observation (step ${ev.step})</summary>
-        <pre style="margin-top:4px;padding:7px;background:#0a0a1a;border:1px solid var(--bdr);border-radius:3px;
-             font-size:10px;overflow:auto;white-space:pre-wrap;color:#7ef7a0;max-height:160px">${esc(ev.observation || '')}</pre>
+        <summary style="cursor:pointer;font-size:var(--fs-xs);color:var(--txt2)">observation (step ${ev.step})</summary>
+        <pre style="margin-top:4px;padding:7px;background:var(--code-bg);border:1px solid var(--bdr);border-radius:3px;
+             font-size:var(--fs-xs);overflow:auto;white-space:pre-wrap;color:var(--ok-fg);max-height:160px">${esc(ev.observation || '')}</pre>
       </details>`;
   }
   return '';
@@ -725,13 +725,13 @@ function cpRenderPause(session) {
   const sid = esc(session.session_id);
 
   if (kind === 'approve') {
-    return `<div style="background:#3a2d00;border:1px solid #7a6000;border-radius:4px;padding:12px 14px;margin:8px 0">
-        <div style="font-size:11px;color:var(--yellow);font-weight:600;margin-bottom:6px">Out-of-scope host — authorize?</div>
-        <div style="font-size:10px;color:var(--txt2);margin-bottom:4px">
+    return `<div style="background:var(--warn-bg);border:1px solid var(--warn-bdr);border-radius:4px;padding:12px 14px;margin:8px 0">
+        <div style="font-size:var(--fs-sm);color:var(--yellow);font-weight:600;margin-bottom:6px">Out-of-scope host — authorize?</div>
+        <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">
           The copilot wants to send a <code style="color:var(--orange)">${esc(payload.method || 'GET')}</code>
           via <code style="color:var(--orange)">${esc(payload.tool || 'tool')}</code> to a host that is not in scope:
         </div>
-        <code style="display:block;font-size:10px;background:var(--bg2);padding:6px 8px;border-radius:3px;
+        <code style="display:block;font-size:var(--fs-xs);background:var(--bg2);padding:6px 8px;border-radius:3px;
               word-break:break-all;margin-bottom:10px">${esc(payload.url || payload.host || '')}</code>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="tbtn del" onclick="cpResume(${jsArg(sid)},'approve',{decision:'deny'})">Deny</button>
@@ -742,11 +742,11 @@ function cpRenderPause(session) {
   }
 
   if (kind === 'guidance') {
-    return `<div style="background:#3a2d00;border:1px solid #7a6000;border-radius:4px;padding:12px 14px;margin:8px 0">
-        <div style="font-size:11px;color:var(--yellow);font-weight:600;margin-bottom:6px">The copilot needs your help to continue</div>
-        <div style="font-size:11px;color:var(--txt);line-height:1.5;margin-bottom:8px;white-space:pre-wrap;word-break:break-word">${esc(payload.message || 'It is blocked and asked for guidance.')}</div>
+    return `<div style="background:var(--warn-bg);border:1px solid var(--warn-bdr);border-radius:4px;padding:12px 14px;margin:8px 0">
+        <div style="font-size:var(--fs-sm);color:var(--yellow);font-weight:600;margin-bottom:6px">The copilot needs your help to continue</div>
+        <div style="font-size:var(--fs-sm);color:var(--txt);line-height:1.5;margin-bottom:8px;white-space:pre-wrap;word-break:break-word">${esc(payload.message || 'It is blocked and asked for guidance.')}</div>
         <textarea id="cp-guidance-answer" rows="2" placeholder="Answer (e.g. a value it needs, or how to proceed)..."
-          style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:7px 9px;border-radius:4px;font-size:12px;font-family:inherit;resize:vertical;margin-bottom:8px"></textarea>
+          style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:7px 9px;border-radius:4px;font-size:var(--fs-base);font-family:inherit;resize:vertical;margin-bottom:8px"></textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="tbtn pri" onclick="cpAnswerGuidance(${jsArg(sid)},'continue')">Answer &amp; continue</button>
           <button class="tbtn" onclick="cpAnswerGuidance(${jsArg(sid)},'pause')">Answer &amp; pause</button>
@@ -756,9 +756,9 @@ function cpRenderPause(session) {
   }
 
   if (kind === 'auth') {
-    return `<div style="background:#3a2d00;border:1px solid #7a6000;border-radius:4px;padding:12px 14px;margin:8px 0">
-        <div style="font-size:11px;color:var(--yellow);font-weight:600;margin-bottom:6px">Login required</div>
-        <div style="font-size:10px;color:var(--txt2);margin-bottom:10px">
+    return `<div style="background:var(--warn-bg);border:1px solid var(--warn-bdr);border-radius:4px;padding:12px 14px;margin:8px 0">
+        <div style="font-size:var(--fs-sm);color:var(--yellow);font-weight:600;margin-bottom:6px">Login required</div>
+        <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:10px">
           The target returned an auth wall (HTTP ${esc(String(payload.status || ''))}). Open a browser, log in,
           then click "Login done" — the captured session cookies are handed to the copilot to retry.
         </div>
@@ -766,7 +766,7 @@ function cpRenderPause(session) {
           <button class="tbtn pri" onclick="cpOpenBrowser(${jsArg(sid)})">Open Browser</button>
           <button class="tbtn" id="cp-login-done-btn" onclick="cpLoginDone(${jsArg(sid)})" disabled>Login done — retry</button>
           <button class="tbtn del" onclick="cpResume(${jsArg(sid)},'auth',{cookies:{}})">Skip (no session)</button>
-          <span id="cp-auth-msg" style="font-size:10px;color:var(--txt2);align-self:center"></span>
+          <span id="cp-auth-msg" style="font-size:var(--fs-xs);color:var(--txt2);align-self:center"></span>
         </div>
       </div>`;
   }

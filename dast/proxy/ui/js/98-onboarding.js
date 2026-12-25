@@ -67,7 +67,7 @@
           <span style="flex:1">Welcome to Frieren DAST-AI</span>
           <button class="tbtn" id="_ob_close" aria-label="Close">✕</button>
         </div>
-        <div class="modal-body" style="font-size:12px;line-height:1.7;color:var(--txt)">
+        <div class="modal-body" style="font-size:var(--fs-base);line-height:1.7;color:var(--txt)">
           <p style="margin-bottom:14px;color:var(--txt2)">
             Frieren is a proxy-driven scanner: it sits between your browser and the
             target, then hunts for real, exploitable vulnerabilities in what you browse.
@@ -92,7 +92,7 @@
               <span style="color:var(--txt2)">auto-scan every in-scope request as it arrives.</span>
             </div>
           </div>
-          <p style="color:var(--txt3);font-size:11px;margin-bottom:16px">
+          <p style="color:var(--txt3);font-size:var(--fs-sm);margin-bottom:16px">
             Tabs are grouped: <strong>Triage</strong>, <strong>Capture</strong>,
             <strong>Analyze</strong>, <strong>Tools</strong>. Reopen this guide anytime
             from the <strong>?</strong> in the top bar.

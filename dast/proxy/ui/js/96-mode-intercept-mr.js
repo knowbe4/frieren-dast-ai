@@ -16,7 +16,8 @@ async function setAutoScan(enabled) {
   } catch (_) {}
 }
 
-async function setMode(mode) {
+// `quiet` restores the saved mode when the page opens, with no message.
+async function setMode(mode, quiet) {
   _aiMode = mode === 'ai';
   await fetch('/api/mode', {
     method: 'POST',
@@ -29,17 +30,16 @@ async function setMode(mode) {
 
   if (_aiMode) {
     manual.classList.remove('on'); ai.classList.add('on');
-    ai.style.background = 'var(--green)';
     // Save current auto-scan state and enable it in AI mode.
     _autoScanBeforeAiMode = _autoScanEnabled;
     await setAutoScan(true);
-    showToast('AI mode — auto-scanning all in-scope traffic');
+    if (!quiet) showToast('AI mode — auto-scanning all in-scope traffic');
   } else {
-    ai.classList.remove('on'); ai.style.background = '';
+    ai.classList.remove('on');
     manual.classList.add('on');
     // Restore auto-scan to what it was before AI mode.
     await setAutoScan(_autoScanBeforeAiMode);
-    showToast('Manual mode');
+    if (!quiet) showToast('Manual mode');
   }
 }
 
@@ -48,7 +48,7 @@ async function loadMode() {
   try {
     const r = await fetch('/api/mode');
     const d = await r.json();
-    if (d.ai_mode) setMode('ai'); else setMode('manual');
+    setMode(d.ai_mode ? 'ai' : 'manual', true);
   } catch(_) {}
 }
 
@@ -132,7 +132,7 @@ function _interceptRenderQueue() {
   if (!list) return;
   if (count) count.textContent = `${_interceptQueue.length} pending`;
   if (!_interceptQueue.length) {
-    list.innerHTML = `<div style="padding:20px;color:var(--txt2);font-size:11px;text-align:center">${
+    list.innerHTML = `<div style="padding:20px;color:var(--txt2);font-size:var(--fs-sm);text-align:center">${
       _interceptEnabled ? 'No requests intercepted yet.' : 'Intercept is OFF.'
     }</div>`;
     _interceptSelId = null;
@@ -141,7 +141,7 @@ function _interceptRenderQueue() {
   }
   list.innerHTML = _interceptQueue.map(req => {
     const on    = req.id === _interceptSelId ? ' on' : '';
-    const phase = req.phase === 'response' ? '<span style="font-size:9px;color:var(--orange);margin-left:3px">[resp]</span>' : '';
+    const phase = req.phase === 'response' ? '<span style="font-size:var(--fs-xs);color:var(--orange);margin-left:3px">[resp]</span>' : '';
     return `<div class="iq-item${on}" onclick="_interceptSelectReq(${jsArg(req.id)})">
       <span class="cm ${esc(req.method)} iq-method">${esc(req.method)}</span>
       <span class="iq-url" title="${esc(req.url)}">${esc(req.host)}${esc(req.path)}</span>${phase}
@@ -250,8 +250,8 @@ function _interceptRenderDiff(req) {
     + `${sign} ${esc(text)}</div>`;
   const parts = [];
   // Removed lines (in original, not in current), then added (in current, not original).
-  origLines.forEach(l => { if (!curSet.has(l)) parts.push(row('-', l, '#ff8f8f', '#2a1414')); });
-  curLines.forEach(l  => { if (!origSet.has(l)) parts.push(row('+', l, '#9fe09f', '#14240f')); });
+  origLines.forEach(l => { if (!curSet.has(l)) parts.push(row('-', l, 'var(--bad-fg)', 'var(--bad-bg)')); });
+  curLines.forEach(l  => { if (!origSet.has(l)) parts.push(row('+', l, 'var(--ok-fg)', 'var(--ok-bg)')); });
   if (!parts.length) parts.push(`<div style="padding:8px 14px;color:var(--txt2)">No changes from the originally intercepted request.</div>`);
   diffEl.innerHTML = parts.join('');
   textarea.style.display = 'none';

@@ -24,8 +24,8 @@ async function loadOverview() {
     ];
     document.getElementById('ov-stat-cards').innerHTML = cards.map(c => `
       <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px">
-        <div style="font-size:10px;color:var(--txt2);margin-bottom:4px;text-transform:uppercase;letter-spacing:.4px">${esc(c.label)}</div>
-        <div style="font-size:28px;font-weight:700;color:${c.color};line-height:1">${c.value}</div>
+        <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px;text-transform:uppercase;letter-spacing:.4px">${esc(c.label)}</div>
+        <div style="font-size:var(--fs-xl);font-weight:700;color:${c.color};line-height:1">${c.value}</div>
       </div>`).join('');
 
     // Findings by severity bars
@@ -35,11 +35,11 @@ async function loadOverview() {
       const n = sevCounts[sev] || 0;
       const pct = Math.round(n / maxSev * 100);
       return `<div style="display:flex;align-items:center;gap:8px">
-        <div style="width:70px;font-size:11px;color:${_SEV_COLOR[sev]};text-transform:capitalize">${sev}</div>
+        <div style="width:70px;font-size:var(--fs-sm);color:${_SEV_COLOR[sev]};text-transform:capitalize">${sev}</div>
         <div style="flex:1;height:8px;background:var(--bg3);border-radius:4px;overflow:hidden">
           <div style="width:${pct}%;height:100%;background:${_SEV_COLOR[sev]};border-radius:4px;transition:width .3s"></div>
         </div>
-        <div style="width:28px;text-align:right;font-size:11px;color:var(--txt2)">${n}</div>
+        <div style="width:28px;text-align:right;font-size:var(--fs-sm);color:var(--txt2)">${n}</div>
       </div>`;
     }).join('');
 
@@ -47,11 +47,11 @@ async function loadOverview() {
     if (aData.agents) {
       const agentColors = {
         xss:'var(--orange)',sqli:'var(--red)',ssrf:'var(--blue)',lfi:'var(--orange)',
-        auth_bypass:'var(--red)',discovery:'var(--green)',sensitive_data:'var(--blue)',llm_injection:'#b48ead',
+        auth_bypass:'var(--red)',discovery:'var(--green)',sensitive_data:'var(--blue)',llm_injection:'var(--alt-fg)',
       };
       document.getElementById('ov-agents').innerHTML = aData.agents.map(a => `
         <span style="background:var(--bg3);border:1px solid var(--bdr);border-radius:12px;
-                     padding:3px 10px;font-size:11px;color:${agentColors[a.attack_type]||'var(--txt)'}">
+                     padding:3px 10px;font-size:var(--fs-sm);color:${agentColors[a.attack_type]||'var(--txt)'}">
           ${esc(a.name)}
         </span>`).join('');
     }
@@ -60,7 +60,7 @@ async function loadOverview() {
     const recent = ov.recent_findings || [];
     if (!recent.length) {
       document.getElementById('ov-recent-findings').innerHTML =
-        '<div style="color:var(--txt2);font-size:11px">No findings yet.</div>';
+        '<div style="color:var(--txt2);font-size:var(--fs-sm)">No findings yet.</div>';
     } else {
       const _vLabel = {
         ai:'AI validated','passive+ai':'Passive+AI',pattern:'Pattern match',passive:'Passive',imported:'Imported',
@@ -68,12 +68,12 @@ async function loadOverview() {
         error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',response_diff:'Response diff',
       };
       const _vColor = {
-        ai:'#4fc3f7','passive+ai':'#81d4fa',pattern:'#9e9e9e',passive:'#9e9e9e',imported:'#ce93d8',
-        browser:'#4caf50',time_based:'#ffc107',oob_callback:'#ff9800',
-        error_pattern:'#ef5350',file_match:'#81c784',secret_pattern:'#ba68c8',response_diff:'#4dd0e1',
+        ai:'var(--info-fg)','passive+ai':'var(--info-fg)',pattern:'var(--txt3)',passive:'var(--txt3)',imported:'var(--alt-fg)',
+        browser:'var(--ok-fg)',time_based:'var(--warn-fg)',oob_callback:'var(--warn-fg)',
+        error_pattern:'var(--bad-fg)',file_match:'var(--ok-fg)',secret_pattern:'var(--alt-fg)',response_diff:'var(--info-fg)',
       };
       document.getElementById('ov-recent-findings').innerHTML =
-        `<table style="width:100%;border-collapse:collapse;font-size:11px">
+        `<table style="width:100%;border-collapse:collapse;font-size:var(--fs-sm)">
           <thead><tr style="color:var(--txt2);border-bottom:1px solid var(--bdr)">
             <th style="padding:3px 8px;text-align:left;font-weight:500;width:70px">Severity</th>
             <th style="padding:3px 8px;text-align:left;font-weight:500">Title</th>
@@ -85,20 +85,20 @@ async function loadOverview() {
             const _vbyList2 = Array.isArray(_vbyRaw2) ? _vbyRaw2 : (_vbyRaw2 ? [_vbyRaw2] : ['passive']);
             const vBadge = _vbyList2.map(v => {
               if (v === 'ai' && f.dismissed) {
-                return `<span style="font-size:9px;padding:1px 5px;border-radius:3px;background:#ef535022;color:#ef5350;border:1px solid #ef535055;margin-right:3px">AI rejected</span>`;
+                return `<span style="font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--bad-bg);color:var(--bad-fg);border:1px solid var(--bad-bdr);margin-right:3px">AI rejected</span>`;
               }
               const lbl = _vLabel[v] || v;
-              const col = _vColor[v] || '#6b7280';
+              const col = _vColor[v] || 'var(--txt3)';
               // Enrich the AI badge with WHEN it was validated so a historical
               // AI verdict reads distinctly from current AI availability.
               let _tip = lbl;
               if (v === 'ai' && f.validated_at) {
                 _tip = `AI validated ${f.validated_at.replace('T', ' ').slice(0, 16)}`;
               }
-              return `<span title="${esc(_tip)}" style="font-size:9px;padding:1px 5px;border-radius:3px;background:${col}22;color:${col};border:1px solid ${col}55;margin-right:3px">${esc(lbl)}</span>`;
+              return `<span title="${esc(_tip)}" style="font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:color-mix(in srgb, ${col} 14%, transparent);color:${col};border:1px solid color-mix(in srgb, ${col} 35%, transparent);margin-right:3px">${esc(lbl)}</span>`;
             }).join('');
             return `
-            <tr style="border-bottom:1px solid var(--bdr3,#252525);cursor:pointer"
+            <tr style="border-bottom:1px solid var(--line);cursor:pointer"
                 onclick="goToFinding(${jsArg(f.entry_id||'')},${jsArg(f.title||'')})">
               <td style="padding:4px 8px;color:${_SEV_COLOR[f.severity]||'var(--txt2)'}">
                 ${esc(f.severity||'?')}
@@ -108,7 +108,7 @@ async function loadOverview() {
                 ${esc((f.title||'').slice(0,60))}
               </td>
               <td style="padding:4px 8px">${vBadge}</td>
-              <td style="padding:4px 8px;color:var(--txt2);font-family:monospace;font-size:10px">
+              <td style="padding:4px 8px;color:var(--txt2);font-family:monospace;font-size:var(--fs-xs)">
                 ${esc(f.host||'')}
               </td>
             </tr>`;
@@ -120,7 +120,7 @@ async function loadOverview() {
     // Engine status
     const aiOk = s.ai_enabled;
     document.getElementById('ov-engine').innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:8px;font-size:11px">
+      <div style="display:flex;flex-direction:column;gap:8px;font-size:var(--fs-sm)">
         <div style="display:flex;justify-content:space-between">
           <span style="color:var(--txt2)">AI status</span>
           <span style="color:${aiOk?'var(--green)':'var(--red)'}">${aiOk?'connected':'offline'}</span>
@@ -676,27 +676,27 @@ async function loadNoiseStatus() {
     if (!r.ok) return;
     const n = await r.json();
     if (n.profile === 'off') {
-      el.innerHTML = '<span style="color:var(--txt3);font-size:10px">Governor off — probes run at full speed.</span>';
+      el.innerHTML = '<span style="color:var(--txt3);font-size:var(--fs-xs)">Governor off — probes run at full speed.</span>';
       return;
     }
     const rows = (n.hosts || []).map(h => `
-      <tr style="border-bottom:1px solid var(--bdr3,#252525)">
+      <tr style="border-bottom:1px solid var(--line)">
         <td style="padding:3px 6px;font-family:monospace;color:var(--txt)">${esc(h.host)}</td>
         <td style="padding:3px 6px;text-align:right;color:var(--txt2)">${h.sent}</td>
         <td style="padding:3px 6px;text-align:right;color:var(--txt2)">${h.inflight}${h.peak_inflight > h.inflight ? ` (peak ${h.peak_inflight})` : ''}</td>
         <td style="padding:3px 6px;text-align:right;color:${h.backoff_remaining_s > 0 ? 'var(--orange)' : 'var(--txt3)'}">${h.backoff_remaining_s > 0 ? h.backoff_remaining_s + 's' : '—'}</td>
       </tr>`).join('');
     el.innerHTML = `
-      <div style="font-size:10px;color:var(--txt2);margin-bottom:4px">Profile <b style="color:var(--orange)">${esc(n.profile)}</b>
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">Profile <b style="color:var(--orange)">${esc(n.profile)}</b>
         · ${n.total_sent} paced request${n.total_sent === 1 ? '' : 's'}${n.user_agent_set ? ' · UA override set' : ''}</div>
-      ${rows ? `<table style="width:100%;border-collapse:collapse;font-size:10px">
+      ${rows ? `<table style="width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
         <thead><tr style="color:var(--txt2);border-bottom:1px solid var(--bdr)">
           <th style="text-align:left;padding:3px 6px;font-weight:500">Host</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">Sent</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">In flight</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">Backoff</th>
         </tr></thead><tbody>${rows}</tbody></table>`
-      : '<div style="color:var(--txt3);font-size:10px">No paced requests yet.</div>'}`;
+      : '<div style="color:var(--txt3);font-size:var(--fs-xs)">No paced requests yet.</div>'}`;
   } catch (e) {}
 }
 loadNoiseStatus();
@@ -722,7 +722,7 @@ function showLlmCostStatus(c) {
     (c.limit_usd ? ` of ${c.limit_usd.toFixed(2)} spent` : ' spent, no cap') +
     (c.refused ? ` · ${c.refused} calls refused (ran deterministic)` : '') +
     (unpriced.length ? ` · no price known for ${unpriced.join(', ')}: counted at the highest list price` : '');
-  el.style.color = spent || unpriced.length ? 'var(--red, #e5534b)' : 'var(--txt3)';
+  el.style.color = spent || unpriced.length ? 'var(--red)' : 'var(--txt3)';
 }
 
 // Show how much of the run's LLM call budget is spent.
@@ -744,6 +744,6 @@ async function refreshLlmBudgetStatus() {
     el.textContent = `${b.used} / ${b.limit} calls used` +
       (b.refused ? ` · ${b.refused} refused (ran deterministic)` : '') +
       (spent ? ' · budget spent' : '');
-    el.style.color = spent ? 'var(--red, #e5534b)' : 'var(--txt2)';
+    el.style.color = spent ? 'var(--red)' : 'var(--txt2)';
   } catch (_) {}
 }

@@ -15,14 +15,14 @@ function _codeRenderSources() {
     inp.type = 'text';
     inp.placeholder = '/path/to/repo  or  https://gitlab.com/group/project';
     inp.value = val;
-    inp.style.cssText = 'flex:1;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:10px';
+    inp.style.cssText = 'flex:1;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:5px 8px;border-radius:3px;font-size:var(--fs-xs)';
     inp.oninput = () => { _codeSources[idx] = inp.value; };
     row.appendChild(inp);
     if (_codeSources.length > 1) {
       const btn = document.createElement('button');
       btn.className = 'tbtn del';
       btn.textContent = 'x';
-      btn.style.cssText = 'font-size:9px;padding:2px 6px;flex-shrink:0';
+      btn.style.cssText = 'font-size:var(--fs-xs);padding:2px 6px;flex-shrink:0';
       btn.onclick = () => { _codeSources.splice(idx, 1); _codeRenderSources(); };
       row.appendChild(btn);
     }
@@ -40,16 +40,16 @@ _codeRenderSources();
 
 const _codeSevColor = {
   critical: 'var(--red)',
-  high:     '#f97316',
+  high:     'var(--warn-fg)',
   medium:   'var(--yellow)',
   low:      'var(--txt2)',
 };
 
 const _codeMethodColor = {
-  GET:    '#4ade80',
-  POST:   '#60a5fa',
-  PUT:    '#f97316',
-  PATCH:  '#a78bfa',
+  GET:    'var(--ok-fg)',
+  POST:   'var(--info-fg)',
+  PUT:    'var(--warn-fg)',
+  PATCH:  'var(--alt-fg)',
   DELETE: 'var(--red)',
 };
 
@@ -130,7 +130,7 @@ function codeStartPolling(id, phase) {
     };
     const st = s.status || '';
     if (!st) { clearInterval(_codePolling); _codePolling = null; return; }
-    _codeSetStatus(statusLabels[st] || st, st === 'error' ? 'var(--red)' : st.endsWith('ed') ? '#4ade80' : 'var(--yellow)');
+    _codeSetStatus(statusLabels[st] || st, st === 'error' ? 'var(--red)' : st.endsWith('ed') ? 'var(--ok-fg)' : 'var(--yellow)');
 
     if (terminalStates.includes(s.status)) {
       clearInterval(_codePolling);
@@ -185,16 +185,16 @@ async function codeValidateAllHypotheses() {
 
 function _buildHypStatusBadge(status) {
   const _map = {
-    queued:    ['#1a2a1a','#66bb6a','Queued'],
-    scanning:  ['#1a1a2a','#60a5fa','Scanning…'],
-    confirmed: ['#2a0a0a','#ef5350','Confirmed'],
-    safe:      ['#0a1a0a','#4caf50','Safe — no vuln'],
-    error:     ['#2a1a0a','#ff9800','Scan error'],
-    pending:   ['#1a1a1a','var(--txt2)','Waiting for URL'],
+    queued:    ['var(--ok-bg)','var(--ok-fg)','Queued'],
+    scanning:  ['var(--info-bg)','var(--info-fg)','Scanning…'],
+    confirmed: ['var(--bad-bg)','var(--bad-fg)','Confirmed'],
+    safe:      ['var(--ok-bg)','var(--ok-fg)','Safe — no vuln'],
+    error:     ['var(--warn-bg)','var(--warn-fg)','Scan error'],
+    pending:   ['var(--bg3)','var(--txt2)','Waiting for URL'],
   };
   const [bg, color, label] = _map[status] || [];
   if (!label) return '';
-  return `<span class="hyp-status-badge" style="font-size:9px;padding:1px 6px;border-radius:3px;background:${bg};color:${color};border:1px solid ${color}">${label}</span>`;
+  return `<span class="hyp-status-badge" style="font-size:var(--fs-xs);padding:1px 6px;border-radius:3px;background:${bg};color:${color};border:1px solid ${color}">${label}</span>`;
 }
 
 function _buildHypCard(h, statusOverride) {
@@ -217,9 +217,9 @@ function _buildHypCard(h, statusOverride) {
           const _t = (v === 'ai' && f.validated_at) ? ` title="${esc('AI validated ' + f.validated_at.replace('T',' ').slice(0,16))}"` : '';
           return `<span class="vbdg ${_VBY_C[v]||'vbdg-pattern'}"${_t}>${esc(_VBY_L[v]||v)}</span>`;
         }).join('');
-        const importBadge = f.import_status === 'confirmed' ? '<span style="margin-left:4px;font-size:9px;padding:1px 4px;border-radius:3px;background:#1a3a1a;color:#4caf50;border:1px solid #4caf50">Replay confirmed</span>'
-          : f.import_status === 'unconfirmed' ? '<span style="margin-left:4px;font-size:9px;padding:1px 4px;border-radius:3px;background:#3a2a0a;color:#ff9800;border:1px solid #ff9800">Replay unconfirmed</span>' : '';
-        return `<div style="font-size:10px;margin-bottom:4px">
+        const importBadge = f.import_status === 'confirmed' ? '<span style="margin-left:4px;font-size:var(--fs-xs);padding:1px 4px;border-radius:3px;background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-fg)">Replay confirmed</span>'
+          : f.import_status === 'unconfirmed' ? '<span style="margin-left:4px;font-size:var(--fs-xs);padding:1px 4px;border-radius:3px;background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg)">Replay unconfirmed</span>' : '';
+        return `<div style="font-size:var(--fs-xs);margin-bottom:4px">
           <span style="color:${_SEV_COLOR[f.severity?.toLowerCase()]||'var(--txt2)'}">● </span>
           <strong>${esc(f.title)}</strong> ${vBadges}${importBadge}
           ${f.reasoning ? `<div style="color:var(--txt2);font-style:italic;margin-top:2px;margin-left:12px">${esc(f.reasoning)}</div>` : ''}
@@ -227,27 +227,27 @@ function _buildHypCard(h, statusOverride) {
       }).join('')}
     </div>` : '';
 
-  const _validateBtn = `<button class="tbtn" style="font-size:9px;padding:2px 8px"
+  const _validateBtn = `<button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px"
       onclick="codeSendToH1(${jsArg(h.endpoint_path)},${jsArg(h.vuln_type)},${jsArg(h.reasoning)},${jsArg(h.suggested_payload)},${jsArg(h.method||'GET')})">${status === 'confirmed' || status === 'safe' ? 'Re-validate' : 'Validate'}</button>`;
   const _viewBtn = h.scan_entry_id
-    ? `<button class="tbtn" style="font-size:9px;padding:2px 8px" onclick="goToEntry(${jsArg(h.scan_entry_id)})">View request →</button>`
+    ? `<button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px" onclick="goToEntry(${jsArg(h.scan_entry_id)})">View request →</button>`
     : '';
   const actionBtn = (status === 'confirmed' || status === 'safe' || status === 'error')
     ? `<div style="margin-left:auto;display:flex;gap:4px">${_viewBtn}${_validateBtn}</div>`
     : _aiMode
-      ? '<span style="margin-left:auto;font-size:9px;color:var(--green)">queued</span>'
+      ? '<span style="margin-left:auto;font-size:var(--fs-xs);color:var(--green)">queued</span>'
       : `<div style="margin-left:auto">${_validateBtn}</div>`;
 
   return `
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
-      <span style="color:${color};font-weight:600;font-size:10px">${esc(h.severity.toUpperCase())}</span>
-      <span style="font-size:11px;font-weight:600">${esc(h.vuln_type)}</span>
-      <span style="font-family:monospace;font-size:10px;color:var(--accent)">${esc(h.endpoint_path)}</span>
+      <span style="color:${color};font-weight:600;font-size:var(--fs-xs)">${esc(h.severity.toUpperCase())}</span>
+      <span style="font-size:var(--fs-sm);font-weight:600">${esc(h.vuln_type)}</span>
+      <span style="font-family:monospace;font-size:var(--fs-xs);color:var(--acc2)">${esc(h.endpoint_path)}</span>
       ${badge}
       ${actionBtn}
     </div>
-    <div style="font-size:10px;color:var(--txt2);margin-bottom:4px">${esc(h.reasoning)}</div>
-    <div style="font-family:monospace;font-size:9px;color:var(--txt2);background:var(--bg);padding:4px 6px;border-radius:3px">${esc(h.suggested_payload)}</div>
+    <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">${esc(h.reasoning)}</div>
+    <div style="font-family:monospace;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg);padding:4px 6px;border-radius:3px">${esc(h.suggested_payload)}</div>
     ${findingsHtml}`;
 }
 
@@ -293,8 +293,8 @@ function codeAddExtraUrl() {
   const row = document.createElement('div');
   row.style.cssText = 'display:flex;gap:4px';
   row.innerHTML = `<input type="text" placeholder="https://api.example.com"
-    style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-size:10px">
-    <button class="tbtn del" style="font-size:9px;padding:1px 6px;flex-shrink:0" onclick="this.parentElement.remove()">✕</button>`;
+    style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-size:var(--fs-xs)">
+    <button class="tbtn del" style="font-size:var(--fs-xs);padding:1px 6px;flex-shrink:0" onclick="this.parentElement.remove()">✕</button>`;
   container.appendChild(row);
   row.querySelector('input').focus();
 }
@@ -338,8 +338,8 @@ async function codeLoadResults(id) {
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:4px';
       row.innerHTML = `<input type="text" value="${esc(u)}"
-        style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-size:10px">
-        <button class="tbtn del" style="font-size:9px;padding:1px 6px;flex-shrink:0" onclick="this.parentElement.remove()">✕</button>`;
+        style="flex:1;min-width:0;background:var(--bg2);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-size:var(--fs-xs)">
+        <button class="tbtn del" style="font-size:var(--fs-xs);padding:1px 6px;flex-shrink:0" onclick="this.parentElement.remove()">✕</button>`;
       extraContainer.appendChild(row);
     });
   }
@@ -347,7 +347,7 @@ async function codeLoadResults(id) {
   window._codeHosts = {};
   Object.values(entries).forEach(e => { if (e.host) window._codeHosts[e.host] = 1; });
 
-  const statusColors = { scanned: '#4ade80', enriched: '#60a5fa', scanning: 'var(--yellow)', enriching: 'var(--yellow)', error: 'var(--red)' };
+  const statusColors = { scanned: 'var(--ok-fg)', enriched: 'var(--info-fg)', scanning: 'var(--yellow)', enriching: 'var(--yellow)', error: 'var(--red)' };
   const statusEl = document.getElementById('code-status-msg');
   if (statusEl) {
     statusEl.textContent = { scanned: 'Loaded. Patterns ready. Click "AI Enrich" for endpoint extraction and hypotheses.', enriched: 'AI enrichment complete.', error: 'Error: ' + (data.error || '') }[data.status] || data.status;
@@ -374,9 +374,9 @@ async function codeLoadResults(id) {
         <td style="padding:4px 8px"><span style="color:${color};font-weight:600">${esc(ep.method)}</span></td>
         <td style="padding:4px 8px;font-family:monospace">${esc(ep.path)}</td>
         <td style="padding:4px 8px;color:var(--txt2)">${esc(ep.controller)}</td>
-        <td style="padding:4px 8px;color:var(--txt2);font-size:9px">${esc(params)}</td>
+        <td style="padding:4px 8px;color:var(--txt2);font-size:var(--fs-xs)">${esc(params)}</td>
         <td style="padding:4px 8px">
-          <button class="tbtn" style="font-size:9px;padding:2px 6px"
+          <button class="tbtn" style="font-size:var(--fs-xs);padding:2px 6px"
             onclick="codeValidateEndpoint(${jsArg(ep.method)},${jsArg(ep.path)},${jsArg(ep.notes)},${jsArg(ep.vuln_type||'')})">Validate</button>
         </td>`;
       tbody.appendChild(tr);
@@ -401,10 +401,10 @@ async function codeLoadResults(id) {
       tr.style.borderBottom = '1px solid var(--bdr)';
       tr.innerHTML = `
         <td style="padding:4px 8px"><span style="color:${color};font-weight:600">${esc(pm.severity)}</span></td>
-        <td style="padding:4px 8px">${esc(pm.title)}${pm.detail ? `<div style="font-size:9px;color:var(--txt2);margin-top:2px">${esc(pm.detail)}</div>` : ''}</td>
-        <td style="padding:4px 8px;color:var(--txt2);font-size:9px;font-family:monospace">${esc(pm.file_path)}</td>
+        <td style="padding:4px 8px">${esc(pm.title)}${pm.detail ? `<div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:2px">${esc(pm.detail)}</div>` : ''}</td>
+        <td style="padding:4px 8px;color:var(--txt2);font-size:var(--fs-xs);font-family:monospace">${esc(pm.file_path)}</td>
         <td style="padding:4px 8px;color:var(--txt2)">${pm.line_number}</td>
-        <td style="padding:4px 8px;font-family:monospace;font-size:9px;color:var(--txt2)">${esc(pm.line_content)}</td>`;
+        <td style="padding:4px 8px;font-family:monospace;font-size:var(--fs-xs);color:var(--txt2)">${esc(pm.line_content)}</td>`;
       ptbody.appendChild(tr);
     });
   } else {
@@ -467,7 +467,7 @@ async function codeRenderJobList() {
   container.innerHTML = '';
   list.forEach(job => {
     const isActive = job.analysis_id === _codeCurrentId;
-    const statusColor = job.status === 'completed' ? '#4ade80' : job.status === 'error' ? 'var(--red)' : 'var(--yellow)';
+    const statusColor = job.status === 'completed' ? 'var(--ok-fg)' : job.status === 'error' ? 'var(--red)' : 'var(--yellow)';
     const srcs = job.sources || (job.source ? [job.source] : []);
     const srcLabel = srcs.length === 1
       ? (srcs[0].length > 45 ? '...' + srcs[0].slice(-42) : srcs[0])
@@ -481,11 +481,11 @@ async function codeRenderJobList() {
     div.onclick = () => { _codeCurrentId = job.analysis_id; codeLoadResults(job.analysis_id); };
     div.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <span style="color:${statusColor};font-size:9px;font-weight:600">${job.status.toUpperCase()}</span>
-        <span style="font-size:9px;color:var(--txt2)">${job.files_scanned} files</span>
+        <span style="color:${statusColor};font-size:var(--fs-xs);font-weight:600">${job.status.toUpperCase()}</span>
+        <span style="font-size:var(--fs-xs);color:var(--txt2)">${job.files_scanned} files</span>
       </div>
-      <div style="font-size:10px;margin-top:2px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(srcLabel)}</div>
-      <div style="font-size:9px;color:var(--txt2);margin-top:2px">${job.endpoints} endpoints · ${job.pattern_matches} patterns · ${job.hypotheses} hypotheses</div>`;
+      <div style="font-size:var(--fs-xs);margin-top:2px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(srcLabel)}</div>
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-top:2px">${job.endpoints} endpoints · ${job.pattern_matches} patterns · ${job.hypotheses} hypotheses</div>`;
     container.appendChild(div);
   });
 }
@@ -501,7 +501,7 @@ function codeSearch(q) {
     const results = await fetch(`/api/code/search?q=${encodeURIComponent(q)}${aid}&limit=15`).then(r => r.json()).catch(() => []);
     container.innerHTML = '';
     if (!results.length) {
-      container.innerHTML = '<div style="font-size:9px;color:var(--txt2);padding:4px">No matches.</div>';
+      container.innerHTML = '<div style="font-size:var(--fs-xs);color:var(--txt2);padding:4px">No matches.</div>';
       return;
     }
     results.forEach(r => {
@@ -511,8 +511,8 @@ function codeSearch(q) {
       div.onmouseleave = () => div.style.background = '';
       div.onclick = () => codeOpenFile(r.analysis_id, r.file_path);
       div.innerHTML = `
-        <div style="font-size:9px;font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--txt)">${esc(r.file_path)}</div>
-        ${r.preview ? `<div style="font-size:9px;color:var(--txt2);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.preview)}</div>` : ''}`;
+        <div style="font-size:var(--fs-xs);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--txt)">${esc(r.file_path)}</div>
+        ${r.preview ? `<div style="font-size:var(--fs-xs);color:var(--txt2);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.preview)}</div>` : ''}`;
       container.appendChild(div);
     });
   }, 300);
@@ -523,16 +523,16 @@ async function codeOpenFile(analysisId, filePath) {
   if (!data || data.error) return;
   // Show file content in a simple overlay
   const overlay = document.createElement('div');
-  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9999;display:flex;align-items:center;justify-content:center';
+  overlay.style.cssText = 'position:fixed;inset:0;background:var(--scrim);z-index:9999;display:flex;align-items:center;justify-content:center';
   overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
   const box = document.createElement('div');
   box.style.cssText = 'background:var(--bg);border:1px solid var(--bdr);border-radius:4px;width:80%;max-width:900px;height:70vh;display:flex;flex-direction:column;overflow:hidden';
   box.innerHTML = `
     <div style="display:flex;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0">
-      <span style="font-size:11px;font-family:monospace;flex:1;overflow:hidden;text-overflow:ellipsis">${esc(filePath)}</span>
-      <button class="tbtn" onclick="this.closest('.code-overlay').remove()" style="font-size:10px;padding:2px 8px">Close</button>
+      <span style="font-size:var(--fs-sm);font-family:monospace;flex:1;overflow:hidden;text-overflow:ellipsis">${esc(filePath)}</span>
+      <button class="tbtn" onclick="this.closest('.code-overlay').remove()" style="font-size:var(--fs-xs);padding:2px 8px">Close</button>
     </div>
-    <pre style="flex:1;overflow:auto;padding:12px;font-size:11px;line-height:1.5;margin:0;white-space:pre-wrap;word-break:break-all">${esc(data.content)}</pre>`;
+    <pre style="flex:1;overflow:auto;padding:12px;font-size:var(--fs-sm);line-height:1.5;margin:0;white-space:pre-wrap;word-break:break-all">${esc(data.content)}</pre>`;
   box.classList.add('code-overlay');
   overlay.appendChild(box);
   document.body.appendChild(overlay);

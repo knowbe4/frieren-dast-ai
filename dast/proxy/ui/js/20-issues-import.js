@@ -1,6 +1,6 @@
 // ── target issues ──────────────────────────────────────────────────────
 const _SEV_ORDER = ['critical','high','medium','low','info'];
-const _SEV_COLOR = {critical:'var(--red)',high:'#e8834a',medium:'var(--yellow)',low:'var(--green)',info:'var(--txt2)'};
+const _SEV_COLOR = {critical:'var(--red)',high:'var(--warn-fg)',medium:'var(--yellow)',low:'var(--green)',info:'var(--txt2)'};
 const _SEV_LABEL = { critical:'Critical', high:'High', medium:'Medium', low:'Low', info:'Info' };
 const _SEV_CLASS = { critical:'C', high:'H', medium:'M', low:'L', info:'I' };
 
@@ -47,13 +47,13 @@ function switchIssuesTab(tab) {
   const btnFp  = document.getElementById('issues-tab-fp');
   if (btnAll) {
     btnAll.style.background = tab === 'all' ? 'var(--acc)' : '';
-    btnAll.style.color      = tab === 'all' ? '#000' : '';
+    btnAll.style.color      = tab === 'all' ? 'var(--on-acc)' : '';
     btnAll.style.borderColor= tab === 'all' ? 'var(--acc)' : '';
   }
   if (btnFp) {
-    btnFp.style.background = tab === 'fp' ? '#7a2020' : '';
-    btnFp.style.color      = tab === 'fp' ? '#ff6b6b' : '';
-    btnFp.style.borderColor= tab === 'fp' ? '#7a2020' : '';
+    btnFp.style.background = tab === 'fp' ? 'var(--bad-bg)' : '';
+    btnFp.style.color      = tab === 'fp' ? 'var(--bad-fg)' : '';
+    btnFp.style.borderColor= tab === 'fp' ? 'var(--bad-bg)' : '';
   }
   _renderIssuesPage();
 }
@@ -149,10 +149,10 @@ function _renderIssuesPage() {
            style="display:flex;align-items:center;gap:8px;padding:5px 8px;
                   background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;
                   cursor:pointer;user-select:none;margin-bottom:4px">
-        <span style="color:${color};font-weight:600;font-size:11px">${_SEV_LABEL[sev] || sev}</span>
-        <span style="background:${color}25;color:${color};border:1px solid ${color}50;
-                     border-radius:10px;padding:0 6px;font-size:10px;font-weight:600">${items.length}</span>
-        <span style="margin-left:auto;color:var(--txt2);font-size:11px">${collapsed ? '▸' : '▾'}</span>
+        <span style="color:${color};font-weight:600;font-size:var(--fs-sm)">${_SEV_LABEL[sev] || sev}</span>
+        <span style="background:color-mix(in srgb, ${color} 14%, transparent);color:${color};border:1px solid color-mix(in srgb, ${color} 35%, transparent);
+                     border-radius:10px;padding:0 6px;font-size:var(--fs-xs);font-weight:600">${items.length}</span>
+        <span style="margin-left:auto;color:var(--txt2);font-size:var(--fs-sm)">${collapsed ? '▸' : '▾'}</span>
       </div>
       <div id="issue-group-${sev}" style="display:${collapsed ? 'none' : 'block'}">
         ${items.map(({ host, f, idx }) => _buildIssueCard(host, f, idx)).join('')}
@@ -254,39 +254,39 @@ function _buildIssueCard(host, f, globalIdx) {
   const _importTip = esc(f.reasoning || '');
   const importBadge = importStatus
     ? (importStatus === 'confirmed'
-        ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#1a3a1a;color:#4caf50;border:1px solid #4caf50;cursor:help"
+        ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-fg);cursor:help"
                  title="${_importTip}">Replay confirmed</span>`
         : importStatus === 'unconfirmed'
-          ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#3a2a0a;color:#ff9800;border:1px solid #ff9800;cursor:help"
+          ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg);cursor:help"
                    title="${_importTip}">Replay unconfirmed</span>`
           : importStatus === 'error'
-            ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#2a1a1a;color:#ef5350;border:1px solid #ef5350;cursor:help"
+            ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--bad-bg);color:var(--bad-fg);border:1px solid var(--bad-fg);cursor:help"
                      title="${_importTip}">Scan error</span>`
           : importStatus === 'unreachable'
-            ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#2a1a1a;color:#ef5350;border:1px solid #ef5350;cursor:help"
+            ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--bad-bg);color:var(--bad-fg);border:1px solid var(--bad-fg);cursor:help"
                      title="${_importTip}">Unreachable</span>`
           : importStatus === 'queued'
-            ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#1a1a1a;color:var(--txt2);border:1px solid var(--bdr)"
+            ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--bg3);color:var(--txt2);border:1px solid var(--bdr)"
                      title="${_importTip}">Pending scan</span>`
-            : `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#1a1a2a;color:var(--txt2);border:1px solid var(--bdr)"
+            : `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--info-bg);color:var(--txt2);border:1px solid var(--bdr)"
                      title="${_importTip}">Not replayed</span>`)
     : '';
   const snippetHtml = f.snippet
-    ? `<div style="margin-top:6px;font-size:10px;color:var(--txt2)">Line ${f.line_no ?? '?'}:</div>
+    ? `<div style="margin-top:6px;font-size:var(--fs-xs);color:var(--txt2)">Line ${f.line_no ?? '?'}:</div>
        <pre class="iissue-snippet">${esc(f.snippet)}</pre>` : '';
   const reasoningHtml = f.reasoning
     ? (f.dismissed
-        ? `<div style="margin-top:8px;padding:6px 10px;background:#2a1a1a;border-left:3px solid #ef5350;border-radius:2px">
-             <div style="font-size:9px;font-weight:600;color:#ef5350;text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">AI rejection reason</div>
-             <div style="font-size:10.5px;color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
+        ? `<div style="margin-top:8px;padding:6px 10px;background:var(--bad-bg);border-left:3px solid var(--bad-fg);border-radius:2px">
+             <div style="font-size:var(--fs-xs);font-weight:600;color:var(--bad-fg);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">AI rejection reason</div>
+             <div style="font-size:var(--fs-xs);color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
            </div>`
-        : `<div style="margin-top:6px;padding:5px 8px;background:#1a1a2a;border-left:3px solid var(--acc);border-radius:2px">
-             <div style="font-size:9px;font-weight:600;color:var(--acc);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">${_vbyList.includes('ai') ? 'AI validator reasoning' : 'Reasoning'}</div>
-             <div style="font-size:10.5px;color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
+        : `<div style="margin-top:6px;padding:5px 8px;background:var(--info-bg);border-left:3px solid var(--acc);border-radius:2px">
+             <div style="font-size:var(--fs-xs);font-weight:600;color:var(--acc);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px">${_vbyList.includes('ai') ? 'AI validator reasoning' : 'Reasoning'}</div>
+             <div style="font-size:var(--fs-xs);color:var(--txt);line-height:1.5">${esc(f.reasoning)}</div>
            </div>`)
     : '';
   const paramHtml = f.parameter && f.parameter !== 'response_body'
-    ? `<div style="margin-top:4px;font-size:10px"><span style="color:var(--txt2)">Parameter:</span> <code style="color:var(--orange)">${esc(f.parameter)}</code></div>` : '';
+    ? `<div style="margin-top:4px;font-size:var(--fs-xs)"><span style="color:var(--txt2)">Parameter:</span> <code style="color:var(--orange)">${esc(f.parameter)}</code></div>` : '';
   const _ibrReason = f.browser_confirm_reason || '';
   const _ibrTooltipMap = {
     'csp_or_sink': 'JS did not execute (CSP, different sink, or alert suppressed)',
@@ -295,10 +295,10 @@ function _buildIssueCard(host, f, globalIdx) {
   };
   const _ibrTooltip = _ibrTooltipMap[_ibrReason] || (_ibrReason.startsWith('error:') ? _ibrReason.slice(6) : '');
   const browserBadge = f.browser_confirmed === true
-    ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#1a3a1a;color:#4caf50;border:1px solid #4caf50"
+    ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-fg)"
              title="JS executed in browser">Browser confirmed</span>`
     : f.browser_confirmed === false
-      ? `<span style="margin-left:6px;font-size:9px;padding:1px 5px;border-radius:3px;background:#3a2a0a;color:#ff9800;border:1px solid #ff9800;cursor:help"
+      ? `<span style="margin-left:6px;font-size:var(--fs-xs);padding:1px 5px;border-radius:3px;background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg);cursor:help"
                title="${esc(_ibrTooltip)}">${
                  _ibrReason === 'timeout' ? 'Browser timeout' :
                  _ibrReason === 'csp_or_sink' ? 'JS not executed' :
@@ -308,12 +308,12 @@ function _buildIssueCard(host, f, globalIdx) {
       : '';
   const _httpPair = (reqText, respText, reqLabel, respLabel, hlTerms) => `
     ${reqText ? `<div style="margin-top:6px">
-      <div style="font-size:9px;color:var(--txt2);margin-bottom:2px;text-transform:uppercase;letter-spacing:.4px">${reqLabel}</div>
-      <pre style="margin:0;padding:8px;background:#0a0a1a;border:1px solid var(--bdr);border-radius:3px;font-size:10px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#7eb8f7;max-height:260px">${_hlHttp(reqText, [f.payload], '#ffe066', '#2a2000')}</pre>
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:2px;text-transform:uppercase;letter-spacing:.4px">${reqLabel}</div>
+      <pre style="margin:0;padding:8px;background:var(--code-bg);border:1px solid var(--bdr);border-radius:3px;font-size:var(--fs-xs);overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--info-fg);max-height:260px">${_hlHttp(reqText, [f.payload], 'var(--on-acc)', 'var(--warn-bg)')}</pre>
     </div>` : ''}
     ${respText ? `<div style="margin-top:6px">
-      <div style="font-size:9px;color:var(--txt2);margin-bottom:2px;text-transform:uppercase;letter-spacing:.4px">${respLabel}</div>
-      <pre style="margin:0;padding:8px;background:#0a1a0a;border:1px solid var(--bdr);border-radius:3px;font-size:10px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#7ef7a0;max-height:260px">${_hlHttp(respText, hlTerms, '#ffe066', '#2a2000')}</pre>
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:2px;text-transform:uppercase;letter-spacing:.4px">${respLabel}</div>
+      <pre style="margin:0;padding:8px;background:var(--ok-bg);border:1px solid var(--bdr);border-radius:3px;font-size:var(--fs-xs);overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--ok-fg);max-height:260px">${_hlHttp(respText, hlTerms, 'var(--on-acc)', 'var(--warn-bg)')}</pre>
     </div>` : ''}`;
   const hasProbe = f.probe_request || f.probe_response;
   // HTTP Request / Response section. When the finding is grounded in a REAL captured entry
@@ -321,7 +321,7 @@ function _buildIssueCard(host, f, globalIdx) {
   // viewer on first open. Otherwise fall back to the legacy raw_request/raw_response pair
   // (scanner/imported findings), or a note when the capture is synthetic.
   const _probeBlock = hasProbe ? `
-      <div style="margin-top:12px;padding:6px 8px;background:#0a200a;border-left:2px solid #4caf50;border-radius:2px;font-size:9px;color:#4caf50;margin-bottom:4px">
+      <div style="margin-top:12px;padding:6px 8px;background:var(--ok-bg);border-left:2px solid var(--ok-fg);border-radius:2px;font-size:var(--fs-xs);color:var(--ok-fg);margin-bottom:4px">
         Exploit Proof — probe with payload injected; confirms the vulnerability is exploitable
       </div>
       ${_httpPair(f.probe_request, f.probe_response, 'Probe Request', 'Probe Response', [f.evidence, f.payload])}` : '';
@@ -334,26 +334,26 @@ function _buildIssueCard(host, f, globalIdx) {
   if (useEntryViewer) {
     httpDetails = `
     <details id="${rrvDetailsId}" style="margin-top:8px" ontoggle="if(this.open&&!_rrvState[${jsArg(rrvId)}])_rrvLoadEntry(${jsArg(rrvId)},${jsArg(primaryEntryId)})">
-      <summary style="cursor:pointer;font-size:10px;color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:#4caf50">+ Exploit Proof</span>' : ''}</summary>
-      <div id="${rrvId}" style="margin-top:8px"><div class="dp-none" style="padding:10px;font-size:10px;color:var(--txt2)">Open to load the captured request and response.</div></div>
+      <summary style="cursor:pointer;font-size:var(--fs-xs);color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:var(--ok-fg)">+ Exploit Proof</span>' : ''}</summary>
+      <div id="${rrvId}" style="margin-top:8px"><div class="dp-none" style="padding:10px;font-size:var(--fs-xs);color:var(--txt2)">Open to load the captured request and response.</div></div>
       ${_probeBlock}
     </details>`;
   } else if (f.raw_request || f.raw_response) {
     httpDetails = `
     <details style="margin-top:8px">
-      <summary style="cursor:pointer;font-size:10px;color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:#4caf50">+ Exploit Proof</span>' : ''}</summary>
-      ${hasProbe ? `<div style="margin-top:8px;padding:6px 8px;background:#0a1a0a;border-left:2px solid var(--txt3);border-radius:2px;font-size:9px;color:var(--txt3);margin-bottom:4px">
+      <summary style="cursor:pointer;font-size:var(--fs-xs);color:var(--txt2);user-select:none">HTTP Request / Response${hasProbe ? ' · <span style="color:var(--ok-fg)">+ Exploit Proof</span>' : ''}</summary>
+      ${hasProbe ? `<div style="margin-top:8px;padding:6px 8px;background:var(--ok-bg);border-left:2px solid var(--txt3);border-radius:2px;font-size:var(--fs-xs);color:var(--txt3);margin-bottom:4px">
         Baseline — clean request with original parameter value (no payload)
       </div>` : ''}
       ${_httpPair(f.raw_request, f.raw_response, 'Request', 'Response', [f.evidence, f.payload])}
       ${_probeBlock}
     </details>`;
   } else if (isSynthetic) {
-    httpDetails = `<div style="margin-top:8px;font-size:10px;color:var(--txt2);font-style:italic">${esc(f.evidence_note || 'No captured request for this finding — re-run the proof through send_request/browser_fetch so it is grounded in real traffic.')}</div>`;
+    httpDetails = `<div style="margin-top:8px;font-size:var(--fs-xs);color:var(--txt2);font-style:italic">${esc(f.evidence_note || 'No captured request for this finding — re-run the proof through send_request/browser_fetch so it is grounded in real traffic.')}</div>`;
   } else {
     httpDetails = '';
   }
-  const hostBadge = `<span style="font-size:9px;color:var(--txt2);margin-left:6px">${esc(host)}</span>`;
+  const hostBadge = `<span style="font-size:var(--fs-xs);color:var(--txt2);margin-left:6px">${esc(host)}</span>`;
   const hasAiValidation = _vbyList.includes('ai');
   const fidx = f._fidx ?? globalIdx;
   // Only offer AI validation for findings that are NOT already confirmed and have
@@ -361,20 +361,20 @@ function _buildIssueCard(host, f, globalIdx) {
   // browser, OOB, etc.) does not need re-validation — showing the button there
   // was confusing.
   const validateBtn = (!hasAiValidation && !f.confirmed && !f.dismissed)
-    ? `<button class="tbtn" id="vbtn-${uid}" style="font-size:9px;padding:1px 7px;flex-shrink:0;color:var(--acc);border-color:var(--acc)"
+    ? `<button class="tbtn" id="vbtn-${uid}" style="font-size:var(--fs-xs);padding:1px 7px;flex-shrink:0;color:var(--acc);border-color:var(--acc)"
         title="Ask the Red-Team Validator (LLM) to confirm or reject this finding"
         onclick="event.stopPropagation();validateFindingWithAI(${jsArg(entryId)},${fidx},${jsArg(uid)})">Validate with AI</button>`
     : '';
   const retestBtn = (hasRealEntry && !f.dismissed)
-    ? `<button class="tbtn" id="rtbtn-${uid}" style="font-size:9px;padding:1px 7px;flex-shrink:0;color:var(--acc2,var(--acc))"
+    ? `<button class="tbtn" id="rtbtn-${uid}" style="font-size:var(--fs-xs);padding:1px 7px;flex-shrink:0;color:var(--acc2,var(--acc))"
         title="Run this finding's attack class again on the live target, with controls — verdict: Still-reproducible / Fixed / Cannot-confirm (original evidence preserved). Can take a few minutes."
         onclick="event.stopPropagation();retestFinding(${jsArg(entryId)},${fidx},${jsArg(uid)})">Retest</button>`
     : '';
   const dismissBtn = f.dismissed
-    ? `<button class="tbtn" style="font-size:9px;padding:1px 7px;margin-left:auto;flex-shrink:0;color:#4caf50;border-color:#2a5a2a"
+    ? `<button class="tbtn" style="font-size:var(--fs-xs);padding:1px 7px;margin-left:auto;flex-shrink:0;color:var(--ok-fg);border-color:var(--ok-bdr)"
         title="Restore to active findings"
         onclick="event.stopPropagation();restoreFinding(${jsArg(entryId)},${fidx})">Restore</button>`
-    : `<button class="tbtn" style="font-size:9px;padding:1px 7px;margin-left:auto;flex-shrink:0;color:var(--txt2)"
+    : `<button class="tbtn" style="font-size:var(--fs-xs);padding:1px 7px;margin-left:auto;flex-shrink:0;color:var(--txt2)"
         title="Mark as false positive — moves to False Positives tab"
         onclick="event.stopPropagation();dismissFinding(${jsArg(entryId)},${globalIdx})">Dismiss FP</button>`;
   return `<div class="iissue" id="iissue-${uid}" data-entry-id="${entryId}" onclick="toggleIssue(${jsArg(uid)},${jsArg(entryId)})">
@@ -512,8 +512,7 @@ function updateFindingsBadge() {
   if (!count) { badge.style.display = 'none'; return; }
   badge.textContent = count > 99 ? '99+' : String(count);
   badge.style.display = '';
-  badge.style.background = top <= 1 ? 'var(--bad, #e5484d)'
-    : top === 2 ? 'var(--orange, #e5a23b)' : 'var(--txt2, #8b949e)';
+  badge.className = 'findings-tab-badge ' + (top === 0 ? 'sC' : top === 1 ? 'sH' : top === 2 ? 'sM' : 'sI');
 }
 
 function toggleIssue(uid, entryId) {
@@ -595,20 +594,20 @@ async function _loadImportHosts() {
     const resp = await fetch('/api/hosts');
     const hosts = await resp.json();
     if (!hosts.length) {
-      wrap.innerHTML = '<span style="font-size:10px;color:var(--txt3);font-style:italic">No hosts in proxy yet — browse the target first</span>';
+      wrap.innerHTML = '<span style="font-size:var(--fs-xs);color:var(--txt3);font-style:italic">No hosts in proxy yet — browse the target first</span>';
       return;
     }
     wrap.innerHTML = hosts.map(h =>
-      `<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer;
+      `<label style="display:flex;align-items:center;gap:5px;font-size:var(--fs-sm);cursor:pointer;
                background:var(--bg3);border:1px solid var(--bdr);border-radius:3px;padding:3px 8px;
                white-space:nowrap">
         <input type="checkbox" class="import-host-chk" value="${esc(h.base_url)}" checked>
         <span style="color:var(--txt)">${esc(h.base_url)}</span>
-        <span style="color:var(--txt3);font-size:9px">${h.count} req</span>
+        <span style="color:var(--txt3);font-size:var(--fs-xs)">${h.count} req</span>
        </label>`
     ).join('');
   } catch(e) {
-    wrap.innerHTML = '<span style="font-size:10px;color:var(--red)">Failed to load hosts</span>';
+    wrap.innerHTML = '<span style="font-size:var(--fs-xs);color:var(--red)">Failed to load hosts</span>';
   }
 }
 
@@ -646,7 +645,7 @@ function importAddManualHost() {
   const tag = document.createElement('span');
   tag.className = 'import-manual-host-tag';
   tag.dataset.host = host;
-  tag.style.cssText = 'display:flex;align-items:center;gap:4px;background:var(--bg3);border:1px solid var(--acc2);border-radius:3px;padding:2px 7px;font-size:11px;color:var(--acc2)';
+  tag.style.cssText = 'display:flex;align-items:center;gap:4px;background:var(--bg3);border:1px solid var(--acc2);border-radius:3px;padding:2px 7px;font-size:var(--fs-sm);color:var(--acc2)';
   tag.innerHTML = `<span style="font-family:monospace">${esc(host)}</span><span style="cursor:pointer;color:var(--txt3);margin-left:2px" onclick="this.parentElement.remove()">✕</span>`;
   listEl.appendChild(tag);
   input.value = '';
@@ -755,7 +754,7 @@ async function _pollImportJob(jobId, statusEl, btn) {
     if (pending > 0) msg += ` ${pending} parked — will test automatically as matching URLs appear in proxy.`;
     if (scanned === 0 && pending === 0 && data.parsed > 0) msg += ' No matching host in proxy yet — browse the target and they will be tested automatically.';
     statusEl.textContent = msg;
-    statusEl.style.color = '#4caf50';
+    statusEl.style.color = 'var(--ok-fg)';
 
     if (document.getElementById('mt-findings')?.classList.contains('on')) renderAllIssues();
 

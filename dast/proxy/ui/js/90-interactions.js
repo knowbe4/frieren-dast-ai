@@ -157,9 +157,9 @@ async function interactionsLoadSessions() {
           'background:var(--bdr);margin-right:6px;flex-shrink:0"></span>';
       const bg = isSelected ? 'background:var(--sel);' : '';
       const cbBadge = cbCount > 0
-        ? '<span style="font-size:9px;font-weight:700;padding:1px 6px;border-radius:8px;' +
-          'background:#3d0000;color:var(--red);flex-shrink:0">' + cbCount + '</span>'
-        : '<span style="font-size:9px;color:var(--txt2);flex-shrink:0">0</span>';
+        ? '<span style="font-size:var(--fs-xs);font-weight:700;padding:1px 6px;border-radius:8px;' +
+          'background:var(--bad-bg);color:var(--red);flex-shrink:0">' + cbCount + '</span>'
+        : '<span style="font-size:var(--fs-xs);color:var(--txt2);flex-shrink:0">0</span>';
       // For a stopped session freeze the age at the moment it stopped ("ran 34s")
       // instead of a live "ago" counter that keeps climbing after it is dead.
       const timeLabel = (!s.active && s.stopped_at)
@@ -168,10 +168,10 @@ async function interactionsLoadSessions() {
       const timeColor = (!s.active) ? 'var(--txt3, var(--txt2))' : 'var(--txt2)';
 
       const actionBtn = s.active
-        ? '<button class="tbtn" style="font-size:9px;padding:2px 8px;flex-shrink:0" ' +
+        ? '<button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px;flex-shrink:0" ' +
           'title="Stop polling, keep received callbacks" ' +
           'onclick="event.stopPropagation();interactionsStop(\'' + esc(s.session_id) + '\')">Stop</button>'
-        : '<span style="font-size:9px;color:var(--txt2);flex-shrink:0;' +
+        : '<span style="font-size:var(--fs-xs);color:var(--txt2);flex-shrink:0;' +
           'padding:2px 4px;text-transform:uppercase;letter-spacing:.4px" ' +
           'title="Polling stopped">stopped</span>';
 
@@ -179,7 +179,7 @@ async function interactionsLoadSessions() {
       // mis-click cannot discard callbacks when the operator meant to stop.
       const removeBtn =
         '<span style="width:1px;height:16px;background:var(--bdr);flex-shrink:0;margin:0 2px"></span>' +
-        '<button class="tbtn del" style="font-size:11px;line-height:1;padding:2px 7px;flex-shrink:0" ' +
+        '<button class="tbtn del" style="font-size:var(--fs-sm);line-height:1;padding:2px 7px;flex-shrink:0" ' +
         'title="Remove session and discard its callbacks" ' +
         'onclick="event.stopPropagation();interactionsDelete(\'' + esc(s.session_id) + '\')">&times;</button>';
 
@@ -187,11 +187,11 @@ async function interactionsLoadSessions() {
              'style="padding:7px 12px;cursor:pointer;border-bottom:1px solid var(--bdr);' +
              'display:flex;align-items:center;gap:8px;' + bg + '">' +
              activeDot +
-             '<code style="flex:1;font-size:10px;color:var(--txt);overflow:hidden;' +
+             '<code style="flex:1;font-size:var(--fs-xs);color:var(--txt);overflow:hidden;' +
              'text-overflow:ellipsis;white-space:nowrap">' + esc(s.oob_url) + '</code>' +
-             '<button class="tbtn" style="font-size:9px;padding:2px 8px;flex-shrink:0" ' +
+             '<button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px;flex-shrink:0" ' +
              'onclick="event.stopPropagation();interactionsCopyUrl(\'' + esc(s.oob_url) + '\')">Copy</button>' +
-             '<span style="font-size:10px;color:' + timeColor + ';white-space:nowrap;flex-shrink:0">' +
+             '<span style="font-size:var(--fs-xs);color:' + timeColor + ';white-space:nowrap;flex-shrink:0">' +
              timeLabel + '</span>' +
              cbBadge +
              actionBtn +
@@ -240,13 +240,13 @@ function _interactionsRenderCallbacks(session_id) {
   const rows = callbacks.map((cb, idx) =>
     '<tr onclick="interactionsShowRaw(' + idx + ',\'' + esc(session_id) + '\')" ' +
     'class="interactions-cb-row" data-idx="' + idx + '" ' +
-    'style="cursor:pointer;border-bottom:1px solid #252525">' +
-    '<td style="padding:4px 8px;font-size:10px;color:var(--txt2);white-space:nowrap">' +
+    'style="cursor:pointer;border-bottom:1px solid var(--line)">' +
+    '<td style="padding:4px 8px;font-size:var(--fs-xs);color:var(--txt2);white-space:nowrap">' +
     _interactionsRelTime(cb.received_at) + '</td>' +
-    '<td style="padding:4px 8px;font-size:10px;font-weight:600;' +
+    '<td style="padding:4px 8px;font-size:var(--fs-xs);font-weight:600;' +
     'color:' + _interactionsCbTypeColor(cb.type) + ';white-space:nowrap">' +
     esc(cb.type) + '</td>' +
-    '<td style="padding:4px 8px;font-size:10px;color:var(--txt);' +
+    '<td style="padding:4px 8px;font-size:var(--fs-xs);color:var(--txt);' +
     'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:monospace">' +
     esc((cb.raw || '').slice(0, 80)) + '</td>' +
     '</tr>'
@@ -257,11 +257,11 @@ function _interactionsRenderCallbacks(session_id) {
     '<thead style="position:sticky;top:0;z-index:2;background:var(--bg2)">' +
     '<tr>' +
     '<th style="width:110px;padding:4px 8px;text-align:left;color:var(--txt2);font-weight:400;' +
-    'border-bottom:1px solid var(--bdr);font-size:10px;text-transform:uppercase;letter-spacing:.4px">Time</th>' +
+    'border-bottom:1px solid var(--bdr);font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.4px">Time</th>' +
     '<th style="width:60px;padding:4px 8px;text-align:left;color:var(--txt2);font-weight:400;' +
-    'border-bottom:1px solid var(--bdr);font-size:10px;text-transform:uppercase;letter-spacing:.4px">Type</th>' +
+    'border-bottom:1px solid var(--bdr);font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.4px">Type</th>' +
     '<th style="padding:4px 8px;text-align:left;color:var(--txt2);font-weight:400;' +
-    'border-bottom:1px solid var(--bdr);font-size:10px;text-transform:uppercase;letter-spacing:.4px">Preview</th>' +
+    'border-bottom:1px solid var(--bdr);font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.4px">Preview</th>' +
     '</tr></thead>' +
     '<tbody>' + rows + '</tbody></table>';
 

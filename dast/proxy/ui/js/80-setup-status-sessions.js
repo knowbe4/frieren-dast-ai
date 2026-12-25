@@ -14,7 +14,7 @@ async function updateSetupAiStatus() {
         <div style="color:var(--txt2)">Model: <span style="color:var(--txt)">${esc(s.ai_model_label || _modelLabel(s.ai_model))}</span></div>
         ${s.aws_identity ? `<div style="color:var(--txt2)">AWS identity: <span style="color:var(--txt)">${esc(s.aws_identity)}</span></div>` : ''}
         <div style="color:var(--txt2);margin-top:4px">Attack types: <span style="color:var(--orange)">${(s.attack_types||[]).join(', ')}</span></div>
-        <div style="color:var(--txt2);margin-top:4px;font-size:10px">
+        <div style="color:var(--txt2);margin-top:4px;font-size:var(--fs-xs)">
           Scan all = proxy requests → fuzzing (xss, sqli, idor…) + AI analysis via Bedrock Claude → findings in dashboard
         </div>`;
     } else {
@@ -24,7 +24,7 @@ async function updateSetupAiStatus() {
           <span style="color:var(--red);font-weight:600">AI not connected</span>
         </div>
         <div style="color:var(--txt2)">Error: <span style="color:var(--red)">${esc(s.ai_error || 'AWS credentials not found')}</span></div>
-        <div style="color:var(--txt2);margin-top:6px;font-size:10px">
+        <div style="color:var(--txt2);margin-top:6px;font-size:var(--fs-xs)">
           Set AWS_PROFILE in your terminal before starting the proxy (<code style="color:var(--orange)">export AWS_PROFILE=&lt;name&gt;</code>),
           then run <code style="color:var(--orange)">aws sso login --profile &lt;name&gt;</code>. Scans will run without AI until connected.
         </div>`;
@@ -140,7 +140,7 @@ async function loadAiStatus() {
         // nodes, never innerHTML, so a model name cannot inject markup).
         const pill = document.createElement('span');
         pill.textContent = 'LOCAL';
-        pill.style.cssText = 'background:var(--orange);color:#000;font-weight:700;font-size:9px;'
+        pill.style.cssText = 'background:var(--warn-bg);color:var(--warn-fg);font-weight:700;font-size:var(--fs-xs);'
           + 'letter-spacing:.5px;padding:1px 5px;border-radius:3px;margin-right:5px;vertical-align:1px';
         lbl.appendChild(pill);
       }
@@ -186,13 +186,13 @@ async function loadMcpStatus() {
       lbl.title = 'MCP server (dast-ai mcp) connected · last seen '
                 + Math.round(s.last_seen_seconds_ago || 0) + 's ago';
     } else {
-      dot.style.background = '#555';
+      dot.style.background = 'var(--txt3)';
       lbl.textContent = 'MCP: off';
       lbl.style.color = 'var(--txt2)';
       lbl.title = 'No MCP server connected. Start one with: uv run dast-ai mcp';
     }
   } catch (_) {
-    dot.style.background = '#555';
+    dot.style.background = 'var(--txt3)';
     lbl.textContent = 'MCP: off';
     lbl.style.color = 'var(--txt2)';
   }
@@ -304,12 +304,12 @@ async function loadSessionsList() {
     }
     el.innerHTML = list.map(s => `
       <div style="display:flex;align-items:center;gap:8px;padding:8px 18px;
-                  border-bottom:1px solid var(--bdr);font-size:12px;">
+                  border-bottom:1px solid var(--bdr);font-size:var(--fs-base);">
         <div style="flex:1;min-width:0">
           <div style="font-weight:600;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
             ${esc(s.name)}
           </div>
-          <div style="color:var(--txt2);font-size:10px;margin-top:2px">
+          <div style="color:var(--txt2);font-size:var(--fs-xs);margin-top:2px">
             ${fmtDate(s.created_at)} · ${s.entry_count} requests · ${fmtBytes(s.file_size)}
             ${s.description ? ' · ' + esc(s.description) : ''}
           </div>
@@ -525,9 +525,9 @@ function confirmDlg(message) {
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     const box = document.createElement('div');
-    box.style.cssText = 'background:var(--bg);border:1px solid var(--bdr);border-radius:4px;padding:20px 24px;min-width:300px;max-width:420px;display:flex;flex-direction:column;gap:16px;box-shadow:0 8px 32px rgba(0,0,0,.5)';
+    box.style.cssText = 'background:var(--bg);border:1px solid var(--bdr);border-radius:4px;padding:20px 24px;min-width:300px;max-width:420px;display:flex;flex-direction:column;gap:16px;box-shadow:0 8px 32px var(--shadow)';
     box.innerHTML = `
-      <div style="font-size:13px;color:var(--txt);line-height:1.5">${esc(message)}</div>
+      <div style="font-size:var(--fs-md);color:var(--txt);line-height:1.5">${esc(message)}</div>
       <div style="display:flex;gap:8px;justify-content:flex-end">
         <button class="tbtn" id="_cdlg_cancel">Cancel</button>
         <button class="tbtn del" id="_cdlg_confirm">Confirm</button>
@@ -558,16 +558,13 @@ function showToast(msg, isError) {
   if (!t) {
     t = document.createElement('div');
     t.id = 'toast';
-    t.style.cssText = 'position:fixed;bottom:24px;right:24px;padding:8px 16px;border-radius:4px;' +
-      'font-size:12px;z-index:9999;transition:opacity .3s;pointer-events:none';
+    t.setAttribute('role', 'status');
     document.body.appendChild(t);
   }
   t.textContent = msg;
-  t.style.background = isError ? 'var(--red)' : 'var(--green)';
-  t.style.color = '#fff';
-  t.style.opacity = '1';
+  t.className = isError ? 'show error' : 'show';
   clearTimeout(t._timer);
-  t._timer = setTimeout(() => { t.style.opacity = '0'; }, 2500);
+  t._timer = setTimeout(() => { t.classList.remove('show'); }, isError ? 5000 : 2500);
 }
 
 // close overlay on background click

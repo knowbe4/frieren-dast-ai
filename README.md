@@ -47,7 +47,7 @@ Then point your browser at the proxy `127.0.0.1:8080` and trust the CA once
 | [Usage](docs/USAGE.md) | First run, CLI tools, desktop app, sessions, scheduler, WebSockets, OOB, match and replace |
 | [Configuration](docs/CONFIG.md) | Every environment variable and its default |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Symptom, cause, fix |
-| [Reference](docs/REFERENCE.md) | Agents, MCP tools, dashboard tabs, CLI commands |
+| [Reference](docs/REFERENCE.md) | Agents, MCP tools, dashboard views, CLI commands |
 | [Plugins](docs/PLUGINS.md) | Write a passive plugin |
 | [Architecture](docs/ARCHITECTURE.md) | How the pieces fit |
 | [Changelog](docs/CHANGELOG.md) | Release notes |

@@ -12,22 +12,17 @@ function _mcpApprovalEnsureModal() {
   if (overlay) return overlay;
   overlay = document.createElement('div');
   overlay.id = 'mcp-approval-overlay';
-  overlay.style.cssText =
-    'display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.55);' +
-    'align-items:center;justify-content:center;';
-  overlay.innerHTML =
-    '<div style="background:var(--bg1,#1b1b1b);border:1px solid var(--bd,#333);border-radius:8px;' +
-    'padding:20px 22px;max-width:520px;width:90%;box-shadow:0 8px 30px rgba(0,0,0,0.5);">' +
-    '<div style="font-weight:600;font-size:15px;margin-bottom:8px;">MCP request approval</div>' +
-    '<div style="color:var(--txt2,#aaa);font-size:13px;margin-bottom:6px;">' +
-    'An MCP client wants to send a request to a target that is <b>out of scope</b>:</div>' +
-    '<div id="mcp-approval-target" style="font-family:monospace;font-size:13px;background:var(--bg2,#111);' +
-    'padding:8px 10px;border-radius:5px;margin-bottom:14px;word-break:break-all;"></div>' +
-    '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">' +
-    '<button id="mcp-approval-deny" style="padding:7px 12px;">Deny</button>' +
-    '<button id="mcp-approval-once" style="padding:7px 12px;">Allow Once</button>' +
-    '<button id="mcp-approval-host" style="padding:7px 12px;font-weight:600;">Always Allow Host</button>' +
-    '</div></div>';
+  overlay.className = 'modal-overlay';
+  overlay.style.cssText = 'display:none;z-index:9999';
+  overlay.innerHTML = `<div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="mcp-approval-title" style="width:min(520px,92vw)">
+    <div class="modal-hdr" id="mcp-approval-title">Allow a request outside the scope?</div>
+    <div class="modal-body"><p>An MCP client wants to send a request to a target that is <b>out of scope</b>:</p>
+      <div id="mcp-approval-target" class="cblk"></div></div>
+    <div class="modal-foot">
+      <button class="tbtn" id="mcp-approval-host">Always allow this host</button>
+      <button class="tbtn" id="mcp-approval-once">Allow once</button>
+      <button class="tbtn pri" id="mcp-approval-deny">Deny</button>
+    </div></div>`;
   document.body.appendChild(overlay);
 
   const send = (decision) => {
@@ -52,7 +47,7 @@ function _mcpApprovalShow(msg) {
   const target = overlay.querySelector('#mcp-approval-target');
   const hostPort = msg.host + (msg.port ? ':' + msg.port : '');
   target.innerHTML = '<b>' + _mcpApprovalEsc(msg.method || 'GET') + '</b> ' +
-    _mcpApprovalEsc(hostPort) + '<br><span style="color:var(--txt2,#888);">' +
+    _mcpApprovalEsc(hostPort) + '<br><span style="color:var(--txt2);">' +
     _mcpApprovalEsc(msg.url || '') + '</span>';
   overlay.style.display = 'flex';
 }

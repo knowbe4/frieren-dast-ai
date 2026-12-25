@@ -59,6 +59,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   would match and which bytes it would change, before the rule is saved.
 
 ### Changed
+- **dashboard redesign (`dast/proxy/ui/`)** — a sidebar with seven areas replaces thirteen tabs; no function was
+  removed. Extras is gone: source code is in Discover, the decoder, JWT and interactions in Test, FedRAMP in
+  Findings > Reports. Scan queue and logs are in Overview, plugins and proxy setup in Settings.
+- **findings** — a list by severity with a detail view. The original request is compared with the one that proved
+  the finding: method, address, parameters, cookies, headers, body and response, with what changed marked.
+  With a single recorded request it says so instead of building the other one.
+- **right-click** — opens the dashboard's own menu everywhere, with the commands for what is under the pointer.
+  Shift + right-click keeps the browser's menu.
+- **themes** — dark and light, following the system unless one is chosen.
+- **Traffic and Test** — History has fewer columns by default and its filters in a menu; Intercept shows what changed;
+  Repeater compares a request with the previous one; an Intruder result opens in the Repeater with its payload.
+- **Overview** — starts with what needs the user instead of listing every agent.
 - **last step of a copilot run (`dast/ai/copilot/wrapup.py`)** — it was always shown an empty turn, so it could
   not know what had been proven. It now gets the real steps, its decision goes to the log, and it
   does not save again a flaw that an agent already saved on that endpoint.
@@ -129,6 +141,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   path no longer 404s.
 
 ### Fixed
+- **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.
+- **source file viewer** — its Close button left the page covered.
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that
   sent the fewest requests in this scan, so one that needs three requests is not left behind. The rule now
   also holds with more agents than request slots, and requests sent outside an agent keep their turn.

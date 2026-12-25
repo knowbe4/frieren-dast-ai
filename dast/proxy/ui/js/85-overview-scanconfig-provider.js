@@ -1,157 +1,71 @@
 // ── overview dashboard ─────────────────────────────────────────────────
 
+// Starts with what waits for the user, then the worst findings. Findings are
+// counted the way the Findings view does, so both screens show the same numbers.
 async function loadOverview() {
+  const get = url => fetch(url).then(r => { if (!r.ok) throw new Error(`${url} answered ${r.status}`); return r.json(); });
+  let status, agents, totals, queue;
   try {
-    const [statusR, agentsR, ovR] = await Promise.all([
-      fetch('/api/status'),
-      fetch('/api/ai/agents'),
-      fetch('/api/overview'),
-    ]);
-    const s     = await statusR.json();
-    const aData = await agentsR.json();
-    const ov    = await ovR.json();
-    const st    = aData.stats || {};
-    const critHigh = (ov.sev_counts?.critical || 0) + (ov.sev_counts?.high || 0);
-
-    // Stat cards
-    const cards = [
-      {label:'Requests',          value: ov.total_requests ?? 0,  color:'var(--txt)'},
-      {label:'Hosts',             value: ov.unique_hosts   ?? 0,  color:'var(--blue)'},
-      {label:'Endpoints scanned', value: ov.ai_scanned     ?? 0,  color:'var(--orange)'},
-      {label:'Total findings',    value: ov.total_findings ?? 0,  color:'var(--yellow)'},
-      {label:'Critical / High',   value: critHigh,                color:'var(--red)'},
-      {label:'Passive findings',  value: ov.passive_findings ?? 0, color:'var(--green)'},
-    ];
-    document.getElementById('ov-stat-cards').innerHTML = cards.map(c => `
-      <div style="background:var(--bg2);border:1px solid var(--bdr);border-radius:5px;padding:14px 16px">
-        <div style="font-size:10px;color:var(--txt2);margin-bottom:4px;text-transform:uppercase;letter-spacing:.4px">${esc(c.label)}</div>
-        <div style="font-size:28px;font-weight:700;color:${c.color};line-height:1">${c.value}</div>
-      </div>`).join('');
-
-    // Findings by severity bars
-    const sevCounts = ov.sev_counts || {};
-    const maxSev = Math.max(1, ...Object.values(sevCounts));
-    document.getElementById('ov-findings-sev').innerHTML = _SEV_ORDER.map(sev => {
-      const n = sevCounts[sev] || 0;
-      const pct = Math.round(n / maxSev * 100);
-      return `<div style="display:flex;align-items:center;gap:8px">
-        <div style="width:70px;font-size:11px;color:${_SEV_COLOR[sev]};text-transform:capitalize">${sev}</div>
-        <div style="flex:1;height:8px;background:var(--bg3);border-radius:4px;overflow:hidden">
-          <div style="width:${pct}%;height:100%;background:${_SEV_COLOR[sev]};border-radius:4px;transition:width .3s"></div>
-        </div>
-        <div style="width:28px;text-align:right;font-size:11px;color:var(--txt2)">${n}</div>
-      </div>`;
-    }).join('');
-
-    // Agents pills
-    if (aData.agents) {
-      const agentColors = {
-        xss:'var(--orange)',sqli:'var(--red)',ssrf:'var(--blue)',lfi:'var(--orange)',
-        auth_bypass:'var(--red)',discovery:'var(--green)',sensitive_data:'var(--blue)',llm_injection:'#b48ead',
-      };
-      document.getElementById('ov-agents').innerHTML = aData.agents.map(a => `
-        <span style="background:var(--bg3);border:1px solid var(--bdr);border-radius:12px;
-                     padding:3px 10px;font-size:11px;color:${agentColors[a.attack_type]||'var(--txt)'}">
-          ${esc(a.name)}
-        </span>`).join('');
-    }
-
-    // Recent findings from server
-    const recent = ov.recent_findings || [];
-    if (!recent.length) {
-      document.getElementById('ov-recent-findings').innerHTML =
-        '<div style="color:var(--txt2);font-size:11px">No findings yet.</div>';
-    } else {
-      const _vLabel = {
-        ai:'AI validated','passive+ai':'Passive+AI',pattern:'Pattern match',passive:'Passive',imported:'Imported',
-        browser:'Browser confirmed',time_based:'Time-based',oob_callback:'OOB callback',
-        error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',response_diff:'Response diff',
-      };
-      const _vColor = {
-        ai:'#4fc3f7','passive+ai':'#81d4fa',pattern:'#9e9e9e',passive:'#9e9e9e',imported:'#ce93d8',
-        browser:'#4caf50',time_based:'#ffc107',oob_callback:'#ff9800',
-        error_pattern:'#ef5350',file_match:'#81c784',secret_pattern:'#ba68c8',response_diff:'#4dd0e1',
-      };
-      document.getElementById('ov-recent-findings').innerHTML =
-        `<table style="width:100%;border-collapse:collapse;font-size:11px">
-          <thead><tr style="color:var(--txt2);border-bottom:1px solid var(--bdr)">
-            <th style="padding:3px 8px;text-align:left;font-weight:500;width:70px">Severity</th>
-            <th style="padding:3px 8px;text-align:left;font-weight:500">Title</th>
-            <th style="padding:3px 8px;text-align:left;font-weight:500">Validated by</th>
-            <th style="padding:3px 8px;text-align:left;font-weight:500">Host</th>
-          </tr></thead>
-          <tbody>${recent.map(f => {
-            const _vbyRaw2 = f.validated_by;
-            const _vbyList2 = Array.isArray(_vbyRaw2) ? _vbyRaw2 : (_vbyRaw2 ? [_vbyRaw2] : ['passive']);
-            const vBadge = _vbyList2.map(v => {
-              if (v === 'ai' && f.dismissed) {
-                return `<span style="font-size:9px;padding:1px 5px;border-radius:3px;background:#ef535022;color:#ef5350;border:1px solid #ef535055;margin-right:3px">AI rejected</span>`;
-              }
-              const lbl = _vLabel[v] || v;
-              const col = _vColor[v] || '#6b7280';
-              // Enrich the AI badge with WHEN it was validated so a historical
-              // AI verdict reads distinctly from current AI availability.
-              let _tip = lbl;
-              if (v === 'ai' && f.validated_at) {
-                _tip = `AI validated ${f.validated_at.replace('T', ' ').slice(0, 16)}`;
-              }
-              return `<span title="${esc(_tip)}" style="font-size:9px;padding:1px 5px;border-radius:3px;background:${col}22;color:${col};border:1px solid ${col}55;margin-right:3px">${esc(lbl)}</span>`;
-            }).join('');
-            return `
-            <tr style="border-bottom:1px solid var(--bdr3,#252525);cursor:pointer"
-                onclick="goToFinding(${jsArg(f.entry_id||'')},${jsArg(f.title||'')})">
-              <td style="padding:4px 8px;color:${_SEV_COLOR[f.severity]||'var(--txt2)'}">
-                ${esc(f.severity||'?')}
-              </td>
-              <td style="padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px"
-                  title="${esc(f.title||'')}">
-                ${esc((f.title||'').slice(0,60))}
-              </td>
-              <td style="padding:4px 8px">${vBadge}</td>
-              <td style="padding:4px 8px;color:var(--txt2);font-family:monospace;font-size:10px">
-                ${esc(f.host||'')}
-              </td>
-            </tr>`;
-          }).join('')}
-          </tbody>
-        </table>`;
-    }
-
-    // Engine status
-    const aiOk = s.ai_enabled;
-    document.getElementById('ov-engine').innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:8px;font-size:11px">
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)">AI status</span>
-          <span style="color:${aiOk?'var(--green)':'var(--red)'}">${aiOk?'connected':'offline'}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)">Endpoints scanned</span>
-          <span style="color:var(--txt)">${ov.ai_scanned??0}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)">AI-confirmed findings</span>
-          <span style="color:var(--red)">${ov.ai_confirmed??0}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)">Ruled safe by AI</span>
-          <span style="color:var(--green)">${ov.ai_rejected??0}</span>
-        </div>
-        <hr style="border:none;border-top:1px solid var(--bdr);margin:4px 0">
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)">Passive findings</span>
-          <span style="color:var(--orange)">${ov.passive_findings??0}</span>
-        </div>
-        ${(ov.pending_imports??0) > 0 ? `
-        <div style="display:flex;justify-content:space-between">
-          <span style="color:var(--txt2)" title="Imported findings waiting for a matching proxy URL">Pending imports</span>
-          <span style="color:var(--yellow)">${ov.pending_imports}</span>
-        </div>` : ''}
-      </div>`;
-
-  } catch(e) {
-    console.error('loadOverview:', e);
+    [status, agents, totals, queue] = await Promise.all(['/api/status', '/api/ai/agents', '/api/overview', '/api/scan-queue'].map(get));
+  } catch (e) {
+    _ovSet('ov-todo', `<div class="ov-row"><span class="tag warn">Not updated</span><span class="grow">The dashboard did not answer.</span>
+      <button class="tbtn" onclick="loadOverview()">Try again</button></div>`);
+    return;
   }
+  _buildIssuesList();
+  const open = _findingsAll.filter(item => _findingInState(item, 'open'));
+  const count = (sev, state) => open.filter(i => (!sev || i.sev === sev) && (!state || i.state === state)).length;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + 's'}`;
+
+  const todo = [];
+  const add = (tag, label, text, button, action) => todo.push(`<div class="ov-row"><span class="tag ${tag}">${label}</span>
+    <span class="grow">${esc(text)}</span><button class="tbtn" onclick="${action}">${button}</button></div>`);
+  const waiting = Object.keys(_cpPaused).length;
+  if (waiting) add('warn', 'Copilot', `${plural(waiting, 'conversation is', 'conversations are')} waiting for your answer`, 'Open Copilot', 'cpBannerGoto()');
+  for (const sev of ['critical', 'high']) {
+    const n = count(sev, 'confirmed');
+    if (n) add('bad', _SEV_LABEL[sev], plural(n, 'confirmed finding'), 'See', `openFindings('confirmed','${sev}')`);
+  }
+  if (count('', 'review')) add('warn', 'Review', `${plural(count('', 'review'), 'finding', 'findings')} not confirmed yet. Check the evidence`, 'Review', "openFindings('review')");
+  if (queue.paused) add('warn', 'Scan', 'The scan queue is paused', 'Open queue', "navigate('overview','scan')");
+  else if (queue.window && !queue.window.open) add('info', 'Scan', 'Scans wait for the testing hours', 'Testing hours', "navigate('settings','scope')");
+  if (!status.ai_enabled) add('info', 'AI', 'Not connected. Scans run without AI until it is', 'Connect', "navigate('settings','ai')");
+  if (totals.pending_imports) add('info', 'Import', `${plural(totals.pending_imports, 'imported finding waits', 'imported findings wait')} for traffic to its address`, 'Browse', "navigate('discover','browse')");
+  if (!totals.total_requests) add('info', 'Start', 'No traffic yet. Browse the target so Frieren has requests to test', 'Browse', "navigate('discover','browse')");
+  _ovSet('ov-todo', todo.join('') || '<p class="ov-calm">Nothing is waiting for you.</p>');
+
+  const top = open.slice(0, 8);
+  _ovSet('ov-findings', top.length ? top.map(item => `<button type="button" class="ov-row" data-entry-id="${esc(item.entryId)}" data-finding-idx="${item.index}"
+      onclick="goToFinding(${jsArg(item.entryId)},${jsArg(item.f.title)})">
+      <span class="fl-dot s${_SEV_CLASS[item.sev]}"></span><span class="ov-sev">${_SEV_LABEL[item.sev]}</span>
+      <span class="grow ov-title">${esc(item.f.title)}</span><span class="ov-host">${esc(item.host)}</span>
+      ${item.state === 'review' ? '<span class="tag warn">Needs review</span>' : ''}</button>`).join('')
+      + (open.length > top.length ? `<button type="button" class="link" onclick="openFindings('open')">See all ${open.length}</button>` : '')
+    : '<p class="ov-calm">No findings yet.</p>');
+
+  const most = Math.max(1, ..._SEV_ORDER.map(sev => count(sev)));
+  _ovSet('ov-severity', _SEV_ORDER.map(sev => {
+    const n = count(sev);
+    return `<button type="button" class="ov-bar" ${n ? '' : 'disabled'} onclick="openFindings('open','${sev}')" title="${plural(n, 'open finding')}">
+      <span>${_SEV_LABEL[sev]}</span><span class="ov-track"><i class="s${_SEV_CLASS[sev]}" style="width:${n / most * 100}%"></i></span><b>${n}</b></button>`;
+  }).join(''));
+
+  _ovSet('ov-activity', [
+    ['Requests recorded', totals.total_requests], ['Hosts', totals.unique_hosts], ['Endpoints scanned', totals.ai_scanned],
+    ['No problem found', totals.ai_rejected], ['Scans running', queue.running_count], ['Scans waiting', queue.pending_count],
+  ].map(([name, value]) => `<div><dt>${name}</dt><dd>${esc(Number(value || 0).toLocaleString('en-US'))}</dd></div>`).join(''));
+
+  const list = agents.agents || [];
+  _ovSet('ov-agents-count', String(list.length));
+  _ovSet('ov-agents', list.map(a => `<span class="tag muted">${esc(a.name)}</span>`).join(' '));
+}
+
+// Redraws only on a change, so a refresh does not take the focus away.
+const _ovDrawn = Object.create(null);
+function _ovSet(id, html) {
+  if (_ovDrawn[id] === html) return;
+  _ovDrawn[id] = html;
+  document.getElementById(id).innerHTML = html;
 }
 
 // ── scan config (engine settings) ─────────────────────────────────────
@@ -662,8 +576,7 @@ window.addEventListener('unhandledrejection', function(ev) {
   }).catch(() => {});
 });
 
-loadOverview();
-setInterval(loadOverview, 10000);
+setInterval(() => { if (isView('overview', 'summary') && !document.hidden) loadOverview(); }, 5000);
 
 // ── Noise governor status (3-G) ───────────────────────────────────────────────
 // Per-host pacing counters next to the profile selector; poll only refreshes
@@ -676,27 +589,27 @@ async function loadNoiseStatus() {
     if (!r.ok) return;
     const n = await r.json();
     if (n.profile === 'off') {
-      el.innerHTML = '<span style="color:var(--txt3);font-size:10px">Governor off — probes run at full speed.</span>';
+      el.innerHTML = '<span style="color:var(--txt3);font-size:var(--fs-xs)">Governor off — probes run at full speed.</span>';
       return;
     }
     const rows = (n.hosts || []).map(h => `
-      <tr style="border-bottom:1px solid var(--bdr3,#252525)">
+      <tr style="border-bottom:1px solid var(--line)">
         <td style="padding:3px 6px;font-family:monospace;color:var(--txt)">${esc(h.host)}</td>
         <td style="padding:3px 6px;text-align:right;color:var(--txt2)">${h.sent}</td>
         <td style="padding:3px 6px;text-align:right;color:var(--txt2)">${h.inflight}${h.peak_inflight > h.inflight ? ` (peak ${h.peak_inflight})` : ''}</td>
         <td style="padding:3px 6px;text-align:right;color:${h.backoff_remaining_s > 0 ? 'var(--orange)' : 'var(--txt3)'}">${h.backoff_remaining_s > 0 ? h.backoff_remaining_s + 's' : '—'}</td>
       </tr>`).join('');
     el.innerHTML = `
-      <div style="font-size:10px;color:var(--txt2);margin-bottom:4px">Profile <b style="color:var(--orange)">${esc(n.profile)}</b>
+      <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">Profile <b style="color:var(--orange)">${esc(n.profile)}</b>
         · ${n.total_sent} paced request${n.total_sent === 1 ? '' : 's'}${n.user_agent_set ? ' · UA override set' : ''}</div>
-      ${rows ? `<table style="width:100%;border-collapse:collapse;font-size:10px">
+      ${rows ? `<table style="width:100%;border-collapse:collapse;font-size:var(--fs-xs)">
         <thead><tr style="color:var(--txt2);border-bottom:1px solid var(--bdr)">
           <th style="text-align:left;padding:3px 6px;font-weight:500">Host</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">Sent</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">In flight</th>
           <th style="text-align:right;padding:3px 6px;font-weight:500">Backoff</th>
         </tr></thead><tbody>${rows}</tbody></table>`
-      : '<div style="color:var(--txt3);font-size:10px">No paced requests yet.</div>'}`;
+      : '<div style="color:var(--txt3);font-size:var(--fs-xs)">No paced requests yet.</div>'}`;
   } catch (e) {}
 }
 loadNoiseStatus();
@@ -722,7 +635,7 @@ function showLlmCostStatus(c) {
     (c.limit_usd ? ` of ${c.limit_usd.toFixed(2)} spent` : ' spent, no cap') +
     (c.refused ? ` · ${c.refused} calls refused (ran deterministic)` : '') +
     (unpriced.length ? ` · no price known for ${unpriced.join(', ')}: counted at the highest list price` : '');
-  el.style.color = spent || unpriced.length ? 'var(--red, #e5534b)' : 'var(--txt3)';
+  el.style.color = spent || unpriced.length ? 'var(--red)' : 'var(--txt3)';
 }
 
 // Show how much of the run's LLM call budget is spent.
@@ -744,6 +657,6 @@ async function refreshLlmBudgetStatus() {
     el.textContent = `${b.used} / ${b.limit} calls used` +
       (b.refused ? ` · ${b.refused} refused (ran deterministic)` : '') +
       (spent ? ' · budget spent' : '');
-    el.style.color = spent ? 'var(--red, #e5534b)' : 'var(--txt2)';
+    el.style.color = spent ? 'var(--red)' : 'var(--txt2)';
   } catch (_) {}
 }

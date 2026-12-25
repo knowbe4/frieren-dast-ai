@@ -1,4 +1,4 @@
-// Proxy > WebSockets sub-tab: captured WS connections relayed by the proxy,
+// Traffic > WebSockets: captured WS connections relayed by the proxy,
 // their messages, and a replay/tamper box that reopens the socket with the
 // captured handshake headers (POST /api/websocket/replay). The backend refuses
 // out-of-scope targets before sending anything; the refusal is shown here.
@@ -30,8 +30,8 @@ async function wsLoadConnections() {
   list.innerHTML = conns.map(c => `
     <div class="host-item${c.id === _wsSelectedConn ? ' on' : ''}" onclick="wsSelectConnection(${jsArg(c.id)})"
          title="${esc(c.ws_url)}">
-      <span style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.host)}${esc(c.path)}</span>
-      <span style="font-size:10px;color:var(--txt2)">
+      <span style="font-size:var(--fs-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.host)}${esc(c.path)}</span>
+      <span style="font-size:var(--fs-xs);color:var(--txt2)">
         ${esc(c.source)} · ${c.message_count} msgs${c.dropped ? ' (+' + c.dropped + ' dropped)' : ''}
         · ${c.closed_at ? 'closed' : 'open'} · ${_wsTime(c.opened_at)}
       </span>

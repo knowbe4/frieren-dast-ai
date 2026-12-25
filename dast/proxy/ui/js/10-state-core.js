@@ -21,8 +21,8 @@ let sortDir   = 'desc'; // 'asc' | 'desc'
 const _COL_VIS_KEY = 'dast-col-vis';
 
 function _colVisDefaults() {
-  // default: all visible except "cz" (ms)
-  return { c1: true, csrc: true, cm: true, cs: true, ch: true, cp: true, cb: true, cpl: true, cz: false };
+  // Body, payload and time start hidden: with them the host and path had no room.
+  return { c1: true, csrc: true, cm: true, cs: true, ch: true, cp: true, cb: false, cpl: false, cz: false };
 }
 
 function _loadColVis() {
@@ -50,7 +50,7 @@ function _applyColVisToDOM(vis) {
   // We use a <style> tag so both <th> and every <td> in that column hide together.
   let css = '';
   for (const [cls, on] of Object.entries(vis)) {
-    if (!on) css += `th.${cls}, td.${cls} { display: none; } `;
+    if (!on) css += `.tbl-wrap th.${cls}, .tbl-wrap td.${cls} { display: none; } `;
   }
   let el = document.getElementById('col-vis-style');
   if (!el) {
@@ -60,20 +60,6 @@ function _applyColVisToDOM(vis) {
   }
   el.textContent = css;
 }
-
-function toggleColMenu() {
-  const menu = document.getElementById('col-menu');
-  menu.style.display = menu.style.display === 'none' ? '' : 'none';
-}
-
-// Close col-menu on outside click
-document.addEventListener('click', e => {
-  const menu = document.getElementById('col-menu');
-  if (!menu) return;
-  if (menu.style.display !== 'none' && !menu.parentElement.contains(e.target)) {
-    menu.style.display = 'none';
-  }
-});
 
 // Initialise on load
 (function initColVis() {
@@ -606,8 +592,9 @@ function connect() {
         }).catch(() => {});
       }
     }
-    // Notify when a manually-queued (Send to AI) scan finishes
-    if (entry.ai_queued && entry.scan_result && (!prev || !prev.scan_result)) {
+    // Notify when a manually-queued (Send to AI) scan finishes. Without prev the entry is
+    // being loaded with the page, and its scan finished long ago.
+    if (entry.ai_queued && entry.scan_result && prev && !prev.scan_result) {
       const method = entry.method || '';
       const path   = (entry.path || entry.url || '').slice(0, 60);
       if (entry.scan_result === 'vulnerable') {
@@ -620,8 +607,9 @@ function connect() {
   };
 }
 function dot(on) {
-  document.getElementById('ws-dot').className = on ? 'on' : '';
+  document.getElementById('ws-dot').className = 'status-dot ' + (on ? 'ok' : 'bad');
   document.getElementById('ws-lbl').textContent = on ? 'connected' : 'disconnected';
+  updateConnection({ live: !!on });
 }
 
 // Path shown in the history table: path + query string when one exists.
@@ -793,16 +781,16 @@ function renderHostItem(host) {
     return true;
   });
   const crawlerIds = visibleIds.filter(id => entries[id]?.source === 'crawler');
-  const crawlBadge = crawlerIds.length ? `<span class="host-cnt" style="color:var(--blue)" title="Crawler requests">C:${crawlerIds.length}</span>` : '';
+  const crawlBadge = crawlerIds.length ? `<span class="host-cnt" style="color:var(--blue)" title="Found by the crawler">${crawlerIds.length} crawled</span>` : '';
   el.innerHTML = `<div class="host-name" title="${esc(host)}">${esc(host)}</div>
     <div class="host-meta">
       <span class="host-cnt">${visibleIds.length} req</span>
       ${crawlBadge}
     </div>
     <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
-      <button class="tbtn" style="font-size:10px;padding:1px 6px"
+      <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
         onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
-      <button class="tbtn" style="font-size:10px;padding:1px 6px"
+      <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
         onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
     </div>`;
   el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';
@@ -811,6 +799,7 @@ function renderHostItem(host) {
 
 function selectHost(host) {
   selHost = host;
+  document.getElementById('list-col').classList.toggle('one-host', host !== null);  // its column would repeat one name
   document.getElementById('host-all').className = 'host-all' + (host === null ? ' on' : '');
   Object.keys(hosts).forEach(h => {
     const el = document.getElementById('hi-' + CSS.escape(h));
@@ -887,7 +876,7 @@ function renderRow(entry, isNew) {
     + 'Detection is based on the server\'s RESPONSE, not on reaching this address. '
     + 'Reserved test hosts (.invalid) never resolve, so nothing is actually visited.';
   const probeBdg = _isProbe
-    ? `<span class="sbdg" style="background:#3b6ea5;color:#e8f0ff;margin-right:4px" title="${esc(_probeTip)}">probe</span>`
+    ? `<span class="sbdg" style="background:var(--info-bg);color:var(--info-fg);margin-right:4px" title="${esc(_probeTip)}">probe</span>`
     : '';
   const bodyCell = entry.body_preview
     ? `<span title="${esc(entry.body_preview)}">${esc(entry.body_preview.slice(0,80))}${entry.body_preview.length > 80 ? '…' : ''}</span>`
@@ -915,10 +904,11 @@ function renderRow(entry, isNew) {
     <td class="ch" title="${esc(entry.host)}">${esc(entry.host)}</td>
     <td class="cp" title="${esc(pathWithQuery(entry))}">${esc(pathWithQuery(entry))}${scanBdg}</td>
     <td class="cb">${bodyCell}</td>
-    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:#EF9F27;color:#0a0a1a;margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
+    <td class="cpl">${entry.ai_queued ? '<span class="sbdg" style="background:var(--warn-bg);color:var(--warn-fg);margin-right:4px" title="Manually queued for AI scan">AI</span>' : ''}${probeBdg}${probePayload ? `<span title="${esc(_isProbe ? _probeTip : probePayload)}">${esc(probePayload.slice(0,40))}${probePayload.length > 40 ? '…' : ''}</span>` : ''}</td>
     <td class="cz" style="${ms > 2000 ? 'color:var(--red)' : ms > 500 ? 'color:var(--yellow)' : ''}">${ms != null ? ms.toFixed(0) : ''}</td>`;
   applyColOrderToRow(tr);  // keep cell order in sync with the (persisted) header order
   applyFilterRow(tr, entry);
+  _scheduleHistoryEmpty();
   if (selId === entry.id) tr.classList.add('on');
 }
 
@@ -944,6 +934,43 @@ function applyFilter() {
     const id = tr.id.replace('row-', '');
     if (entries[id]) applyFilterRow(tr, entries[id]);
   });
+  const changed = _historyFilterBoxes().filter(box => box.checked !== box.defaultChecked).length;
+  document.getElementById('history-filters-btn').textContent = changed ? `Filters (${changed}) ▾` : 'Filters ▾';
+  _scheduleHistoryEmpty();
+}
+
+function _historyFilterBoxes() {
+  return [...document.querySelectorAll('#history-filters .menu-check input')];
+}
+
+function resetHistoryFilters() {
+  _historyFilterBoxes().forEach(box => { box.checked = box.defaultChecked; });
+  toggleOos();
+}
+
+function clearHistoryFilters() {
+  document.getElementById('filter').value = '';
+  document.getElementById('chk-vuln').checked = false;
+  selectHost(null);
+  resetHistoryFilters();
+  runHistorySearch();
+}
+
+// Says why the table is empty: nothing captured yet, or everything filtered out.
+let _historyEmptyTimer = null;
+function _scheduleHistoryEmpty() {
+  _historyEmptyTimer ??= setTimeout(() => {
+    _historyEmptyTimer = null;
+    const rows = document.getElementById('tbody').children;
+    const el = document.getElementById('history-empty');
+    el.hidden = [...rows].some(tr => tr.style.display !== 'none');
+    if (el.hidden) return;
+    el.innerHTML = rows.length
+      ? '<b>No request matches</b><p>The search or the filters hide all of them.</p><button class="tbtn" onclick="clearHistoryFilters()">Clear filters</button>'
+      : '<b>No traffic yet</b><p>Browse the target through the proxy, or let Frieren open it for you.</p>'
+        + `<button class="tbtn pri" onclick="navigate('discover','browse')">Open Browse</button> `
+        + `<button class="tbtn" onclick="navigate('settings','setup')">Proxy setup</button>`;
+  }, 80);
 }
 // ── global history search ──────────────────────────────────────────────
 // The table only holds a body preview, so the search runs server-side over
@@ -1134,17 +1161,22 @@ function renderSmHostList() {
     el.innerHTML = `<div class="host-name" title="${esc(host)}">${esc(host)}</div>
       <div class="host-meta">
         <span class="host-cnt">${visibleIds.length} req</span>
-        ${crawlerCnt ? `<span class="host-cnt" style="color:var(--blue)" title="Crawler">C:${crawlerCnt}</span>` : ''}
+        ${crawlerCnt ? `<span class="host-cnt" style="color:var(--blue)" title="Found by the crawler">${crawlerCnt} crawled</span>` : ''}
       </div>
       <div class="host-actions" style="display:none;gap:4px;margin-top:3px">
-        <button class="tbtn" style="font-size:10px;padding:1px 6px"
+        <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
           onclick="event.stopPropagation();crawlHost(${jsArg(host)})">Crawl</button>
-        <button class="tbtn" style="font-size:10px;padding:1px 6px"
+        <button class="tbtn" style="font-size:var(--fs-xs);padding:1px 6px"
           onclick="event.stopPropagation();scanHost(${jsArg(host)})">Scan all</button>
       </div>`;
     el.onmouseenter = () => el.querySelector('.host-actions').style.display = 'flex';
     el.onmouseleave = () => el.querySelector('.host-actions').style.display = 'none';
     list.appendChild(el);
+  }
+  if (!list.firstElementChild) {
+    list.innerHTML = '<div class="host-none">No hosts yet</div>';
+  } else if (!selSmHost) {
+    list.firstElementChild.click();  // open on something instead of an empty table
   }
 }
 
@@ -1163,7 +1195,7 @@ function renderSmContents(host) {
   const showOos = document.getElementById('sm-chk-oos')?.checked ?? false;
   // Remove rows that don't belong to this host, then rebuild
   const existing = new Set([...tbody.querySelectorAll('tr')].map(r => r.id.replace('smrow-', '')));
-  const current  = new Set(h.ids);
+  const current  = new Set(h.ids.filter(id => showOos || entries[id]?.source !== 'out-of-scope'));
   for (const id of existing) {
     if (!current.has(id)) {
       document.getElementById('smrow-' + id)?.remove();

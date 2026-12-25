@@ -16,8 +16,8 @@ async function clearLogs() {
   loadLogs();
 }
 
-const _LOG_LEVEL_COLOR = { finding: '#ff6b6b', warn: '#e5c07b', error: '#e06c75', info: 'var(--txt2)', system: '#61afef' };
-const _LOG_SOURCE_COLOR = { plugin: 'var(--orange)', agent: '#c792ea', browser: '#61afef', crawler: '#98c379', system: 'var(--txt2)' };
+const _LOG_LEVEL_COLOR = { finding: 'var(--bad-fg)', warn: 'var(--warn-fg)', error: 'var(--bad-fg)', info: 'var(--txt2)', system: 'var(--info-fg)' };
+const _LOG_SOURCE_COLOR = { plugin: 'var(--orange)', agent: 'var(--alt-fg)', browser: 'var(--info-fg)', crawler: 'var(--ok-fg)', system: 'var(--txt2)' };
 
 async function loadLogs() {
   const el = document.getElementById('log-body');
@@ -58,17 +58,17 @@ async function loadLogs() {
         } catch { urlDisplay = `<span style="color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(ev.url)}</span>`; }
       }
 
-      return `<div style="display:grid;grid-template-columns:80px 64px 70px 130px 1fr 200px;
+      return `<div data-ctx-url="${esc(ev.url || '')}" style="display:grid;grid-template-columns:80px 64px 70px 130px 1fr 200px;
                           border-bottom:1px solid var(--bdr);
-                          ${isFinding ? 'background:rgba(255,107,107,.05)' : ''}">
+                          ${isFinding ? 'background:var(--bad-bg)' : ''}">
         <div style="padding:4px 8px;color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ts)}</div>
-        <div style="padding:4px 8px"><span style="color:${sourceColor};font-size:10px;font-weight:600">${esc(ev.source||'')}</span></div>
-        <div style="padding:4px 8px"><span style="color:${levelColor};font-size:10px;font-weight:600;text-transform:uppercase">${esc(ev.level||'')}</span></div>
+        <div style="padding:4px 8px"><span style="color:${sourceColor};font-size:var(--fs-xs);font-weight:600">${esc(ev.source||'')}</span></div>
+        <div style="padding:4px 8px"><span style="color:${levelColor};font-size:var(--fs-xs);font-weight:600;text-transform:uppercase">${esc(ev.level||'')}</span></div>
         <div style="padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--blue)">${esc(ev.plugin||'')}</div>
-        <div style="padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${isFinding ? '#ff6b6b' : 'var(--txt)'}">
+        <div style="padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${isFinding ? 'var(--bad-fg)' : 'var(--txt)'}">
           ${esc(ev.message||'')}
         </div>
-        <div style="padding:4px 8px;overflow:hidden;font-size:10px">${urlDisplay}</div>
+        <div style="padding:4px 8px;overflow:hidden;font-size:var(--fs-xs)">${urlDisplay}</div>
       </div>`;
     }).join('');
   } catch (e) {
@@ -128,31 +128,31 @@ function _scanCard(item, showCancel, showStop) {
     : '';
   const isWaiting = item.status === 'waiting';
   const opLabel = item.operation
-    ? `<span style="display:inline-block;margin-top:2px;background:var(--bg3);border:1px solid #4a3a6a;
-                    border-radius:3px;padding:0 5px;color:#c792ea;font-size:10px;
+    ? `<span style="display:inline-block;margin-top:2px;background:var(--bg3);border:1px solid var(--bdr);
+                    border-radius:3px;padding:0 5px;color:var(--alt-fg);font-size:var(--fs-xs);
                     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px"
              title="${esc(item.operation)}">${esc(item.operation)}</span>` : '';
   const statusBadge = isWaiting
-    ? `<span style="color:var(--txt3);font-size:10px">waiting...</span>` : '';
-  return `<div style="padding:6px 12px;border-bottom:1px solid var(--bdr3,#252525);
-                      display:flex;align-items:flex-start;gap:8px;font-size:11px;
+    ? `<span style="color:var(--txt3);font-size:var(--fs-xs)">waiting...</span>` : '';
+  return `<div data-entry-id="${esc(item.id || '')}" style="padding:6px 12px;border-bottom:1px solid var(--line);
+                      display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-sm);
                       ${isWaiting ? 'opacity:0.6' : ''}">
     <span style="color:${_methodColor(item.method)};font-weight:700;width:44px;flex-shrink:0;
-                 font-size:10px;padding-top:1px">${esc(item.method||'')}</span>
+                 font-size:var(--fs-xs);padding-top:1px">${esc(item.method||'')}</span>
     <div style="flex:1;min-width:0;overflow:hidden">
-      <div style="color:var(--txt2);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(host)}</div>
+      <div style="color:var(--txt2);font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(host)}</div>
       <div style="color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(url)}">${esc(path)}</div>
       ${opLabel}
     </div>
     <div style="flex-shrink:0;text-align:right;min-width:60px">
       ${statusBadge}
-      <div style="color:var(--txt3);font-size:10px">${esc(elapsed || age)}</div>
+      <div style="color:var(--txt3);font-size:var(--fs-xs)">${esc(elapsed || age)}</div>
       ${showStop && !isWaiting ? `<button onclick="stopRunningItem(${jsArg(item.id)})"
         style="margin-top:2px;background:none;border:1px solid var(--red);color:var(--red);
-               padding:1px 6px;border-radius:3px;cursor:pointer;font-size:10px">Stop</button>` : ''}
+               padding:1px 6px;border-radius:3px;cursor:pointer;font-size:var(--fs-xs)">Stop</button>` : ''}
       ${showCancel ? `<button onclick="cancelScanItem(${jsArg(item.id)})"
         style="margin-top:2px;background:none;border:1px solid var(--bdr);color:var(--txt2);
-               padding:1px 6px;border-radius:3px;cursor:pointer;font-size:10px">Cancel</button>` : ''}
+               padding:1px 6px;border-radius:3px;cursor:pointer;font-size:var(--fs-xs)">Cancel</button>` : ''}
     </div>
   </div>`;
 }
@@ -167,24 +167,24 @@ function _completedCard(item) {
   const dur = (item.started_at && item.finished_at)
     ? ((item.finished_at - item.started_at).toFixed(1) + 's') : '';
   const findings = item.findings_count > 0
-    ? `<span style="color:var(--red);font-weight:700;font-size:10px">+${item.findings_count} vuln</span>` : '';
+    ? `<span style="color:var(--red);font-weight:700;font-size:var(--fs-xs)">+${item.findings_count} vuln</span>` : '';
   // Show skip/cancel reason as a dim subtitle
   const reason = (status === 'skipped' || status === 'cancelled') && item.reason
-    ? `<div style="color:var(--txt3,#555);font-size:9px;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(item.reason)}">${esc(item.reason)}</div>`
+    ? `<div style="color:var(--txt3);font-size:var(--fs-xs);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(item.reason)}">${esc(item.reason)}</div>`
     : '';
-  return `<div style="padding:5px 12px;border-bottom:1px solid var(--bdr3,#252525);
-                      display:flex;align-items:flex-start;gap:8px;font-size:11px
-                      ${status==='vulnerable'?';background:rgba(255,107,107,.04)':''}">
-    <span style="color:${color};font-weight:700;font-size:9px;width:44px;flex-shrink:0;
+  return `<div data-entry-id="${esc(item.id || '')}" style="padding:5px 12px;border-bottom:1px solid var(--line);
+                      display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-sm)
+                      ${status==='vulnerable'?';background:var(--bad-bg)':''}">
+    <span style="color:${color};font-weight:700;font-size:var(--fs-xs);width:44px;flex-shrink:0;
                  padding-top:2px;text-transform:uppercase">${esc(label)}</span>
     <div style="flex:1;min-width:0;overflow:hidden">
-      <div style="color:var(--txt2);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(host)}</div>
+      <div style="color:var(--txt2);font-size:var(--fs-xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(host)}</div>
       <div style="color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(url)}">${esc(path)}</div>
       ${reason}
     </div>
     <div style="flex-shrink:0;text-align:right;min-width:50px">
       ${findings}
-      <div style="color:var(--txt3);font-size:10px">${esc(dur)}</div>
+      <div style="color:var(--txt3);font-size:var(--fs-xs)">${esc(dur)}</div>
     </div>
   </div>`;
 }
@@ -207,8 +207,6 @@ async function loadScanQueue() {
     const btn = document.getElementById('scan-pause-btn');
     if (btn) {
       btn.textContent = d.paused ? 'Resume' : 'Pause';
-      btn.style.background = d.paused ? 'var(--yellow)' : '';
-      btn.style.color      = d.paused ? '#000' : '';
     }
 
     // Counts
@@ -227,7 +225,7 @@ async function loadScanQueue() {
       const allPending = [...queued, ...waiting];
       pendingEl.innerHTML = allPending.length
         ? allPending.map(i => _scanCard(i, i.status !== 'waiting')).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:11px">Queue is empty.</div>';
+        : '<div class="blank"><b>Nothing waiting</b><p>Send requests here from History or the Scan menu.</p></div>';
     }
 
     // Running list
@@ -235,7 +233,7 @@ async function loadScanQueue() {
     if (runningEl) {
       runningEl.innerHTML = d.running.length
         ? d.running.map(i => _scanCard(i, false, true)).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:11px">No active scans.</div>';
+        : '<div class="blank"><b>Nothing running</b></div>';
     }
 
     // Completed list
@@ -243,7 +241,7 @@ async function loadScanQueue() {
     if (completedEl) {
       completedEl.innerHTML = d.completed.length
         ? d.completed.map(i => _completedCard(i)).join('')
-        : '<div style="color:var(--txt2);padding:12px 14px;font-size:11px">No completed scans yet.</div>';
+        : '<div class="blank"><b>Nothing finished yet</b></div>';
     }
 
   } catch(e) { console.error('loadScanQueue:', e); }
@@ -300,14 +298,14 @@ async function loadPlugins() {
     <div style="border:1px solid var(--bdr);border-radius:4px;padding:12px 14px;
                 margin-bottom:10px;background:var(--bg2);display:flex;align-items:flex-start;gap:14px">
       <div style="flex:1">
-        <div style="font-size:12px;font-weight:600;color:var(--txt);margin-bottom:3px">
+        <div style="font-size:var(--fs-base);font-weight:600;color:var(--txt);margin-bottom:3px">
           ${esc(p.name)}
-          <span style="font-size:10px;color:var(--txt2);font-weight:400;margin-left:6px">v${esc(p.version)}</span>
-          ${p.author ? `<span style="font-size:10px;color:var(--txt2);margin-left:4px">by ${esc(p.author)}</span>` : ''}
+          <span style="font-size:var(--fs-xs);color:var(--txt2);font-weight:400;margin-left:6px">v${esc(p.version)}</span>
+          ${p.author ? `<span style="font-size:var(--fs-xs);color:var(--txt2);margin-left:4px">by ${esc(p.author)}</span>` : ''}
         </div>
-        <div style="font-size:11px;color:var(--txt2)">${esc(p.description)}</div>
+        <div style="font-size:var(--fs-sm);color:var(--txt2)">${esc(p.description)}</div>
       </div>
-      <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--txt);
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--txt);
                     cursor:pointer;white-space:nowrap;flex-shrink:0">
         <input type="checkbox" ${p.enabled ? 'checked' : ''}
                style="accent-color:var(--acc)"
@@ -340,16 +338,16 @@ async function updateCrawlCookieStatus() {
     const d = await r.json();
     const count = d.cookie_count || 0;
     if (count > 0) {
-      dot.style.background = '#4caf50';
+      dot.style.background = 'var(--ok-fg)';
       label.style.color = 'var(--txt)';
       label.textContent = `${count} session cookie${count !== 1 ? 's' : ''} ready — crawler will use your authenticated session`;
     } else {
-      dot.style.background = '#ff9800';
+      dot.style.background = 'var(--warn-fg)';
       label.style.color = 'var(--txt2)';
       label.textContent = 'No session cookies yet — use Browse to log in first, then start the crawl';
     }
   } catch (_) {
-    dot.style.background = '#666';
+    dot.style.background = 'var(--txt3)';
     label.style.color = 'var(--txt3)';
     label.textContent = 'Could not fetch cookie status';
   }

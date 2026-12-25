@@ -81,7 +81,7 @@ async function _gqlFetchSchema(endpoint) {
 function _gqlOpRowHtml(kind, field, info, onClick) {
   const args = (info.args || []).map(a => `${a.name}: ${a.type}`).join(', ');
   const color = kind === 'query' ? 'var(--green)' : 'var(--blue)';
-  return `<div class="gql-op-item" style="padding:6px 8px;cursor:pointer;border-radius:3px;font-size:11px;line-height:1.5"
+  return `<div class="gql-op-item" style="padding:6px 8px;cursor:pointer;border-radius:3px;font-size:var(--fs-sm);line-height:1.5"
     onmouseover="this.style.background='var(--hov)'" onmouseout="this.style.background=''"
     onclick="${onClick}(${jsArg(kind)}, ${jsArg(field)})">
     <span style="color:${color};font-weight:600">${esc(field)}</span>
@@ -97,14 +97,14 @@ function _gqlOpListHtml(schema, onClick, filterText, kindFilter) {
   const queries = showQueries ? Object.entries(schema.queries || {}).filter(matches) : [];
   const mutations = showMutations ? Object.entries(schema.mutations || {}).filter(matches) : [];
   if (!queries.length && !mutations.length) {
-    return `<div class="empty" style="padding:10px 0;font-size:11px">${
+    return `<div class="empty" style="padding:10px 0;font-size:var(--fs-sm)">${
       needle ? 'No operations match your filter.' : 'No queries/mutations in this schema.'
     }</div>`;
   }
   const section = (label, color, entries, kind) => {
     if (!entries.length) return '';
     return `
-      <div style="font-size:10px;font-weight:700;color:${color};text-transform:uppercase;letter-spacing:.5px;
+      <div style="font-size:var(--fs-xs);font-weight:700;color:${color};text-transform:uppercase;letter-spacing:.5px;
                   padding:8px 8px 4px;position:sticky;top:0;background:var(--bg2)">${label} (${entries.length})</div>
       ${entries.map(([field, info]) => _gqlOpRowHtml(kind, field, info, onClick)).join('')}`;
   };
@@ -184,7 +184,7 @@ async function gqlSelectEndpoint(endpoint) {
   const schema = await _gqlFetchSchema(endpoint);
   opList.innerHTML = schema
     ? _gqlOpListHtml(schema, 'gqlPickOp')
-    : '<div class="empty" style="padding:10px 0;font-size:11px">No schema stored yet — try Re-run introspection.</div>';
+    : '<div class="empty" style="padding:10px 0;font-size:var(--fs-sm)">No schema stored yet — try Re-run introspection.</div>';
 }
 
 async function gqlPickOp(operation, fieldName) {
@@ -425,7 +425,7 @@ function _gqlFuzzRenderResults(results) {
   tbody.innerHTML = '';
   for (const r of results) {
     const tr = document.createElement('tr');
-    if (r.hit) tr.style.cssText = 'background:rgba(255,140,0,.12)';
+    if (r.hit) tr.style.cssText = 'background:var(--warn-bg)';
     const payload = esc(String(r.payload ?? '').slice(0, 80));  // attribute-safe: quotes escaped too
     const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
     const errBadge = r.errors_present ? '<span style="color:var(--yellow)">yes</span>' : '';
@@ -447,49 +447,6 @@ function _gqlFuzzRenderResults(results) {
 
 function _gqlTabVisibility(plugins) {
   const p = plugins.find(x => x.name === 'GraphQL Fuzzer');
-  const hidden = !!(p && !p.enabled);
-  const tab = document.getElementById('mt-graphql');
-  if (!tab) return;
-  tab.style.display = hidden ? 'none' : '';
-  if (hidden && document.getElementById('panel-graphql').classList.contains('on')) {
-    switchMain('overview');
-  }
-}
-
-function switchProxySub(sub) {
-  const isHistory   = sub === 'history';
-  const isIntercept = sub === 'intercept';
-  const isSitemap   = sub === 'sitemap';
-  const isWebsockets = sub === 'websockets';
-  const setDisp = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? 'flex' : 'none'; };
-  const setOn   = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', on); };
-  setDisp('proxy-history', isHistory);
-  setDisp('proxy-intercept', isIntercept);
-  setDisp('proxy-sitemap', isSitemap);
-  setDisp('proxy-websockets', isWebsockets);
-  setOn('st-history', isHistory);
-  setOn('st-intercept', isIntercept);
-  setOn('st-sitemap', isSitemap);
-  setOn('st-websockets', isWebsockets);
-  if (isIntercept) { interceptLoadStatus(); }
-  if (isSitemap) renderSmHostList();
-  if (isWebsockets && typeof wsLoadConnections === 'function') wsLoadConnections();
-}
-
-// Settings tab sub-navigation: "AI & Models" (the relocated #ai-sub-settings) and
-// "Scope & Rules" (the relocated #proxy-settings). Both blocks keep their original
-// ids and handlers; this only toggles which one is visible and re-fires the same
-// load* dispatch the AI tab and the Proxy▸Settings sub-tab ran before the move.
-function switchSettingsSub(sub) {
-  const isAi = sub !== 'proxy';
-  const ai = document.getElementById('ai-sub-settings');
-  const px = document.getElementById('proxy-settings');
-  if (ai) ai.style.display = isAi ? '' : 'none';
-  if (px) px.style.display = isAi ? 'none' : 'flex';
-  const setOn = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', on); };
-  setOn('st-set-ai', isAi);
-  setOn('st-set-proxy', !isAi);
-  if (isAi) { loadAiPanel(); loadScanConfig(); }
-  else { loadSettings(); loadScanConfig(); loadMatchReplace(); updateSetupPort(); updateSetupAiStatus(); }
+  setViewHidden('test', 'graphql', !!(p && !p.enabled));
 }
 

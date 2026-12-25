@@ -22,24 +22,24 @@ function _loginLoadDetectedHosts() {
     const el = document.getElementById('qc-detected');
     if (!el) return;
     if (!hosts.length) { el.innerHTML = ''; return; }
-    el.innerHTML = '<span style="font-size:10px;color:var(--txt2)">Detected in proxy: </span>'
+    el.innerHTML = '<span style="font-size:var(--fs-xs);color:var(--txt2)">Detected in proxy: </span>'
       + hosts.map(h =>
           `<span onclick="document.getElementById('qc-host').value=${jsArg(h)}"
-                 style="cursor:pointer;font-size:10px;padding:1px 7px;background:var(--bg3);
-                        border:1px solid var(--bd);border-radius:3px;margin:1px">${_esc(h)}</span>`
+                 style="cursor:pointer;font-size:var(--fs-xs);padding:1px 7px;background:var(--bg3);
+                        border:1px solid var(--bdr);border-radius:3px;margin:1px">${_esc(h)}</span>`
         ).join('');
   }).catch(() => {});
 }
 
 const _PRIV_COLORS = {
-  unauthenticated: '#666', low: 'var(--blue)', medium: 'var(--yellow)',
+  unauthenticated: 'var(--txt3)', low: 'var(--blue)', medium: 'var(--yellow)',
   high: 'var(--orange)', admin: 'var(--bad)',
 };
 
 function _privBadge(level) {
   if (!level) return '';
   const color = _PRIV_COLORS[level] || 'var(--txt2)';
-  return `<span style="font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.3px;
+  return `<span style="font-size:var(--fs-xs);font-weight:600;text-transform:uppercase;letter-spacing:.3px;
     color:${color};border:1px solid ${color};border-radius:3px;padding:1px 5px;margin-left:4px">${_esc(level)}</span>`;
 }
 
@@ -58,10 +58,10 @@ function loginRenderList() {
       p.test_account ? 'test acct' : '',
       p.credentials.some(c => c.totp_set) ? '2FA' : '',
     ].filter(Boolean).join(' · ');
-    return `<div onclick="loginSelectProfile(${jsArg(p.slug)})" style="padding:6px 8px;border:1px solid var(--bd);border-radius:4px;margin-bottom:4px;cursor:pointer;${active}">
+    return `<div onclick="loginSelectProfile(${jsArg(p.slug)})" style="padding:6px 8px;border:1px solid var(--bdr);border-radius:4px;margin-bottom:4px;cursor:pointer;${active}">
       <div style="font-weight:600;display:flex;align-items:center">${_esc(p.name)}${_privBadge(p.privilege_level)}</div>
-      <div style="color:var(--txt2);font-size:10px">${_esc(p.host_pattern || '(no host pattern)')}</div>
-      <div style="color:var(--txt2);font-size:10px">${badges}</div>
+      <div style="color:var(--txt2);font-size:var(--fs-xs)">${_esc(p.host_pattern || '(no host pattern)')}</div>
+      <div style="color:var(--txt2);font-size:var(--fs-xs)">${badges}</div>
     </div>`;
   }).join('');
 }

@@ -81,9 +81,9 @@ function switchMuTab(tab) {
   document.getElementById('mu-panel-browser').style.display = tab === 'browser' ? '' : 'none';
   document.getElementById('mu-panel-creds').style.display   = tab === 'creds'   ? '' : 'none';
   document.getElementById('mu-tab-browser').style.background = tab === 'browser' ? 'var(--acc)' : 'var(--bg2)';
-  document.getElementById('mu-tab-browser').style.color     = tab === 'browser' ? '#fff' : 'var(--txt2)';
+  document.getElementById('mu-tab-browser').style.color     = tab === 'browser' ? 'var(--on-acc)' : 'var(--txt2)';
   document.getElementById('mu-tab-creds').style.background  = tab === 'creds'   ? 'var(--acc)' : 'var(--bg2)';
-  document.getElementById('mu-tab-creds').style.color       = tab === 'creds'   ? '#fff' : 'var(--txt2)';
+  document.getElementById('mu-tab-creds').style.color       = tab === 'creds'   ? 'var(--on-acc)' : 'var(--txt2)';
 }
 
 async function openNamedBrowser() {
@@ -130,18 +130,18 @@ async function loadNamedBrowsers() {
     const r = await fetch('/api/sessions/browser');
     const browsers = await r.json();
     if (!browsers.length) { el.innerHTML = ''; return; }
-    el.innerHTML = '<div style="font-size:10px;color:var(--txt2);margin-bottom:4px">Open browser sessions:</div>' +
+    el.innerHTML = '<div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px">Open browser sessions:</div>' +
       browsers.map(b => `
         <div style="display:flex;align-items:center;gap:8px;padding:5px 8px;
                     background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;margin-bottom:3px">
           <span style="width:7px;height:7px;border-radius:50%;background:var(--green);flex-shrink:0"></span>
           <span style="color:var(--acc2);font-family:monospace;font-weight:600">${esc(b.name)}</span>
-          <span style="color:var(--txt2);font-size:10px;margin-left:auto">
+          <span style="color:var(--txt2);font-size:var(--fs-xs);margin-left:auto">
             Log in, then:
           </span>
-          <button class="tbtn pri" style="font-size:10px;padding:2px 8px"
+          <button class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px"
                   onclick="saveNamedBrowser(${jsArg(b.name)})">Save Session</button>
-          <button class="tbtn del" style="font-size:10px;padding:2px 8px"
+          <button class="tbtn del" style="font-size:var(--fs-xs);padding:2px 8px"
                   onclick="stopNamedBrowser(${jsArg(b.name)})">Close</button>
         </div>`).join('');
   } catch (_) {}
@@ -205,20 +205,20 @@ async function loadNamedSessions() {
     }
     const ready = sessions.length >= 2;
     const statusBanner = ready
-      ? `<div style="display:flex;align-items:center;gap:7px;padding:6px 10px;margin-bottom:8px;background:#1a2e1a;border:1px solid var(--green);border-radius:4px;font-size:11px">
+      ? `<div style="display:flex;align-items:center;gap:7px;padding:6px 10px;margin-bottom:8px;background:var(--ok-bg);border:1px solid var(--green);border-radius:4px;font-size:var(--fs-sm)">
            <span style="width:8px;height:8px;border-radius:50%;background:var(--green);flex-shrink:0"></span>
            <span style="color:var(--green)">IDOR scanner active — ${sessions.length} sessions loaded. All scanned requests will be tested across sessions.</span>
          </div>`
-      : `<div style="display:flex;align-items:center;gap:7px;padding:6px 10px;margin-bottom:8px;background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;font-size:11px">
+      : `<div style="display:flex;align-items:center;gap:7px;padding:6px 10px;margin-bottom:8px;background:var(--bg2);border:1px solid var(--bdr);border-radius:4px;font-size:var(--fs-sm)">
            <span style="width:8px;height:8px;border-radius:50%;background:var(--yellow);flex-shrink:0"></span>
            <span style="color:var(--yellow)">Add 1 more session to enable IDOR scanning (need at least 2)</span>
          </div>`;
     el.innerHTML = statusBanner + sessions.map(s => `
       <div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid var(--bdr);background:var(--bg2);border-radius:3px;margin-bottom:3px">
         <span style="color:var(--acc2);font-weight:600;min-width:80px;font-family:monospace">${esc(s.name)}</span>
-        <span style="background:var(--bg3);color:var(--txt2);padding:1px 6px;border-radius:10px;font-size:10px">${esc(s.role)}</span>
-        <span style="color:var(--txt2);font-size:10px">${s.cookie_count} cookie${s.cookie_count !== 1 ? 's' : ''}</span>
-        <button class="tbtn del" style="margin-left:auto;font-size:10px;padding:1px 7px"
+        <span style="background:var(--bg3);color:var(--txt2);padding:1px 6px;border-radius:10px;font-size:var(--fs-xs)">${esc(s.role)}</span>
+        <span style="color:var(--txt2);font-size:var(--fs-xs)">${s.cookie_count} cookie${s.cookie_count !== 1 ? 's' : ''}</span>
+        <button class="tbtn del" style="margin-left:auto;font-size:var(--fs-xs);padding:1px 7px"
                 onclick="deleteNamedSession(${jsArg(s.name)})">Remove</button>
       </div>`).join('');
   } catch (_) {

@@ -93,20 +93,14 @@ it on under Plugins.
 | Encoding | `url_encode`, `url_decode`, `base64_encode`, `base64_decode`, `html_encode`, `html_decode` |
 | Copilot | `copilot_ask`, `resume_copilot_session` |
 
-## Dashboard tabs
+## Dashboard views
 
-| Tab | Holds |
+| Area | Views |
 |---|---|
-| Dashboard | request and finding counts, agent status, engine metrics |
-| Findings | all findings, false positives |
+| Overview | Summary, Scan queue, Logs |
+| Findings | Findings (list, comparison of requests, steps), Reports (pentest report, SARIF, FedRAMP) |
+| Traffic | History, Site map, Intercept, WebSockets |
+| Discover | Browse (with multi-user testing), Crawl, Content, Logins, Source code |
+| Test | Repeater, Intruder, GraphQL (Schema Explorer, Fuzzer), Decoder (text and JWT), Interactions |
 | Copilot | the interactive and autonomous copilot |
-| Proxy | HTTP history, Intercept, Site map, WebSockets |
-| Discovery | Manual Browse (with multi-user testing), Crawl, Content Discovery, Logins |
-| Repeater | edit and resend requests |
-| Intruder | payload-position fuzzing |
-| Scan | scan queue: pending, running, completed |
-| GraphQL | Schema Explorer, Fuzzer |
-| Plugins | enable or disable plugins |
-| Logs | recent system events |
-| Settings | AI & Models (provider, models, scan engine, budgets, OOB); Scope & Rules (scope, testing hours, bypass, match and replace, setup) |
-| Extras | Code, FedRAMP, Interactions, Decoder, JWT |
+| Settings | AI & models (provider, models, scans, budgets, callbacks, coverage), Scope & rules (scope, testing hours, bypass, match and replace), Plugins, Proxy setup |

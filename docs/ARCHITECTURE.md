@@ -660,7 +660,7 @@ dast/
 │       └── wrapup.py         Salvage + scratchpad persistence before a forced end
 │
 ├── tools/                    Shared tool registry — used by the copilot AND the MCP server
-│                             73 tools: send_request, browser_fetch, sqli_probe,
+│                             77 tools: send_request, browser_fetch, sqli_probe,
 │                             attack_finding (XBOW subagent), invent_chain, ...
 │
 ├── payloads/                 Seed payloads in YAML — edit without touching code

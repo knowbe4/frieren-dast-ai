@@ -26,6 +26,7 @@ from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import BASELINE_SCHEMA, PLANNER_SCHEMA
 from dast.scanners import noise_governor
 from dast.coverage import ledger as coverage_ledger
+from dast.discovery.backend_selector import find_backend_selectors
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -1070,6 +1071,11 @@ def _select_attack_types_for_params(
         p.get("location") == "body" for p in (target.params or [])
     ):
         candidate_types.add("nosql")
+
+    # A value that names the server the target talks to is an SSRF surface whatever it looks
+    # like: "<guid>@<host>" reads as an identifier.
+    if find_backend_selectors(target.url, target.params):
+        candidate_types.add("ssrf")
 
     # State-changing methods are candidates for csrf and business_logic, but
     # the LLM planner decides whether they're worth running based on the actual

@@ -14,6 +14,7 @@ from dast.utils.destructive_paths import destructive_segment
 from dast.proxy.scan_support import detection_method, normalise_dedup_path, update_import_stubs
 from dast.proxy.session_store import is_identity_host
 from dast.proxy.suggestions import record_param_hit
+from dast.scanners.redirect_guard import is_reached_from_outside
 from dast.utils import scan_window
 from dast.utils.tasks import spawn_tracked
 
@@ -578,6 +579,13 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
         # login/token endpoints invalidates the shared SSO session every other host
         # depends on, so they are tested only in the run's final phase.
         if getattr(runner._store, "defer_identity_hosts", False) and is_identity_host(entry.host):
+            return
+
+        # Any website can make the browser request the router or a local service. That is
+        # not the operator choosing to test it; an explicit scan or a scope rule is.
+        if not runner._settings.has_include_scope() and await is_reached_from_outside(
+                entry.url, entry.request_headers or {}):
+            logger.info("Not auto-scanned — a public page requested an internal address", url=entry.url)
             return
 
         # Normalise path: replace UUIDs, numeric IDs, and hex strings with {id}

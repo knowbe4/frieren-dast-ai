@@ -401,7 +401,7 @@ async function codeLoadResults(id) {
       tr.style.borderBottom = '1px solid var(--bdr)';
       tr.innerHTML = `
         <td style="padding:4px 8px"><span style="color:${color};font-weight:600">${esc(pm.severity)}</span></td>
-        <td style="padding:4px 8px">${esc(pm.title)}</td>
+        <td style="padding:4px 8px">${esc(pm.title)}${pm.detail ? `<div style="font-size:9px;color:var(--txt2);margin-top:2px">${esc(pm.detail)}</div>` : ''}</td>
         <td style="padding:4px 8px;color:var(--txt2);font-size:9px;font-family:monospace">${esc(pm.file_path)}</td>
         <td style="padding:4px 8px;color:var(--txt2)">${pm.line_number}</td>
         <td style="padding:4px 8px;font-family:monospace;font-size:9px;color:var(--txt2)">${esc(pm.line_content)}</td>`;

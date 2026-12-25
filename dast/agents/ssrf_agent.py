@@ -1,6 +1,10 @@
 """
 SSRF agent — server-side request forgery via OOB callback + inline response detection.
 Payloads from ssrf.yaml. {{COLLAB_HOST}}, {{COLLAB_PORT}}, {{TOKEN}} substituted at runtime.
+
+Two further surfaces live in their own modules: request values that choose the backend the
+server talks to (``upstream_probe``), and what a server-side fetch reaches, ``file://`` and
+the server's own loopback ports (``ssrf_sinks``).
 """
 
 from __future__ import annotations
@@ -10,10 +14,13 @@ import re
 from typing import TYPE_CHECKING, List, Optional
 
 from dast.agents import probe_common
+from dast.agents.ssrf_sinks import compare_loopback_ports, metadata_structure, read_local_file
+from dast.agents.upstream_probe import probe_backend_selectors
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.mutator import build_mutator_context, next_payload
 from dast.agents.block_detector import detect_block
 from dast.agents.payload_filter import get_filtered_payloads
+from dast.discovery.backend_selector import STRONG, URL_VALUE, find_backend_selectors
 from dast.payloads.loader import get_payloads, get_value
 from dast.scanners.active_checks import _fmt_http_pair, _send
 from dast.scanners import collaborator as collab_api
@@ -71,37 +78,6 @@ _METADATA_TARGET_RE = re.compile(
 _SECRET_VALUE_RE = re.compile(r"([A-Za-z0-9+/=_.\-]{24,})")
 
 
-# Structural shapes of real cloud-metadata documents. A payload URL
-# echoed back, a docs page or an error never carries these key/line SETS, so a
-# match that is absent from the baseline proves the server fetched metadata.
-_META_JSON_SHAPES = (
-    ("aws_iam_credentials", ("AccessKeyId", "SecretAccessKey", "Token")),
-    ("aws_identity_document", ("accountId", "instanceId", "region")),
-    ("azure_instance_metadata", ("azEnvironment", "vmId", "subscriptionId")),
-)
-_META_INDEX_SHAPES = (
-    ("aws_metadata_index", {"ami-id", "instance-id", "instance-type", "local-ipv4",
-                            "hostname", "placement/", "security-groups", "iam/"}, 3),
-    ("gcp_metadata_index", {"instance/", "project/", "oslogin/"}, 2),
-    ("alibaba_metadata_index", {"instance-id", "region-id", "zone-id", "image-id",
-                                "vpc-id", "private-ipv4"}, 3),
-)
-
-
-def _metadata_structure(text: str) -> Optional[str]:
-    """Name of the cloud-metadata document shape in ``text``, or None."""
-    if not text:
-        return None
-    for label, keys in _META_JSON_SHAPES:
-        if all(re.search(rf'"{re.escape(k)}"\s*:', text) for k in keys):
-            return label
-    lines = {ln.strip() for ln in text.splitlines() if ln.strip()}
-    for label, names, need in _META_INDEX_SHAPES:
-        if len(lines & names) >= need:
-            return label
-    return None
-
-
 def _redact_secrets(text: str) -> str:
     """Redact credential-shaped values to a 6-char prefix + marker."""
     return _SECRET_VALUE_RE.sub(lambda m: m.group(1)[:6] + "…[redacted]", text)
@@ -120,6 +96,14 @@ class SsrfAgent(VulnAgent):
     ) -> List[AgentFinding]:
         if collaborator is None:
             return []
+
+        # The caller names the server the target talks to: the URL that matters is in that
+        # server's answer, so no parameter below would ever carry it.
+        selectors = find_backend_selectors(target.url, target.params)
+        backend_findings = await probe_backend_selectors(
+            self, target, client, selectors, collaborator, _send)
+        if backend_findings:
+            return backend_findings
 
         url_keywords = get_value("ssrf", "url_param_keywords") or []
         url_params = [
@@ -145,6 +129,11 @@ class SsrfAgent(VulnAgent):
                             source=edge.source_url,
                         )
 
+        # A parameter whose value is a URL, whatever its name.
+        url_valued = {s.param for s in selectors if s.kind == URL_VALUE and s.confidence == STRONG}
+        url_params += [p for p in target.params
+                       if p["name"] in url_valued and p.get("location") != "path" and p not in url_params]
+
         if not url_params:
             return []
 
@@ -169,11 +158,67 @@ class SsrfAgent(VulnAgent):
             finding = await self._probe_param(
                 target, client, param, collaborator, internal_re, extra_internal
             )
-            if finding:
-                findings.append(finding)
-                if finding.bypass_validation:
-                    return findings
+            fetched = finding is not None and finding.bypass_validation
+            findings.extend(f for f in (finding, *await self._probe_reach(
+                target, client, param, fetched, param["name"] in url_valued)) if f)
+            if any(f.bypass_validation for f in findings):
+                return findings
 
+        return findings
+
+    async def _probe_reach(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        param: dict,
+        fetched: bool,
+        url_valued: bool,
+    ) -> List[AgentFinding]:
+        """What else the server opens through ``param``: local files, and loopback ports.
+
+        Files are always tried, because a fetch that cannot leave the network, or that no
+        callback can prove, still reads them. Ports cost more requests, so they are compared
+        only when the server is known to fetch, or the parameter normally holds a URL."""
+        findings: List[AgentFinding] = []
+
+        async def fetch(url: str):
+            return await self._send_probe(target, client, param, url)
+
+        baseline = await fetch(str(param.get("value", "")))
+        if baseline is None:
+            return []
+        common = {"cwe": "CWE-918", "attack_type": "ssrf", "parameter": param["name"],
+                  "url": target.url, "request_method": target.method}
+
+        file = await read_local_file(fetch, baseline.text, spellings=fetched or url_valued)
+        if file is not None:
+            raw_request, raw_response = _fmt_http_pair(file.response)
+            if file.proven:
+                evidence = (f"The server opened {file.url} and the answer contains the file ({file.snippet}). The "
+                            "original request and a file that does not exist give no such content.")
+            else:
+                evidence = (f"{file.url} and a file that does not exist give different answers, twice in a row: the "
+                            "server appears to open file:// addresses, but the content was not seen.")
+            findings.append(AgentFinding(
+                title="Local File Read via Server-Side Fetch (file://)" if file.proven
+                else "Server-Side Fetch Appears to Accept file://",
+                severity="critical" if file.proven else "medium",
+                evidence=evidence, payload=file.url, bypass_validation=file.proven,
+                raw_response_snippet=file.snippet, raw_request=raw_request, raw_response=raw_response,
+                proof_level=3 if file.proven else 2, proof_step="local_file" if file.proven else "file_existence",
+                **common))
+
+        if fetched or url_valued:
+            ports = await compare_loopback_ports(fetch, baseline.text)
+            if ports is not None:
+                raw_request, raw_response = _fmt_http_pair(ports.open_response or ports.closed_response)
+                findings.append(AgentFinding(
+                    title="Loopback Port Scan via Server-Side Fetch (SSRF)",
+                    severity="high" if ports.proven and ports.answering else "medium",
+                    evidence=f"The server connects to its own loopback address: {ports.summary}.",
+                    payload="http://127.0.0.1:<port>/", bypass_validation=ports.proven,
+                    raw_request=raw_request, raw_response=raw_response,
+                    proof_level=3 if ports.proven else 2, proof_step="loopback_ports", **common))
         return findings
 
     async def _probe_param(
@@ -312,7 +357,7 @@ class SsrfAgent(VulnAgent):
                         "note": "cloud metadata readable via SSRF (GET read-only; capped + redacted)",
                         "metadata_body": _redact_secrets(resp.text)[:800],
                     }
-                    shape = _metadata_structure(resp.text)
+                    shape = metadata_structure(resp.text)
                     if shape:
                         if "baseline" not in baseline_cache:
                             base = await self._send_probe(target, client, param, param.get("value", ""))
@@ -320,7 +365,7 @@ class SsrfAgent(VulnAgent):
                         base_text = baseline_cache["baseline"]
                         # Proof only when the original request does NOT already
                         # return that document (and we could fetch the baseline).
-                        if base_text is not None and _metadata_structure(base_text) != shape:
+                        if base_text is not None and metadata_structure(base_text) != shape:
                             structural = shape
                             extract_data["structure"] = shape
                 return AgentFinding(

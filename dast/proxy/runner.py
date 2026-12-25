@@ -457,6 +457,11 @@ class ProxyRunner:
                 await _oob.shutdown()
             except Exception as exc:
                 logger.warning("OOB backend shutdown failed", error=str(exc))
+            try:
+                from dast.proxy.api.responder_routes import stop_responder
+                await stop_responder()
+            except Exception as exc:
+                logger.warning("responder shutdown failed", error=str(exc))
             if self._store.traffic_store is not None:
                 self._store.traffic_store.close()
 

@@ -397,7 +397,7 @@ async def test_structure_already_in_baseline_is_not_proof(monkeypatch):
 
 
 def test_metadata_structure_shapes() -> None:
-    from dast.agents.ssrf_agent import _metadata_structure
+    from dast.agents.ssrf_sinks import metadata_structure as _metadata_structure
     assert _metadata_structure(_IMDS_CREDS) == "aws_iam_credentials"
     assert _metadata_structure("ami-id\nhostname\ninstance-id\nlocal-ipv4\n") == "aws_metadata_index"
     assert _metadata_structure("instance/\nproject/\n") == "gcp_metadata_index"

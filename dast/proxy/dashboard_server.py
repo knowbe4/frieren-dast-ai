@@ -333,6 +333,7 @@ def build_app(
     from dast.proxy.api.intercept_routes import make_router as intercept_router
     from dast.proxy.api.graphql_routes import make_router as graphql_router
     from dast.proxy.api.interactions_routes import make_router as interactions_router
+    from dast.proxy.api.responder_routes import make_router as responder_router
     from dast.proxy.api.fedramp_routes import make_router as fedramp_router
     from dast.proxy.api.jwt_routes import make_router as jwt_router
     from dast.proxy.api.websocket_routes import make_router as websocket_router
@@ -372,7 +373,8 @@ def build_app(
     if store is not None and getattr(store, "session_intelligence", None) is not None:
         store.session_intelligence.escalation_sink = ctx.copilot.escalate_block
 
-    app = FastAPI(title="Frieren DAST-AI Proxy Dashboard")
+    # No /docs or /redoc: they run a script from a CDN on the origin that holds the history.
+    app = FastAPI(title="Frieren DAST-AI Proxy Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     # Loopback-Host + same-Origin guard: the dashboard has no login, so this is what
     # stops a website in the operator's browser from driving it (CSRF, cross-site
     # WebSocket reads of captured traffic, DNS rebinding). See origin_guard.py.
@@ -428,6 +430,7 @@ def build_app(
     app.include_router(intercept_router(ctx))
     app.include_router(graphql_router(ctx))
     app.include_router(interactions_router(ctx))
+    app.include_router(responder_router(ctx))
     app.include_router(fedramp_router(ctx))
     app.include_router(jwt_router(ctx))
     app.include_router(websocket_router(ctx))

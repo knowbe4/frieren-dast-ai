@@ -179,7 +179,8 @@ class PluginManager:
         async with httpx.AsyncClient(
             verify=False,
             timeout=timeout,
-            follow_redirects=True,
+            # A redirect would carry the captured body wherever the site chose.
+            follow_redirects=False,
             # Proxy credentials prove the tagged probes are Frieren's (internal_auth).
             **({"proxy": with_proxy_auth(proxy_url)} if proxy_url else {}),
         ) as client:

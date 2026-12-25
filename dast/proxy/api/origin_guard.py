@@ -13,11 +13,16 @@ same-origin policy. That policy is not enough on its own:
     could open ``/ws`` and read every captured request (cookies, auth headers).
   * DNS rebinding lets a hostile domain resolve to 127.0.0.1 and read GET routes.
 
-Two checks close all three:
+  * A cross-site GET cannot be read, but its timing and its success can: a page
+    could search the captured traffic one guess at a time.
+
+Three checks close all of them:
 
   1. Host header must be a loopback name (defeats DNS rebinding).
   2. For state-changing methods and WebSocket handshakes, a present ``Origin``
      header must equal the dashboard's own origin (``http://<Host>``).
+  3. ``Sec-Fetch-Site``, which browsers set and pages cannot, must not name another
+     site. Only opening the dashboard itself or the CA download from a link is allowed.
 
 Requests without an Origin header (curl, the desktop launcher's health checks,
 same-origin GETs) are allowed — browsers always send Origin on cross-origin
@@ -51,6 +56,8 @@ logger = get_logger(__name__)
 
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# What a link on another site may open.
+_LINKABLE_PATHS = frozenset({"/", "/ca.crt"})
 _FRAME_ANCESTORS = b"frame-ancestors 'none'"
 # The policy sent on responses that carry no CSP of their own. See the module docstring.
 _CSP = b"; ".join((
@@ -99,6 +106,14 @@ def is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool
     return origin.strip().lower() == f"http://{host_header.strip().lower()}"
 
 
+def is_foreign_fetch(site: Optional[str], mode: Optional[str], path: str) -> bool:
+    """True when the browser says that a page of another site made the request.
+    "same-site" is another port of this machine: another application."""
+    if site is None or site.strip().lower() in ("same-origin", "none"):
+        return False
+    return not ((mode or "").strip().lower() == "navigate" and path in _LINKABLE_PATHS)
+
+
 def with_frame_headers(headers: Iterable) -> list:
     """Response headers plus the anti-framing and Content-Security-Policy headers.
     An existing X-Frame-Options is kept. A response that already sets a CSP keeps
@@ -108,6 +123,8 @@ def with_frame_headers(headers: Iterable) -> list:
     names = {key.lower() for key, _ in out}
     if b"x-frame-options" not in names:
         out.append((b"x-frame-options", b"DENY"))
+    if b"x-content-type-options" not in names:
+        out.append((b"x-content-type-options", b"nosniff"))
     for i, (key, value) in enumerate(out):
         if key.lower() == b"content-security-policy":
             if b"frame-ancestors" not in value.lower():
@@ -154,6 +171,11 @@ class OriginGuardMiddleware:
         needs_origin_check = scope_type == "websocket" or scope.get("method", "GET") not in _SAFE_METHODS
         if needs_origin_check and not is_allowed_origin(origin, host_header):
             logger.warning("Dashboard request rejected — cross-origin", origin=origin, path=path)
+            await self._reject(scope, receive, send)
+            return
+
+        if is_foreign_fetch(_header(scope, b"sec-fetch-site"), _header(scope, b"sec-fetch-mode"), path):
+            logger.warning("Dashboard request rejected — made by another site", path=path)
             await self._reject(scope, receive, send)
             return
 

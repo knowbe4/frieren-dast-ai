@@ -77,9 +77,12 @@ class OpenApiProbe:
         return schema
 
     async def _try_paths(self, base_url: str) -> Optional[dict]:
+        from dast.scanners.redirect_guard import redirect_guard
+
         async with httpx.AsyncClient(
             verify=False,
             follow_redirects=True,
+            event_hooks=redirect_guard(),
             timeout=_TIMEOUT,
         ) as client:
             for path in _PROBE_PATHS:

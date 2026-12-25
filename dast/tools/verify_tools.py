@@ -131,9 +131,12 @@ async def _verify_reflection(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str
     try:
         import httpx
 
+        from dast.scanners.redirect_guard import redirect_guard
+
         request_body = body if method in ("POST", "PUT", "PATCH", "DELETE") else ""
         async with httpx.AsyncClient(
             proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=True, timeout=15,
+            event_hooks=redirect_guard(),
         ) as client:
             resp = await client.request(
                 method, url, headers=headers or None,

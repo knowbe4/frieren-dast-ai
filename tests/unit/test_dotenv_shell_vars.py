@@ -5,6 +5,8 @@ the allowlist (API keys, AWS credentials) is ever exported."""
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -91,3 +93,9 @@ def test_quotes_export_prefix_comments_and_empty_values(tmp_path):
 def test_unit_tests_run_with_the_opt_out_set():
     # conftest sets it before importing dast, so the import-time call is inert.
     assert config._ENV_FILE is None
+
+
+def test_importing_the_tools_does_not_load_the_settings():
+    # Whoever imports the agents or the tools can still choose the environment afterwards.
+    code = "import sys, dast.tools; sys.exit('dast.config' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0

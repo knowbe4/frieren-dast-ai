@@ -30,7 +30,11 @@ from dast.proxy.cert_authority import CertAuthority
 from dast.proxy.session_store import SessionStore
 from dast.proxy.ws_capture import register_active
 from dast.proxy.ws_relay import is_websocket_upgrade, relay_websocket
-from dast.scanners.active_checks import is_relay_blocked_ip, relay_destination_verdict
+from dast.scanners.active_checks import (
+    is_relay_blocked_ip,
+    is_self_targeting_url_async,
+    relay_destination_verdict,
+)
 from dast.utils import scan_window
 from dast.utils.logger import get_logger
 from dast.utils.tasks import spawn_tracked
@@ -241,9 +245,9 @@ class ProxyServer:
 
     @staticmethod
     async def _write_refusal(writer: asyncio.StreamWriter, host: str, port: int, reason: str) -> None:
-        logger.warning("Proxy refused a remote client's request to a local address",
+        logger.warning("Proxy refused a request to a local address",
                        peer=writer.get_extra_info("peername"), host=host, port=port, reason=reason)
-        body = b"Forbidden: this proxy does not relay remote clients to local addresses.\n"
+        body = b"Forbidden: this proxy does not relay this request to a local address.\n"
         try:
             writer.write(
                 b"HTTP/1.1 403 Forbidden\r\n"
@@ -395,6 +399,14 @@ class ProxyServer:
                 _host, _port = "", 0
             if await self._refuse_local_target(writer, _host, _port):
                 return
+        # Frieren's own requests never go to its dashboard through here, whatever a site
+        # or a model told them. Browsers name the page that posts in Origin, which the
+        # dashboard checks; a post without one was redirected or made by a tool.
+        elif (trusted or (method not in ("GET", "HEAD", "OPTIONS") and "origin" not in headers)) \
+                and await is_self_targeting_url_async(url):
+            await self._write_refusal(writer, urlparse(url).hostname or "", urlparse(url).port or 0,
+                                      "frieren-port")
+            return
 
         # Outside the authorised hours nothing Frieren itself generates leaves. This
         # is the last net: the queue, the tools and the runs stop on their own.

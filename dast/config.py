@@ -320,6 +320,13 @@ class Settings(BaseSettings):
     interactsh_server: Optional[str] = None
     interactsh_token: Optional[str] = None
 
+    # The backend the scanner impersonates (dast/scanners/mock_upstream.py). It listens on
+    # loopback, so only a target on this machine can call it. For any other target, set the
+    # host to an address the target can reach and bind to where it should listen.
+    oob_responder_host: str = ""
+    oob_responder_bind: str = "127.0.0.1"
+    oob_responder_port: int = 0
+
     # Output
     output_dir: Path = Path("./scan-results")
 

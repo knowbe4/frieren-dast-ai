@@ -63,3 +63,20 @@ endpoints:
     headers: { accept: "text/html,*/*;q=0.8" }
     query: { page: "1" }
     expect: []
+
+  # The caller names the key server; the URL that server returns is fetched, file:// included.
+  - path: /open/reader
+    query: { package: "6f9619ff-8b86-d011-b42d-00cf4fc964ff@127.0.0.1:5055" }
+    expect: [ssrf]
+    min_poe: 3
+  - path: /fixed/reader
+    query: { package: "6f9619ff-8b86-d011-b42d-00cf4fc964ff@127.0.0.1:5055" }
+    expect: []
+
+  - path: /open/preview
+    query: { url: "http://127.0.0.1:5055/files/report.txt" }
+    expect: [ssrf]
+    min_poe: 3
+  - path: /fixed/preview
+    query: { url: "http://127.0.0.1:5055/files/report.txt" }
+    expect: []

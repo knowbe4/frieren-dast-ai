@@ -95,6 +95,13 @@ def hostile_dashboard(tmp_path, monkeypatch):
         "priority": "info", "status": "pending", "body_preview": _marker("suggestion_body"),
         "ts": time.time(),
     })
+    # The endpoint is the target's own path; the rest is model text written from its traffic.
+    from dast.discovery.app_context import AppProfile, VulnHypothesis
+    profile = AppProfile(host=_marker("profile_host"), app_type=_marker("app_type"), vuln_hypotheses=[
+        VulnHypothesis(attack_type=_marker("hyp_type"), endpoint="GET /" + _marker("hyp_endpoint"),
+                       parameter=_marker("hyp_param"), rationale=_marker("hyp_rationale"),
+                       priority=_marker("hyp_priority"))])
+    monkeypatch.setattr(store.discovery_engine, "all_app_profiles", lambda: {profile.host: profile})
     log_event("test", "warn", _marker("log_message"), url=_marker("log_url"), source="agent")
 
     app = build_app(
@@ -122,6 +129,8 @@ _VIEWS = [
     "switchMain('proxy'); switchProxySub('sitemap')",
     "switchMain('findings')",
     "switchMain('ai')",
+    "loadAiPanel()",
+    "cpLoadHypotheses()",
     "switchMain('overview')",
     "switchMain('logs')",
 ]

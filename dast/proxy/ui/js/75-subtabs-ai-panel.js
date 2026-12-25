@@ -72,7 +72,7 @@ async function loadAiPanel() {
             ${hyps.length ? `
               <div style="font-weight:600;margin-bottom:4px;color:var(--txt2)">Vulnerability hypotheses (${hyps.length})</div>
               ${hyps.map(h => {
-                const statusBadge = `<button onclick='exploreHypothesis(${JSON.stringify(host)},${JSON.stringify(h.attack_type)},${JSON.stringify(h.endpoint)},${JSON.stringify(h.parameter||'')},${JSON.stringify(h.rationale||'')})'
+                const statusBadge = `<button onclick="exploreHypothesis(${jsArg(host)},${jsArg(h.attack_type)},${jsArg(h.endpoint)},${jsArg(h.parameter)},${jsArg(h.rationale)})"
                                 style="font-size:9px;padding:1px 6px;background:var(--blue);color:#fff;border:none;border-radius:3px;cursor:pointer">Explore in Copilot</button>`;
                 return `
                 <div style="display:flex;align-items:baseline;gap:8px;padding:3px 0;border-top:1px solid var(--bdr3,#252525)">

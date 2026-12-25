@@ -56,7 +56,7 @@ LLM planner choose which run for each endpoint.
 | `request_smuggling` | `smuggling_agent` | CL.TE / TE.CL desync |
 | `sensitive_data` | `secrets_agent` | keys, tokens, private keys, PII in responses |
 | `sqli` | `sqli_agent` | error, boolean and time-based SQL injection |
-| `ssrf` | `ssrf_agent` | OOB callbacks, internal and metadata targets, redirect chains |
+| `ssrf` | `ssrf_agent` | OOB callbacks, internal and metadata targets, redirect chains, `file://` reads, loopback ports, backends named by the caller |
 | `ssti` | `ssti_agent` | template injection with engine fingerprinting |
 | `subdomain_takeover` | `subdomain_takeover_agent` | DNS aliases to a provider or domain where the name is free, never claimed |
 | `type_juggling` | `type_juggling_agent` | `true`, `0` or a list accepted in place of a password, code or signature |
@@ -76,20 +76,20 @@ it on under Plugins.
 
 ## MCP tools
 
-`dast-ai mcp` serves 73 tools, each with its own JSON schema.
+`dast-ai mcp` serves 77 tools, each with its own JSON schema.
 
 | Group | Tools |
 |---|---|
 | Requests | `send_request`, `test_unauth`, `diff_responses`, `extract_response`, `verify_reflection`, `validate_chain`, `match_replace`, `upload_to_presigned_url`, `race_condition_probe` |
 | Browser | `browser_navigate`, `browser_snapshot`, `browser_fill`, `browser_click`, `browser_extract`, `browser_wait_for`, `browser_fetch`, `browser_login`, `browser_login_adaptive`, `crawl`, `explore` |
 | Auth and sessions | `activate_login_profile`, `list_login_profiles`, `list_login_sessions`, `save_login_session`, `get_bearer_token`, `get_app_token`, `prime_session`, `token_inventory`, `get_transport_capability`, `record_transport_capability` |
-| Recon | `get_history`, `content_discovery`, `param_mining`, `import_scan_output` |
+| Recon | `get_history`, `find_backend_selectors`, `content_discovery`, `param_mining`, `import_scan_output` |
 | Probes | `sqli_probe`, `xss_probe`, `idor_probe`, `authz_differential_probe`, `run_multiuser_idor`, `prototype_pollution_probe`, `web_cache_deception_probe` |
 | GraphQL | `graphql_introspect`, `graphql_type_info`, `graphql_find_sensitive`, `graphql_fuzz`, `graphql_sweep`, `graphql_scope_probe`, `graphql_mutation_probe` |
 | Scans | `run_scan`, `scan_surface`, `dispatch_agents`, `attack_finding`, `invent_chain` |
 | Findings and knowledge | `get_playbook`, `get_findings`, `record_finding`, `record_app_knowledge`, `record_coverage`, `triage_report` |
 | Source code | `code_list`, `code_search`, `code_file`, `code_lookup_path` |
-| Out-of-band | `oob_generate`, `oob_poll` |
+| Out-of-band | `oob_generate`, `oob_poll`, `responder_set`, `responder_poll`, `responder_stop` |
 | Encoding | `url_encode`, `url_decode`, `base64_encode`, `base64_decode`, `html_encode`, `html_decode` |
 | Copilot | `copilot_ask`, `resume_copilot_session` |
 

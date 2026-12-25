@@ -6,6 +6,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **SSRF through a backend the caller names** — values such as `/r/<id>@<host>` or a `keyServer` parameter are
+  recognised (`dast/discovery/backend_selector.py`), and the ssrf agent answers in place of that backend
+  (`dast/scanners/mock_upstream.py`, JSON and SOAP) to prove whether the application fetches the URL it is given.
+  A target on another machine needs `OOB_RESPONDER_HOST`; without it only the contact is proven, when interactsh is
+  the OOB backend, or the value is just noted.
+- **`file://` reads and loopback ports (`dast/agents/ssrf_sinks.py`)** — the ssrf agent proves a local file read by
+  the content of the file, and tells open from closed loopback ports by the answers. Metadata services that
+  answer by asking for their header are recognised, on Azure and Google Cloud.
+- **source rule for fetched URLs (`dast/code_analysis/url_fetch_rule.py`)** — code analysis reports a server-side
+  fetch whose URL comes from another service's response, from a host the caller chose or from the request, when
+  the function does not check both the scheme and the host.
+- **tools `find_backend_selectors`, `responder_set`, `responder_poll`, `responder_stop`** — the same by hand, for
+  the copilot and MCP clients.
 - **retest proves the finding again (`dast/triage/retest.py`)** — a retest runs the class's own agent
   on the same request, with a control request before and after, and answers `still_reproducible`, `fixed` or
   `cannot_confirm`. `fixed` also requires that the same agent had proven the finding before.
@@ -81,6 +94,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   model no longer counts as proof of impact, so reports may show fewer findings as validated.
 
 ### Security
+- **dashboard: text from a target could run as script** — the "Explore" buttons of the app-context hypotheses put
+  the endpoint and the model's text into an inline handler without escaping. A script there could read the captured
+  traffic and drive the whole API.
+- **a visited site could reach services on this machine (`dast/scanners/redirect_guard.py`)** — the passive CORS
+  confirmation and the active plugins repeated a captured request, body included, and followed the site's
+  redirect, so a page could post to a service that only listens on loopback. They no longer follow redirects,
+  and the CORS confirmation repeats only GET, HEAD and OPTIONS. Senders that must follow them refuse to go from a
+  public site to an internal address, and the proxy does not carry Frieren's own requests to its dashboard.
+- **auto-scan: a public page could choose an internal target** — with AI mode on and no include rule in the scope,
+  a request that a public page made to an internal address was scanned. It now needs an explicit scan or a rule.
+- **dashboard: requests made by other sites are refused** — GET included, by `Sec-Fetch-Site`. Their answers could
+  not be read, but could be timed. `/docs` and `/redoc`, which loaded a script from a CDN, are gone.
+- **collaborator: strict check of redirect targets (`dast/utils/internal_url.py`)** — names such as
+  `localhost.example.com`, an encoded line break or a backslash passed as internal, which made it an open redirect.
 - **proxy: CA key and saved sessions are owner-only** — written as 0600, and older files are corrected
   when opened.
 - **hidden text and control tokens in target content** — invisible Unicode and chat-template tokens are

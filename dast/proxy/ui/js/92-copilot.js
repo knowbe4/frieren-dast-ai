@@ -163,7 +163,7 @@ async function cpLoadHypotheses() {
           <span style="color:var(--txt);font-family:monospace;font-size:10px;white-space:nowrap">${esc(h.endpoint || '')}</span>
           ${h.parameter && h.parameter !== '*' ? `<span style="color:var(--blue);font-size:10px">[${esc(h.parameter)}]</span>` : ''}
           <span style="color:var(--txt2);font-size:10px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.rationale || '')}</span>
-          <button onclick='exploreHypothesis(${JSON.stringify(h.host)},${JSON.stringify(h.attack_type)},${JSON.stringify(h.endpoint)},${JSON.stringify(h.parameter || '')},${JSON.stringify(h.rationale || '')})'
+          <button onclick="exploreHypothesis(${jsArg(h.host)},${jsArg(h.attack_type)},${jsArg(h.endpoint)},${jsArg(h.parameter)},${jsArg(h.rationale)})"
                   style="font-size:9px;padding:1px 7px;background:var(--blue);color:#fff;border:none;border-radius:3px;cursor:pointer;flex-shrink:0">Explore</button>
         </div>`).join('');
   } catch (e) { /* ignore — hypotheses are best-effort */ }

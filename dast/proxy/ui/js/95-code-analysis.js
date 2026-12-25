@@ -211,11 +211,9 @@ function _buildHypCard(h, statusOverride) {
       ${findings.map(f => {
         const vbyRaw = f.validated_by;
         const vbyList = Array.isArray(vbyRaw) ? vbyRaw : (vbyRaw ? [vbyRaw] : []);
-        const _VBY_L = {ai:'AI validated',browser:'Browser confirmed',time_based:'Time-based',oob_callback:'OOB callback',error_pattern:'Error pattern',file_match:'File match',secret_pattern:'Secret pattern',response_diff:'Response diff',pattern:'Pattern match',passive:'Passive',imported:'Imported'};
-        const _VBY_C = {ai:'vbdg-ai',browser:'vbdg-browser',time_based:'vbdg-time_based',oob_callback:'vbdg-oob_callback',error_pattern:'vbdg-error_pattern',file_match:'vbdg-file_match',secret_pattern:'vbdg-secret_pattern',response_diff:'vbdg-response_diff',pattern:'vbdg-pattern',passive:'vbdg-passive',imported:'vbdg-imported'};
         const vBadges = vbyList.map(v => {
-          const _t = (v === 'ai' && f.validated_at) ? ` title="${esc('AI validated ' + f.validated_at.replace('T',' ').slice(0,16))}"` : '';
-          return `<span class="vbdg ${_VBY_C[v]||'vbdg-pattern'}"${_t}>${esc(_VBY_L[v]||v)}</span>`;
+          const at = v === 'ai' && f.validated_at ? ` title="${esc(String(f.validated_at).replace('T', ' ').slice(0, 16))}"` : '';
+          return `<span class="tag muted"${at}>${esc(Object.hasOwn(_METHOD_LABEL, v) ? _METHOD_LABEL[v] : v)}</span> `;
         }).join('');
         const importBadge = f.import_status === 'confirmed' ? '<span style="margin-left:4px;font-size:var(--fs-xs);padding:1px 4px;border-radius:3px;background:var(--ok-bg);color:var(--ok-fg);border:1px solid var(--ok-fg)">Replay confirmed</span>'
           : f.import_status === 'unconfirmed' ? '<span style="margin-left:4px;font-size:var(--fs-xs);padding:1px 4px;border-radius:3px;background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-fg)">Replay unconfirmed</span>' : '';

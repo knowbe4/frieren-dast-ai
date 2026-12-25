@@ -378,41 +378,34 @@
 
   </div><!-- /panel-proxy -->
 
-  <!-- Findings: consolidated vuln findings — promoted from the Proxy > Issues
-       sub-tab to a top-level tab so findings are visible at a glance. -->
-  <div class="tpanel" id="panel-findings" style="flex-direction:column;overflow:hidden">
-      <div style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--bg2);
-                  border-bottom:1px solid var(--bdr);flex-shrink:0;">
-        <div style="display:flex;gap:4px;">
-          <button id="issues-tab-all" class="tbtn" style="font-size:var(--fs-xs);padding:2px 10px;background:var(--acc);color:var(--on-acc);border-color:var(--acc)" onclick="switchIssuesTab('all')">Findings</button>
-          <button id="issues-tab-fp" class="tbtn" style="font-size:var(--fs-xs);padding:2px 10px" onclick="switchIssuesTab('fp')">False Positives <span id="issues-fp-count" style="font-size:var(--fs-xs);opacity:.7"></span></button>
-        </div>
-        <input id="issues-filter" class="input" type="text" placeholder="Filter by title, host, path or parameter…"
-               style="flex:1;max-width:360px;padding:2px 8px;font-size:var(--fs-sm)"
-               oninput="filterIssues()" aria-label="Filter findings">
-        <select id="issues-sev-filter" class="input" style="padding:2px 6px;font-size:var(--fs-sm);flex-shrink:0"
-                onchange="filterIssues()" aria-label="Filter by severity">
-          <option value="">All severities</option>
-          <option value="critical">Critical</option>
-          <option value="high">High</option>
-          <option value="medium">Medium</option>
-          <option value="low">Low</option>
-          <option value="info">Info</option>
-        </select>
-        <span id="issues-entry-chip" class="issues-entry-chip" style="display:none"></span>
-        <span id="issues-match-count" style="font-size:var(--fs-xs);color:var(--txt2);flex-shrink:0"></span>
-        <span style="flex:1"></span>
-        <button class="tbtn" onclick="openImportFindingsModal()" title="Import findings from external reports (JSON, Markdown, any format)">Import Findings</button>
-      </div>
-      <div class="issues-wrap" id="issues-wrap">
-        <div class="empty">No findings yet.\nScan requests to discover vulnerabilities.</div>
-      </div>
-      <div id="issues-pager" style="display:none;align-items:center;gap:6px;padding:6px 14px;
-           border-top:1px solid var(--bdr);background:var(--bg2);flex-shrink:0;font-size:var(--fs-sm)">
-        <button class="tbtn" onclick="issuesPage(-1)">‹ Prev</button>
-        <span id="issues-page-lbl" style="color:var(--txt2)"></span>
-        <button class="tbtn" onclick="issuesPage(1)">Next ›</button>
-      </div>
+  <!-- ══ FINDINGS ══ list on the left, the selected finding on the right -->
+  <div class="tpanel" id="panel-findings">
+    <div class="toolbar">
+      <input id="issues-filter" type="search" placeholder="Filter by title, host, path or parameter"
+             oninput="filterIssues()" aria-label="Filter findings">
+      <select id="issues-state-filter" onchange="filterIssues()" aria-label="Filter by state">
+        <option value="open" data-label="Open">Open</option>
+        <option value="confirmed" data-label="Confirmed">Confirmed</option>
+        <option value="review" data-label="Needs review">Needs review</option>
+        <option value="fixed" data-label="Fixed">Fixed</option>
+        <option value="fp" data-label="False positives">False positives</option>
+      </select>
+      <select id="issues-sev-filter" onchange="filterIssues()" aria-label="Filter by severity">
+        <option value="">All severities</option>
+        <option value="critical">Critical</option>
+        <option value="high">High</option>
+        <option value="medium">Medium</option>
+        <option value="low">Low</option>
+        <option value="info">Info</option>
+      </select>
+      <span id="issues-entry-chip" class="issues-entry-chip" style="display:none"></span>
+      <span class="sp"></span>
+      <button class="tbtn" onclick="openImportFindingsModal()" title="From a JSON, Markdown or text report">Import findings</button>
+    </div>
+    <div class="fv">
+      <div id="issues-wrap" class="fl" data-rz="findings-list" role="listbox" aria-label="Findings"></div>
+      <div id="finding-detail" hidden></div>
+    </div>
   </div>
 
   <!-- Reports: everything that leaves Frieren as a document -->
@@ -2420,12 +2413,14 @@
 
 <script src="/ui/js/10-state-core.js"></script>
 <script src="/ui/js/20-issues-import.js"></script>
+<script src="/ui/js/21-findings.js"></script>
 <script src="/ui/js/25-navigation.js"></script>
 <script src="/ui/js/30-repeater-intruder.js"></script>
 <script src="/ui/js/40-graphql.js"></script>
 <script src="/ui/js/50-settings-fedramp-scan.js"></script>
 <script src="/ui/js/60-http-view.js"></script>
 <script src="/ui/js/61-detail-pane.js"></script>
+<script src="/ui/js/62-request-compare.js"></script>
 <script src="/ui/js/65-browse.js"></script>
 <script src="/ui/js/66-login-profiles.js"></script>
 <script src="/ui/js/67-mcp-approval.js"></script>

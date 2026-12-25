@@ -103,6 +103,7 @@ def sample_dashboard(tmp_path, monkeypatch):
     deadline = time.monotonic() + 10
     while not server.started and time.monotonic() < deadline:
         time.sleep(0.05)
+    store.set_event_loop(server.servers[0].get_loop())  # live updates, as in a real run
     yield SimpleNamespace(url=f"http://127.0.0.1:{port}", store=store, ids=ids)
     server.should_exit = True
     thread.join(timeout=5)

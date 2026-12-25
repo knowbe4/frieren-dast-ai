@@ -138,6 +138,17 @@
     ];
   }
 
+  // One side of a comparison that the scanner sent and the history does not have.
+  function recordedItems(id, index) {
+    const { d, text } = rcSide(id, index);
+    const items = text ? [] : [
+      { label: 'Send to Repeater', run: () => rcSendToRepeater(id, index) },
+      { label: 'Copy URL', sep: true, run: () => copyText(d.url, 'URL copied') },
+      { label: 'Copy as cURL', run: () => copyText(_buildCurlCommand(d), 'cURL command copied') },
+    ];
+    return [...items, { label: 'Copy request and response', run: () => rcCopy(id, index) }];
+  }
+
   function websocketItems(row) {
     const message = _wsMessages.find(m => m.index === Number(row.dataset.wsIndex));
     if (!message) return [];
@@ -235,14 +246,18 @@
       const text = String(window.getSelection?.() || '');
       if (text.trim()) groups.push(selectionItems(text));
     }
+    const cell = target.closest('[data-rc-side]');
+    const box = cell?.closest('.rc').id;
+    const side = cell && rcSide(box, Number(cell.dataset.rcSide));
+    if (side) groups.push(side.entryId ? requestItems(side.entryId) : recordedItems(box, Number(cell.dataset.rcSide)));
     const finding = target.closest('[data-finding-idx]');
     if (finding) groups.push(findingItems(finding.dataset.entryId, Number(finding.dataset.findingIdx)));
-    const id = entryIdAt(target);
+    const id = side ? null : entryIdAt(target);
     const wsRow = target.closest('#ws-msg-tbody tr[data-ws-index]');
     const url = target.closest('[data-ctx-url]')?.dataset.ctxUrl;
     if (id) groups.push(requestItems(id));
     else if (wsRow) groups.push(websocketItems(wsRow));
-    else if (target.closest('#panel-repeater')) groups.push(repeaterItems());
+    else if (!side && target.closest('#panel-repeater')) groups.push(repeaterItems());
     else if (url) groups.push([{ label: 'Copy URL', run: () => copyText(url, 'URL copied') }]);
     const filled = groups.filter(group => group.length);
     return filled.length ? filled : [navigationItems()];

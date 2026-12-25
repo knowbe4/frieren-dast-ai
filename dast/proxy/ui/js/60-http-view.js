@@ -1,57 +1,6 @@
 // ── shared render helpers ──────────────────────────────────────────────
 // buildRRHtml (the request/response detail pane) lives in 61-detail-pane.js.
 
-// Render a finding's multi-request evidence chain (f.steps) as a clean numbered
-// table instead of a wall of text. Each step is one request in the proof
-// (e.g. a BOLA differential: foreign-write, foreign-read, control, delete). This
-// is what makes a multi-request finding legible — the evidence is no longer
-// pinned to a single request. Used by the Findings view.
-// rrvId/detailsId (optional): when given, a step that resolved to a REAL captured entry
-// (step.entry_id, set by the backend record_manual_finding grounding) is rendered as a
-// CLICKABLE row that loads that request+response into the shared viewer (see _rrvChainClick).
-function _buildFindingSteps(f, rrvId, detailsId) {
-  const steps = Array.isArray(f.steps) ? f.steps : null;
-  if (!steps || !steps.length) return '';
-  const mColor = m => ({ GET: 'var(--ok-fg)', POST: 'var(--info-fg)', PUT: 'var(--warn-fg)',
-    PATCH: 'var(--warn-fg)', DELETE: 'var(--bad-fg)' }[(m || '').toUpperCase()] || 'var(--txt)');
-  const sColor = s => {
-    const n = parseInt(s, 10);
-    return n >= 500 ? 'var(--bad-fg)' : n >= 400 ? 'var(--warn-fg)'
-      : (n >= 200 && n < 300) ? 'var(--ok-fg)' : 'var(--txt2)';
-  };
-  const canLink = !!rrvId;
-  let anyLinked = false;
-  const rows = steps.map((s, i) => {
-    const note = s.note ? `<div style="color:var(--txt2);font-size:var(--fs-xs);margin-top:1px">${esc(s.note)}</div>` : '';
-    const eid = s.entry_id ? String(s.entry_id) : '';
-    const clickable = canLink && eid;
-    if (clickable) anyLinked = true;
-    const rowAttrs = clickable
-      ? ` data-entry-id="${esc(eid)}" style="border-bottom:1px solid var(--bdr);cursor:pointer" title="Load this request + response below"`
-        + ` onclick="_rrvChainClick(${jsArg(rrvId)},${jsArg(detailsId)},${jsArg(eid)})"`
-      : ` style="border-bottom:1px solid var(--bdr)"`;
-    const openCell = clickable
-      ? `<td style="padding:3px 6px;color:var(--acc);vertical-align:top">${esc(s.label || '')} <span style="font-size:var(--fs-xs)">▸</span></td>`
-      : `<td style="padding:3px 6px;color:var(--txt2);vertical-align:top">${esc(s.label || '')}</td>`;
-    return `<tr${rowAttrs}>
-      <td style="padding:3px 6px;color:var(--txt2);text-align:right;vertical-align:top">${i + 1}</td>
-      <td style="padding:3px 6px;font-weight:600;color:${mColor(s.method)};vertical-align:top">${esc((s.method || '').toUpperCase())}</td>
-      <td style="padding:3px 6px;font-family:monospace;word-break:break-all;vertical-align:top">${esc(s.url || '')}${note}</td>
-      <td style="padding:3px 6px;color:${sColor(s.status)};font-weight:600;text-align:right;vertical-align:top">${esc(String(s.status ?? ''))}</td>
-      ${openCell}
-    </tr>`;
-  }).join('');
-  const hint = anyLinked
-    ? '<span style="font-size:var(--fs-xs);color:var(--acc);text-transform:none;letter-spacing:0;margin-left:6px">click a row to open its request/response</span>'
-    : '';
-  return `<div style="margin-top:8px">
-    <div style="font-size:var(--fs-xs);color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px">Evidence — ${steps.length}-request chain${hint}</div>
-    <table style="width:100%;border-collapse:collapse;font-size:var(--fs-xs);background:var(--code-bg);border:1px solid var(--bdr);border-radius:3px">
-      <tbody>${rows}</tbody>
-    </table>
-  </div>`;
-}
-
 // ── JSON collapsible tree ───────────────────────────────────────────────
 // req/resp: 'pretty' | 'raw', sticky across selections. gql: GraphQL split view.
 const _paneViewMode = { req: 'pretty', resp: 'pretty', gql: false };

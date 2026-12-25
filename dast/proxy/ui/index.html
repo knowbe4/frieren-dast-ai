@@ -161,7 +161,7 @@
   <div class="tpanel" id="panel-proxy">
     <div id="traffic-actions">
       <button id="intercept-toggle-btn" class="intercept-btn" onclick="interceptToggle()"
-              title="Pause matching requests for manual review">Intercept</button>
+              aria-pressed="false" title="Pause matching requests so you can edit, forward or drop them">Intercept is off</button>
     </div>
 
     <!-- HTTP history: three columns -->
@@ -178,55 +178,52 @@
 
       <!-- col 2: request list -->
       <div id="list-col">
-        <div id="filterbar">
-          <input id="filter" type="search" placeholder="Search history: URL, headers, bodies..." title="Searches method, URL, status, request/response headers and full bodies of every entry" oninput="onHistorySearchInput()" onkeydown="if(event.key==='Escape'){this.value='';onHistorySearchInput()}">
-          <span id="filter-count" style="font-size:var(--fs-xs);color:var(--txt2);white-space:nowrap"></span>
-          <button class="tbtn" onclick="openArchiveSearch()" title="Search every past run in the durable traffic archive (~/.dast-ai/traffic.db)" style="padding:1px 6px;font-size:var(--fs-xs)">Past runs</button>
-          <span style="font-size:var(--fs-xs);color:var(--txt2);margin-left:2px">Show:</span>
-          <label title="Manual browser traffic"><input type="checkbox" id="chk-src-proxy"   checked onchange="applyFilter()"> <span class="src-tag src-proxy"  >proxy</span></label>
-          <label title="Headless browse session"><input type="checkbox" id="chk-src-browse"  checked onchange="applyFilter()"> <span class="src-tag src-browse" >browse</span></label>
-          <label title="SPA crawler traffic"><input type="checkbox" id="chk-src-crawler" checked onchange="applyFilter()"> <span class="src-tag src-crawler">crawl</span></label>
-          <label title="AI agent probes (LLM-driven)"><input type="checkbox" id="chk-src-agent" checked onchange="applyFilter()"> <span class="src-tag src-agent">agent</span></label>
-          <label title="Deterministic scan probes (code-driven)"><input type="checkbox" id="chk-src-scan" checked onchange="applyFilter()"> <span class="src-tag src-scan">scan</span></label>
-          <label title="Autonomous copilot requests"><input type="checkbox" id="chk-src-copilot" checked onchange="applyFilter()"> <span class="src-tag src-copilot">copilot</span></label>
+        <div id="filterbar" class="toolbar">
+          <input id="filter" type="search" placeholder="Search URLs, headers and bodies" aria-label="Search history" title="Searches method, URL, status, headers and full bodies of every entry" oninput="onHistorySearchInput()" onkeydown="if(event.key==='Escape'){this.value='';onHistorySearchInput()}">
+          <span id="filter-count" class="bar-note"></span>
+          <label class="check"><input type="checkbox" id="chk-vuln" onchange="applyFilter()"> With findings</label>
+          <button class="tbtn" id="history-filters-btn" data-menu="history-filters" aria-haspopup="true" aria-expanded="false">Filters ▾</button>
+          <button class="tbtn" data-menu="history-more" aria-haspopup="true" aria-expanded="false">More ▾</button>
+          <input type="file" id="har-import-file" accept=".har,application/json" style="display:none" onchange="importHistoryHarFile(this)">
+        </div>
+        <div class="top-menu" id="history-filters" role="group" aria-label="Filters">
+          <div class="menu-title">Show traffic from</div>
+          <label class="menu-check" title="Manual browser traffic"><input type="checkbox" id="chk-src-proxy" checked onchange="applyFilter()"> <span class="src-tag src-proxy">proxy</span> Manual browser traffic</label>
+          <label class="menu-check" title="Headless browse session"><input type="checkbox" id="chk-src-browse" checked onchange="applyFilter()"> <span class="src-tag src-browse">browse</span> Headless browse session</label>
+          <label class="menu-check" title="Crawler traffic"><input type="checkbox" id="chk-src-crawler" checked onchange="applyFilter()"> <span class="src-tag src-crawler">crawl</span> Crawler traffic</label>
+          <label class="menu-check" title="AI agent probes"><input type="checkbox" id="chk-src-agent" checked onchange="applyFilter()"> <span class="src-tag src-agent">agent</span> AI agent probes</label>
+          <label class="menu-check" title="Scan probes from code, without AI"><input type="checkbox" id="chk-src-scan" checked onchange="applyFilter()"> <span class="src-tag src-scan">scan</span> Scan probes from code, without AI</label>
+          <label class="menu-check" title="Copilot requests"><input type="checkbox" id="chk-src-copilot" checked onchange="applyFilter()"> <span class="src-tag src-copilot">copilot</span> Copilot requests</label>
           <input type="checkbox" id="chk-src-oos" style="display:none" onchange="applyFilter()">
-          <div class="sep" style="margin:0 2px"></div>
-          <button class="tbtn" title="Download the in-scope history as a HAR 1.2 file"
-                  onclick="exportHistoryHar()">⇩ HAR</button>
-          <input type="file" id="har-import-file" accept=".har,application/json" style="display:none"
-                 onchange="importHistoryHarFile(this)">
-          <button class="tbtn" title="Import a HAR 1.2 file into the history"
-                  onclick="document.getElementById('har-import-file').click()">⇧ HAR</button>
-          <label><input type="checkbox" id="chk-conn" checked onchange="applyFilter()"> Hide CONNECT</label>
-          <label><input type="checkbox" id="chk-vuln" onchange="applyFilter()"> Vuln only</label>
-          <label title="Show requests outside configured scope" style="color:var(--txt2)">
-            <input type="checkbox" id="chk-oos-label" onchange="toggleOos()"> Out-of-scope
-          </label>
-          <div class="sep" style="margin:0 2px"></div>
-          <div style="position:relative;display:inline-block">
-            <button class="tbtn" style="font-size:var(--fs-xs);padding:2px 7px" onclick="toggleColMenu()" title="Show/hide columns">Columns ▾</button>
-            <div id="col-menu" style="display:none;position:absolute;top:100%;right:0;z-index:200;background:var(--bg3);border:1px solid var(--bdr);border-radius:4px;padding:6px 10px;min-width:110px;box-shadow:0 4px 12px var(--shadow);white-space:nowrap">
-              <div style="font-size:var(--fs-xs);color:var(--txt2);margin-bottom:4px;font-weight:600">Visible columns</div>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="c1"   checked onchange="applyColVis()"> #</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="csrc" checked onchange="applyColVis()"> Src</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cm"   checked onchange="applyColVis()"> Method</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cs"   checked onchange="applyColVis()"> Status</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="ch"   checked onchange="applyColVis()"> Host</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cp"   checked onchange="applyColVis()"> Path</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cb"   checked onchange="applyColVis()"> Body</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cpl"  checked onchange="applyColVis()"> Payload</label>
-              <label style="display:block;font-size:var(--fs-sm);margin:2px 0"><input type="checkbox" data-col="cz"         onchange="applyColVis()"> ms</label>
-            </div>
+          <label class="menu-check"><input type="checkbox" id="chk-oos-label" onchange="toggleOos()"> Requests outside the scope</label>
+          <div class="menu-title">Hide</div>
+          <label class="menu-check"><input type="checkbox" id="chk-conn" checked onchange="applyFilter()"> CONNECT requests</label>
+          <button type="button" class="menu-sep" onclick="resetHistoryFilters()">Reset filters</button>
+        </div>
+        <div class="top-menu" id="history-more" role="group" aria-label="More">
+          <button type="button" onclick="openArchiveSearch()" title="Search every past run in the traffic archive (~/.dast-ai/traffic.db)">Search past runs…</button>
+          <button type="button" onclick="document.getElementById('har-import-file').click()">Import HAR…</button>
+          <button type="button" onclick="exportHistoryHar()" title="In-scope history as a HAR 1.2 file">Export HAR</button>
+          <div id="col-menu"><div class="menu-title">Columns</div>
+            <label class="menu-check"><input type="checkbox" data-col="c1" onchange="applyColVis()"> Number</label>
+            <label class="menu-check"><input type="checkbox" data-col="csrc" onchange="applyColVis()"> Source</label>
+            <label class="menu-check"><input type="checkbox" data-col="cm" onchange="applyColVis()"> Method</label>
+            <label class="menu-check"><input type="checkbox" data-col="cs" onchange="applyColVis()"> Status</label>
+            <label class="menu-check"><input type="checkbox" data-col="ch" onchange="applyColVis()"> Host</label>
+            <label class="menu-check"><input type="checkbox" data-col="cp" onchange="applyColVis()"> Path</label>
+            <label class="menu-check"><input type="checkbox" data-col="cb" onchange="applyColVis()"> Body</label>
+            <label class="menu-check"><input type="checkbox" data-col="cpl" onchange="applyColVis()"> Payload</label>
+            <label class="menu-check"><input type="checkbox" data-col="cz" onchange="applyColVis()"> Time (ms)</label>
           </div>
         </div>
         <div class="tbl-wrap">
           <table>
             <thead><tr>
-              <th class="c0"><input type="checkbox" id="chk-all" onchange="toggleAll(this)"></th>
+              <th class="c0"><input type="checkbox" id="chk-all" aria-label="Select all" onchange="toggleAll(this)"></th>
               <th class="c1 sortable" id="th-seq"    onclick="setSort('seq')">#<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
               <th class="csrc" title="Request source">Src<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
               <th class="cm sortable" id="th-method" onclick="setSort('method')">Method<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
-              <th class="cs sortable" id="th-status" onclick="setSort('status')">St<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
+              <th class="cs sortable" id="th-status" onclick="setSort('status')">Status<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
               <th class="ch sortable" id="th-host"   onclick="setSort('host')">Host<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
               <th class="cp sortable" id="th-path"   onclick="setSort('path')">Path<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
               <th class="cb"          id="th-body"   >Body<div class="col-resizer" onclick="event.stopPropagation()"></div></th>
@@ -235,6 +232,7 @@
             </tr></thead>
             <tbody id="tbody"></tbody>
           </table>
+          <div class="blank" id="history-empty" hidden></div>
         </div>
       </div>
 
@@ -242,59 +240,38 @@
       <!-- col 3: detail -->
       <div class="detail-col" id="proxy-detail-col">
         <div class="detail-body" id="dbody">
-          <div class="empty" id="empty-msg">Select a request to inspect it</div>
+          <div class="blank" id="empty-msg">Select a request to see it here</div>
         </div>
       </div>
     </div>
 
-    <!-- Intercept panel -->
-    <div id="proxy-intercept" class="vpane" style="flex-direction:column">
-      <!-- Top: queue list -->
-      <div style="display:flex;flex-direction:column;flex:0 0 200px;border-bottom:3px solid var(--bdr);overflow:hidden">
-        <div style="display:flex;align-items:center;gap:8px;padding:5px 10px;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0">
-          <span style="font-size:var(--fs-xs);font-weight:600;color:var(--orange);text-transform:uppercase;letter-spacing:.4px">Queue</span>
-          <span id="iq-count" style="font-size:var(--fs-xs);color:var(--txt2)">0 pending</span>
-          <div class="sp"></div>
-          <label style="display:flex;align-items:center;gap:4px;font-size:var(--fs-xs);color:var(--txt2);cursor:pointer;white-space:nowrap"
-                 title="Also pause responses before returning them to the browser">
-            <input type="checkbox" id="intercept-resp-chk" style="accent-color:var(--acc)"
-                   onchange="interceptToggleResponse(this.checked)">
-            Intercept responses
-          </label>
-          <button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px" onclick="interceptForwardAll()">Forward All</button>
+    <!-- Intercept: the paused requests above, the selected one below -->
+    <div id="proxy-intercept" class="vpane stack">
+      <div class="iq">
+        <div class="toolbar">
+          <b>Paused requests</b> <span id="iq-count" class="bar-note">0 pending</span>
+          <span class="sp"></span>
+          <label class="check" title="Also pause responses before they reach the browser">
+            <input type="checkbox" id="intercept-resp-chk" onchange="interceptToggleResponse(this.checked)"> Pause responses too</label>
+          <button class="tbtn" onclick="interceptForwardAll()">Forward all</button>
         </div>
-        <div id="intercept-queue-list" style="flex:1;overflow-y:auto">
-          <div style="padding:20px;color:var(--txt2);font-size:var(--fs-sm);text-align:center">
-            Intercept is OFF — toggle the button above to start capturing requests.
-          </div>
-        </div>
+        <div id="intercept-queue-list"></div>
       </div>
-      <!-- Bottom: editor with Request / Response tabs -->
-      <div style="display:flex;flex-direction:column;flex:1;overflow:hidden">
-        <div style="display:flex;align-items:center;gap:0;padding:0;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0">
-          <button id="ie-tab-req" class="dtab on" style="border-radius:0;border-right:1px solid var(--bdr)"
-                  onclick="_interceptSwitchTab('request')">Request</button>
-          <button id="ie-tab-resp" class="dtab" style="border-radius:0;border-right:1px solid var(--bdr)"
-                  onclick="_interceptSwitchTab('response')">Response</button>
-          <div class="sp"></div>
-          <span id="ie-title" style="font-size:var(--fs-xs);color:var(--txt2);padding:0 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:300px"></span>
-          <div class="sp"></div>
-          <button id="ie-diff-btn" class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px;margin:3px 4px"
-                  onclick="_interceptToggleDiff()" disabled title="Toggle original-vs-modified diff">Diff</button>
-          <button id="ie-drop-btn" class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px;margin:3px 4px;background:var(--bad-bg);color:var(--bad-fg);border-color:var(--bad-bdr)"
-                  onclick="interceptDrop()" disabled>Drop</button>
-          <button id="ie-fwd-btn" class="tbtn pri" style="font-size:var(--fs-xs);padding:2px 8px;margin:3px 8px 3px 0"
-                  onclick="interceptForward()" disabled>Forward</button>
+      <div class="toolbar">
+        <div class="segmented" role="group" aria-label="Message">
+          <button type="button" id="ie-tab-req" class="on" onclick="_interceptSwitchTab('request')">Request</button>
+          <button type="button" id="ie-tab-resp" onclick="_interceptSwitchTab('response')">Response</button>
         </div>
-        <textarea id="intercept-raw" spellcheck="false"
-          style="flex:1;resize:none;background:var(--bg);border:none;outline:none;color:var(--txt);
-                 font-family:'JetBrains Mono','Fira Code',ui-monospace,monospace;font-size:var(--fs-sm);
-                 padding:10px 14px;overflow:auto"
-          placeholder="Select a request above to edit its headers and body, then click Forward."></textarea>
-        <!-- Original-vs-modified diff view, shown when the Diff toggle is on. -->
-        <div id="intercept-diff" style="display:none;flex:1;overflow:auto;background:var(--bg);
-             font-family:'JetBrains Mono','Fira Code',ui-monospace,monospace;font-size:var(--fs-sm);padding:10px 0"></div>
+        <span id="ie-title" class="bar-note mono"></span>
+        <span class="sp"></span>
+        <button id="ie-diff-btn" class="tbtn" onclick="_interceptToggleDiff()" aria-pressed="false" disabled>Show changes</button>
+        <button id="ie-drop-btn" class="tbtn del" onclick="interceptDrop()" disabled>Drop</button>
+        <button id="ie-fwd-btn" class="tbtn pri" onclick="interceptForward()" disabled>Forward</button>
       </div>
+      <textarea id="intercept-raw" class="editor" spellcheck="false" aria-label="Paused message"
+        placeholder="Select a paused request to edit its headers and body, then forward it."></textarea>
+      <!-- What arrived against what will be sent, shown while "Show changes" is on -->
+      <div id="intercept-diff-box" class="rc-host" hidden><div id="intercept-diff"></div></div>
     </div>
 
     <!-- Site map (formerly Target tab) -->
@@ -303,14 +280,8 @@
       <!-- host tree -->
       <div class="hosts-col" id="target-hosts-col">
         <div class="hosts-hdr">Hosts</div>
-        <div style="padding:4px 10px;border-bottom:1px solid var(--bdr);flex-shrink:0">
-          <label style="display:flex;align-items:center;gap:5px;font-size:var(--fs-xs);color:var(--txt2);cursor:pointer"
-                 title="Show hosts outside configured scope">
-            <input type="checkbox" id="sm-chk-oos" style="accent-color:var(--acc)"
-                   onchange="renderSmHostList()">
-            Out-of-scope
-          </label>
-        </div>
+        <label class="check hosts-opt" title="Show hosts outside the configured scope">
+          <input type="checkbox" id="sm-chk-oos" onchange="renderSmHostList();if(selSmHost)renderSmContents(selSmHost)"> Outside the scope</label>
         <div class="hosts-list" id="sm-hosts-list"></div>
       </div>
       <div class="panel-resizer" id="target-resizer-left" title="Drag to resize"></div>
@@ -322,7 +293,7 @@
             <thead><tr>
               <th class="cm sortable" id="smth-method" onclick="setSmSort('method')">Method</th>
               <th class="sortable"    id="smth-path"   onclick="setSmSort('path')">Path</th>
-              <th class="cs sortable" id="smth-status" onclick="setSmSort('status')">St</th>
+              <th class="cs sortable" id="smth-status" onclick="setSmSort('status')">Status</th>
               <th class="cz sortable" id="smth-ms"     onclick="setSmSort('ms')">ms</th>
             </tr></thead>
             <tbody id="sm-tbody"></tbody>
@@ -330,7 +301,7 @@
         </div>
         <div style="height:40%;min-height:100px;display:flex;flex-direction:column;overflow:hidden;">
           <div class="detail-body" id="sm-detail-body">
-            <div class="empty">Select a request from the table above</div>
+            <div class="blank">Select a request to see it here</div>
           </div>
         </div>
       </div>
@@ -1982,134 +1953,81 @@
   </div>
 
   <!-- ══ REPEATER PANEL ══ -->
-  <div class="tpanel" id="panel-repeater" style="flex-direction:column;overflow:hidden">
+  <div class="tpanel stack" id="panel-repeater">
     <!-- tab strip -->
-    <div style="display:flex;align-items:center;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;overflow-x:auto;padding:0 8px;gap:2px" id="rep-tab-strip">
+    <div id="rep-tab-strip">
       <!-- tabs injected by JS -->
-      <button class="tbtn" style="margin-left:auto;flex-shrink:0;font-size:var(--fs-sm);padding:4px 10px" onclick="repNewTab()" title="New empty tab">+ New</button>
+      <button class="tbtn" onclick="repNewTab()" title="New empty tab">+ New</button>
     </div>
     <!-- tab content area — each tab's pane is shown/hidden -->
-    <div style="display:flex;flex-direction:column;flex:1;overflow:hidden" id="rep-tab-content"></div>
+    <div class="stack" id="rep-tab-content"></div>
   </div>
 
   <!-- ══ INTRUDER PANEL ══ -->
-  <div class="tpanel" id="panel-intruder" style="flex-direction:column;overflow:hidden">
-    <!-- toolbar -->
-    <div style="display:flex;align-items:center;gap:8px;padding:6px 14px;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;flex-wrap:wrap">
-      <select id="itr-method" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);width:90px">
+  <div class="tpanel stack" id="panel-intruder">
+    <div class="toolbar">
+      <select id="itr-method" aria-label="Method">
         <option>GET</option><option selected>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option><option>OPTIONS</option><option>HEAD</option>
       </select>
-      <input id="itr-url" placeholder="https://example.com/api/endpoint" style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
-      <button class="tbtn" onclick="itrLoadFromRepeater()" title="Copy request from Repeater tab">Load from Repeater</button>
+      <input id="itr-url" class="grow" aria-label="URL" placeholder="https://example.com/api/endpoint">
+      <button class="tbtn" onclick="itrLoadFromRepeater()" title="Copy the request from the open Repeater tab">Load from Repeater</button>
       <button class="tbtn" onclick="itrClear()">Clear</button>
+      <button class="tbtn" id="itr-stop-btn" onclick="itrStopAttack()" disabled>Stop</button>
+      <button class="tbtn pri" id="itr-start-btn" onclick="itrStartAttack()">Start attack</button>
     </div>
-
-    <!-- main split: editor left + config right -->
-    <div style="display:flex;flex:1;overflow:hidden;min-height:0">
-
-      <!-- LEFT: request editor -->
-      <div style="flex:1.2;display:flex;flex-direction:column;border-right:3px solid var(--bdr);overflow:hidden;min-width:0">
-        <!-- headers -->
-        <div style="padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0">Headers (one per line):</div>
-        <textarea id="itr-headers" spellcheck="false"
-          style="flex:0 0 100px;resize:none;background:var(--bg);border:none;border-bottom:1px solid var(--bdr);color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none"
+    <div class="itr-split">
+      <div class="itr-req">
+        <label class="ed-lbl" for="itr-headers">Headers, one per line</label>
+        <textarea id="itr-headers" class="editor" spellcheck="false"
           placeholder="Content-Type: application/json&#10;Authorization: Bearer token"></textarea>
-        <!-- body -->
-        <div style="padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;display:flex;align-items:center;gap:8px">
-          <span>Body — use <code style="color:var(--orange)">§value§</code> to mark injection point:</span>
-          <button class="tbtn" style="font-size:var(--fs-xs);padding:2px 8px" onclick="itrMarkSelection()" title="Wrap selected text with §...§ injection markers">§ Mark selection §</button>
-        </div>
-        <textarea id="itr-body" spellcheck="false"
-          style="flex:1;resize:none;background:var(--bg);border:none;color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none"
+        <div class="ed-lbl"><label for="itr-body">Body, with <code>§value§</code> around the part to replace</label>
+          <button class="tbtn" onclick="itrMarkSelection()" title="Put § markers around the selected text">Mark selection</button></div>
+        <textarea id="itr-body" class="editor grow" spellcheck="false"
           placeholder='{"query":"...", "variables":{"id":"§1§"}}'></textarea>
       </div>
-
-      <!-- RIGHT: attack config -->
-      <div style="flex:0 0 300px;display:flex;flex-direction:column;overflow-y:auto;padding:12px 14px;gap:12px;background:var(--bg2)">
-
-        <!-- attack types -->
-        <div>
-          <div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">Attack Types</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:var(--fs-sm)">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="sqli" checked style="accent-color:var(--acc)"> sqli</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="xss" checked style="accent-color:var(--acc)"> xss</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="ssrf" style="accent-color:var(--acc)"> ssrf</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="lfi" style="accent-color:var(--acc)"> lfi</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="ssti" style="accent-color:var(--acc)"> ssti</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="cmdi" style="accent-color:var(--acc)"> cmdi</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="llm_injection" checked style="accent-color:var(--acc)"> llm_injection</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="xxe" style="accent-color:var(--acc)"> xxe</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="nosql" style="accent-color:var(--acc)"> nosql</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="itr-type-cb" value="prototype_pollution" style="accent-color:var(--acc)"> prototype_pollution</label>
-          </div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--bdr);margin:0">
-
-        <!-- payload source -->
-        <div>
-          <div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">Payload Source</div>
-          <div style="display:flex;flex-direction:column;gap:5px;font-size:var(--fs-sm)">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-payload-src" value="yaml" checked style="accent-color:var(--acc)"> YAML seeds (from payload library)</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-payload-src" value="custom" style="accent-color:var(--acc)"> Custom wordlist</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-payload-src" value="llm" style="accent-color:var(--acc)"> LLM-generated (AI creates payloads)</label>
-          </div>
-          <textarea id="itr-custom-payloads" rows="4" spellcheck="false"
-            style="margin-top:6px;width:100%;box-sizing:border-box;display:none;resize:vertical;
-                   background:var(--bg);border:1px solid var(--bdr);color:var(--txt);
-                   font-family:monospace;font-size:var(--fs-sm);padding:6px 8px;border-radius:3px;outline:none"
-            placeholder="One payload per line..."></textarea>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--bdr);margin:0">
-
-        <!-- AI mode -->
-        <div>
-          <div style="font-size:var(--fs-xs);font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">AI Mode</div>
-          <div style="display:flex;flex-direction:column;gap:5px;font-size:var(--fs-sm)">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-ai-mode" value="full" checked style="accent-color:var(--acc)"> Full AI (planner + validator)</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-ai-mode" value="fuzzing" style="accent-color:var(--acc)"> Fuzzing (deterministic only, no LLM)</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="radio" name="itr-ai-mode" value="off" style="accent-color:var(--acc)"> Off (raw payloads, no agents)</label>
-          </div>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--bdr);margin:0">
-
-        <!-- controls -->
-        <div style="display:flex;flex-direction:column;gap:8px">
-          <div style="display:flex;gap:6px">
-            <button class="tbtn pri" id="itr-start-btn" onclick="itrStartAttack()" style="flex:1">&#9654; Start Attack</button>
-            <button class="tbtn" id="itr-stop-btn" onclick="itrStopAttack()" disabled style="flex:1">&#9632; Stop</button>
-          </div>
-          <div id="itr-status" style="font-size:var(--fs-xs);color:var(--txt2)">status: idle</div>
-          <div id="itr-progress-bar" style="height:3px;background:var(--bdr);border-radius:2px;display:none">
-            <div id="itr-progress-fill" style="height:100%;background:var(--acc);border-radius:2px;width:0%;transition:width .3s"></div>
-          </div>
-        </div>
-
+      <div class="itr-opts">
+        <fieldset><legend>Payloads</legend>
+          <label class="check"><input type="radio" name="itr-payload-src" value="yaml" checked> Built-in lists</label>
+          <label class="check"><input type="radio" name="itr-payload-src" value="custom"> My own list</label>
+          <label class="check"><input type="radio" name="itr-payload-src" value="llm"> Written by AI</label>
+          <textarea id="itr-custom-payloads" rows="4" spellcheck="false" aria-label="My payloads" style="display:none" placeholder="One payload per line"></textarea>
+        </fieldset>
+        <fieldset><legend>Attack types</legend><div class="itr-types">
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="sqli" checked> sqli</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="xss" checked> xss</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="ssrf"> ssrf</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="lfi"> lfi</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="ssti"> ssti</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="cmdi"> cmdi</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="llm_injection" checked> llm_injection</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="xxe"> xxe</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="nosql"> nosql</label>
+          <label class="check"><input type="checkbox" class="itr-type-cb" value="prototype_pollution"> prototype_pollution</label>
+        </div></fieldset>
+        <fieldset><legend>Checking the answers</legend>
+          <label class="check"><input type="radio" name="itr-ai-mode" value="full" checked> With AI (planner and validator)</label>
+          <label class="check"><input type="radio" name="itr-ai-mode" value="fuzzing"> Without AI (fixed checks only)</label>
+          <label class="check"><input type="radio" name="itr-ai-mode" value="off"> None (only send the payloads)</label>
+        </fieldset>
       </div>
     </div>
-
-    <!-- results table -->
-    <div style="flex:0 0 260px;display:flex;flex-direction:column;border-top:3px solid var(--bdr);overflow:hidden">
-      <div style="padding:4px 10px;font-size:var(--fs-xs);font-weight:600;color:var(--txt2);text-transform:uppercase;letter-spacing:.4px;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0">
-        Results <span id="itr-result-count" style="color:var(--txt);margin-left:4px">0</span>
-      </div>
-      <div style="flex:1;overflow:auto">
-        <table id="itr-results-table" style="width:100%;border-collapse:collapse;font-size:var(--fs-sm);font-family:monospace">
-          <thead>
-            <tr style="background:var(--bg2);position:sticky;top:0;z-index:1">
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:40px;position:relative">#<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:220px;position:relative">Payload<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:60px;position:relative">Status<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:60px;position:relative">ms<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:70px;position:relative">Length<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr);width:40px;position:relative">Hit<div class="col-resizer"></div></th>
-              <th style="padding:4px 8px;text-align:left;font-weight:600;color:var(--txt2);border-bottom:1px solid var(--bdr)">Finding</th>
-            </tr>
-          </thead>
+    <div class="itr-results">
+      <div class="toolbar"><b>Results</b> <span id="itr-result-count" class="bar-note">0</span>
+        <span id="itr-status" class="bar-note" role="status">status: idle</span>
+        <div id="itr-progress-bar" style="display:none"><div id="itr-progress-fill"></div></div></div>
+      <div class="itr-scroll">
+        <table id="itr-results-table">
+          <thead><tr>
+            <th style="width:46px">#<div class="col-resizer"></div></th>
+            <th>Payload<div class="col-resizer"></div></th>
+            <th style="width:68px">Status<div class="col-resizer"></div></th>
+            <th style="width:60px">ms<div class="col-resizer"></div></th>
+            <th style="width:74px">Length<div class="col-resizer"></div></th>
+            <th style="width:30%">Result<div class="col-resizer"></div></th>
+            <th style="width:96px"></th>
+          </tr></thead>
           <tbody id="itr-results-tbody">
-            <tr><td colspan="7" style="padding:12px 10px;color:var(--txt2);font-family:inherit">No results yet — configure and start an attack above.</td></tr>
+            <tr><td colspan="7" class="none">No results yet. Set up the request and start the attack.</td></tr>
           </tbody>
         </table>
       </div>

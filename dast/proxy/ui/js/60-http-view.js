@@ -262,40 +262,6 @@ function _setPaneView(pane, mode) {
   renderSmDetail();
 }
 
-// Shared raw-HTTP response renderer: Pretty collapses a JSON body into a tree (headers kept
-// above the blank line), Raw shows the original message text. Extracted from the Repeater so
-// its Pretty/Raw response rendering lives in ONE place rather than being duplicated.
-function _renderRawHttpResp(el, rawText, mode) {
-  if (!el) return;
-  rawText = rawText || '';
-  if (mode === 'pretty') {
-    // extract body after the blank line
-    const sep = rawText.indexOf('\n\n');
-    const bodyStr = sep >= 0 ? rawText.slice(sep + 2) : rawText;
-    if (_isJsonBody(bodyStr)) {
-      const headers = sep >= 0 ? esc(rawText.slice(0, sep)) : '';
-      el.innerHTML = `${headers}\n\n${_fmtJsonTree(bodyStr)}`;
-      return;
-    }
-  }
-  el.textContent = rawText;
-}
-
-// _setRepView — Pretty/Raw toggle for the Repeater response panel. Delegates the actual
-// rendering to the shared _renderRawHttpResp so the Repeater is a caller, not a fork.
-function _setRepView(tabId, mode) {
-  const respEl = document.getElementById(`rep-response-${tabId}`);
-  const tab = _repTabs.find(t => t.id === tabId);
-  if (!respEl || !tab) return;
-  tab._viewMode = mode;
-  // raw text is stored in tab._rawText, set when response arrives
-  _renderRawHttpResp(respEl, tab._rawText || '', mode);
-  ['raw','pretty'].forEach(m => {
-    const btn = document.getElementById(`rep-resp-btn-${m}-${tabId}`);
-    if (btn) btn.classList.toggle('on', m === mode);
-  });
-}
-
 // One line per header occurrence: repeated headers (Set-Cookie) arrive as lists.
 function _rawHeaderLines(headers) {
   const lines = [];

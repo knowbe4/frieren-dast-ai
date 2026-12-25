@@ -1,5 +1,6 @@
 // ── Repeater tabs ───────────────────────────────────────────────────────────
-// Each tab: { id, label, method, url, headers, body, response, status }
+// Each tab: { id, label, method, url, headers, body, result, comparing }
+// result and the history entries are what was sent and what came back.
 const _repTabs = [];
 let _repActiveId = null;
 let _repTabSeq = 0;
@@ -15,8 +16,8 @@ function repNewTab(data) {
     url:      data?.url      || '',
     headers:  data?.headers  || '',
     body:     data?.body     || '',
-    response: '',
-    status:   '',
+    result:   null,
+    comparing: false,
     followRedirects: false,
     // Per-tab request/response history (browser-style back/forward). Each entry
     // snapshots the request AND its response so navigating restores both.
@@ -55,108 +56,72 @@ function _repRenderStrip() {
 function _repBuildPane(tab) {
   const pane = document.createElement('div');
   pane.id = _repTabPaneId(tab.id);
-  pane.style.cssText = 'display:none;flex-direction:column;flex:1;overflow:hidden';
-
-  // URL toolbar
-  const toolbar = document.createElement('div');
-  toolbar.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 14px;background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
-  toolbar.innerHTML = `
-    <button id="rep-back-${tab.id}" class="tbtn" onclick="_repHistNav(${tab.id},-1)" title="Previous request (back)" disabled style="padding:3px 8px">‹</button>
-    <button id="rep-fwd-${tab.id}" class="tbtn" onclick="_repHistNav(${tab.id},1)" title="Next request (forward)" disabled style="padding:3px 8px">›</button>
-    <select id="rep-method-${tab.id}" style="background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:3px 6px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm);width:90px">
-      ${['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD'].map(m =>
-        `<option${m===tab.method?' selected':''}>${m}</option>`).join('')}
-    </select>
-    <input id="rep-url-${tab.id}" value="${esc(tab.url)}" placeholder="https://example.com/path"
-      style="flex:1;background:var(--bg);border:1px solid var(--bdr);color:var(--txt);padding:4px 8px;border-radius:3px;font-family:inherit;font-size:var(--fs-sm)">
-    <label style="font-size:var(--fs-xs);color:var(--txt2);display:flex;align-items:center;gap:3px;white-space:nowrap;cursor:pointer" title="Follow 3xx redirects automatically">
-      <input type="checkbox" id="rep-follow-${tab.id}"${tab.followRedirects?' checked':''} style="margin:0"> follow redirects
-    </label>
-    <button class="tbtn pri" onclick="_repSendTab(${tab.id})">Send</button>
-    <button class="tbtn" onclick="_repClearTab(${tab.id})">Clear</button>
-    <span id="rep-status-${tab.id}" style="font-size:var(--fs-xs);color:var(--txt2);min-width:90px"></span>`;
-  pane.appendChild(toolbar);
-
-  // Left (request) | drag handle | Right (response)
-  const split = document.createElement('div');
-  split.style.cssText = 'display:flex;flex:1;overflow:hidden';
-
-  // Left pane — headers (top) + drag handle + body (bottom)
-  const left = document.createElement('div');
-  left.id = `rep-left-${tab.id}`;
-  left.style.cssText = 'flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:120px';
-
-  const hdrLabel = document.createElement('div');
-  hdrLabel.style.cssText = 'padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
-  hdrLabel.textContent = 'Headers (one per line):';
-
-  const hdrArea = document.createElement('textarea');
-  hdrArea.id = `rep-headers-${tab.id}`;
-  hdrArea.spellcheck = false;
-  hdrArea.placeholder = 'Content-Type: application/json\nAuthorization: Bearer token';
-  hdrArea.value = tab.headers;
-  hdrArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;border-bottom:1px solid var(--bdr);color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none;min-height:40px';
-
-  // Horizontal drag handle between headers and body
-  const hDrag = document.createElement('div');
-  hDrag.className = 'rep-hdrag';
-  hDrag.title = 'Drag to resize';
-
-  const bodyLabel = document.createElement('div');
-  bodyLabel.style.cssText = 'padding:4px 14px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0';
-  bodyLabel.textContent = 'Body:';
-
-  const bodyArea = document.createElement('textarea');
-  bodyArea.id = `rep-body-${tab.id}`;
-  bodyArea.spellcheck = false;
-  bodyArea.placeholder = '{"query": "...", "variables": {}}';
-  bodyArea.value = tab.body;
-  bodyArea.style.cssText = 'flex:1;resize:none;background:var(--bg);border:none;color:var(--txt);font-family:monospace;font-size:var(--fs-sm);padding:8px 14px;outline:none;min-height:40px';
-
-  left.appendChild(hdrLabel);
-  left.appendChild(hdrArea);
-  left.appendChild(hDrag);
-  left.appendChild(bodyLabel);
-  left.appendChild(bodyArea);
-
-  // Vertical drag handle between left and right
-  const vDrag = document.createElement('div');
-  vDrag.className = 'rep-vdrag';
-  vDrag.title = 'Drag to resize';
-
-  // Right pane — response
-  const right = document.createElement('div');
-  right.id = `rep-right-${tab.id}`;
-  right.style.cssText = 'flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:120px';
-
-  const respLabel = document.createElement('div');
-  respLabel.style.cssText = 'padding:3px 10px;font-size:var(--fs-xs);color:var(--txt2);background:var(--bg2);border-bottom:1px solid var(--bdr);flex-shrink:0;display:flex;align-items:center';
-  respLabel.innerHTML = `Response <div class="pane-view-toggle" id="rep-resp-toggle-${tab.id}" style="display:none">` +
-    `<button id="rep-resp-btn-raw-${tab.id}" class="on" onclick="_setRepView(${tab.id},'raw')">Raw</button>` +
-    `<button id="rep-resp-btn-pretty-${tab.id}" onclick="_setRepView(${tab.id},'pretty')">Pretty</button>` +
-    `</div>`;
-
-  const respPre = document.createElement('pre');
-  respPre.id = `rep-response-${tab.id}`;
-  respPre.style.cssText = 'flex:1;margin:0;padding:8px 14px;overflow:auto;font-size:var(--fs-sm);color:var(--txt);white-space:pre-wrap;word-break:break-all';
-  respPre.innerHTML = tab.response
-    ? esc(tab.response)
-    : '<span style="color:var(--txt2)">Send a request to see the response here.</span>';
-
-  right.appendChild(respLabel);
-  right.appendChild(respPre);
-
-  split.appendChild(left);
-  split.appendChild(vDrag);
-  split.appendChild(right);
-  pane.appendChild(split);
-
-  // Wire up horizontal drag (headers ↕ body)
-  _repWireHDrag(hDrag, hdrArea, bodyArea);
-  // Wire up vertical drag (request ↔ response)
-  _repWireVDrag(vDrag, left, right);
-
+  pane.className = 'stack';
+  pane.style.display = 'none';
+  const id = tab.id;
+  pane.innerHTML = `<div class="toolbar">
+      <button id="rep-back-${id}" class="tbtn" onclick="_repHistNav(${id},-1)" title="Previous request" aria-label="Previous request" disabled>‹</button>
+      <button id="rep-fwd-${id}" class="tbtn" onclick="_repHistNav(${id},1)" title="Next request" aria-label="Next request" disabled>›</button>
+      <select id="rep-method-${id}" aria-label="Method">${[...new Set(['GET','POST','PUT','PATCH','DELETE','OPTIONS','HEAD', tab.method])].map(m =>
+        `<option${m === tab.method ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select>
+      <input id="rep-url-${id}" class="grow" aria-label="URL" value="${esc(tab.url)}" placeholder="https://example.com/path">
+      <label class="check" title="Follow 3xx redirects"><input type="checkbox" id="rep-follow-${id}"${tab.followRedirects ? ' checked' : ''}> Follow redirects</label>
+      <button class="tbtn" onclick="_repClearTab(${id})">Clear</button>
+      <button class="tbtn pri" onclick="_repSendTab(${id})">Send</button>
+    </div>
+    <div class="rep-split">
+      <div class="rep-side" id="rep-left-${id}">
+        <label class="ed-lbl" for="rep-headers-${id}">Headers, one per line</label>
+        <textarea id="rep-headers-${id}" class="editor grow" spellcheck="false" placeholder="Content-Type: application/json&#10;Authorization: Bearer token"></textarea>
+        <div class="rep-hdrag" title="Drag to resize"></div>
+        <label class="ed-lbl" for="rep-body-${id}">Body</label>
+        <textarea id="rep-body-${id}" class="editor grow" spellcheck="false" placeholder='{"query": "...", "variables": {}}'></textarea>
+      </div>
+      <div class="rep-vdrag" title="Drag to resize"></div>
+      <div class="rep-side" id="rep-right-${id}">
+        <div class="ed-lbl"><span>Response</span> <span id="rep-status-${id}" class="bar-note" role="status"></span>
+          <button class="tbtn" id="rep-compare-${id}" onclick="_repToggleCompare(${id})" aria-pressed="false" title="Compare this request and its response with the one sent before it" disabled>Compare with previous</button></div>
+        <div class="rc-host"><div id="rep-response-${id}"></div></div>
+      </div>
+    </div>`;
+  const headers = pane.querySelector(`#rep-headers-${id}`), body = pane.querySelector(`#rep-body-${id}`);
+  headers.value = tab.headers;
+  body.value = tab.body;
+  _repWireHDrag(pane.querySelector('.rep-hdrag'), headers, body);
+  _repWireVDrag(pane.querySelector('.rep-vdrag'), pane.querySelector(`#rep-left-${id}`), pane.querySelector(`#rep-right-${id}`));
   return pane;
+}
+
+// Draws the response of the open request or, while comparing, that request and
+// the one sent before it.
+function _repShowResult(tab) {
+  const box = document.getElementById(`rep-response-${tab.id}`);
+  const status = document.getElementById(`rep-status-${tab.id}`);
+  if (!box) return;
+  const at = tab.histIdx, result = tab.result;
+  if (at < 1) tab.comparing = false;
+  const button = document.getElementById(`rep-compare-${tab.id}`);
+  button.disabled = at < 1;
+  button.setAttribute('aria-pressed', String(tab.comparing));
+  button.textContent = tab.comparing ? 'Show only the response' : 'Compare with previous';
+  if (!result) {
+    box.className = 'blank';
+    box.textContent = 'Send the request to see the response here';
+    status.textContent = '';
+    return;
+  }
+  status.textContent = result.summary + (tab.history.length > 1 ? ` · ${at + 1} of ${tab.history.length}` : '');
+  const side = (snap, label) => ({ label, source: snap.summary, entryId: null, d: snap.d, text: '', cut: { req: false, resp: false } });
+  if (tab.comparing) rcShow(box.id, [side(tab.history[at - 1], 'Previous'), side(result, 'This one')], { actions: false });
+  else rcShow(box.id, [side(result, 'Response')], { part: 'resp', actions: false, note: result.note });
+}
+
+function _repToggleCompare(id) {
+  const tab = _repTabs.find(t => t.id === id);
+  if (!tab) return;
+  tab.comparing = !tab.comparing;
+  if (tab.comparing) _rcMode = 'diff';
+  _repShowResult(tab);
 }
 
 function _repWireHDrag(handle, topEl, botEl) {
@@ -226,6 +191,7 @@ function _repActivate(id) {
   });
   // Sync back/forward enabled state for the now-visible pane.
   _repUpdateHistButtons(id);
+  _repShowResult(_repTabs.find(t => t.id === id));
 }
 
 function _repCloseTab(id) {
@@ -253,7 +219,7 @@ async function _repSendTab(id) {
   const followRedirects = !!document.getElementById(`rep-follow-${id}`)?.checked;
   const respEl  = document.getElementById(`rep-response-${id}`);
   const stEl    = document.getElementById(`rep-status-${id}`);
-  if (!url) { if (stEl) stEl.textContent = 'Enter a URL'; return; }
+  if (!url) { stEl.textContent = 'Enter a URL first'; document.getElementById(`rep-url-${id}`).focus(); return; }
   tab.followRedirects = followRedirects;
 
   const headers = Object.create(null);  // header names are free text: "__proto__" must be an ordinary key
@@ -270,8 +236,9 @@ async function _repSendTab(id) {
     _repRenderStrip();
   } catch(_) {}
 
-  if (stEl) { stEl.textContent = 'Sending…'; stEl.style.color = 'var(--txt2)'; }
-  if (respEl) respEl.innerHTML = '<span style="color:var(--txt2)">Waiting…</span>';
+  stEl.textContent = 'Sending…';
+  respEl.className = 'blank';
+  respEl.textContent = 'Waiting for the response…';
 
   try {
     const r = await fetch('/api/repeater/send', {
@@ -280,44 +247,20 @@ async function _repSendTab(id) {
       body: JSON.stringify({ method, url, headers, body: body || null, follow_redirects: followRedirects }),
     });
     const data = await r.json();
-    if (stEl) {
-      const hops = (data.redirect_chain || []).length;
-      stEl.textContent = `HTTP ${data.status}  ${data.elapsed_ms}ms` + (hops ? `  (${hops} redirect${hops>1?'s':''})` : '');
-      stEl.style.color = data.status < 400 ? 'var(--green)' : 'var(--red)';
-    }
-    const respHeaders = Object.entries(data.headers || {}).map(([k,v]) => `${k}: ${v}`).join('\n');
-    // When redirects were followed, show the hop chain so the operator can see
-    // where the request ended up (final_url differs from the requested url).
-    let chainNote = '';
-    if ((data.redirect_chain || []).length) {
-      chainNote = '// Redirect chain:\n'
-        + data.redirect_chain.map(u => `//   → ${u}`).join('\n')
-        + `\n//   → ${data.final_url} (final)\n\n`;
-    }
-    const respText = `HTTP/1.1 ${data.status}\n${respHeaders}\n\n${chainNote}${data.body || ''}`;
-    tab._rawText  = respText;
-    tab._viewMode = 'raw';
-    if (respEl) respEl.textContent = respText;
-    tab.response = respText;
-    tab.status   = `HTTP ${data.status}`;
-    // Show Raw/Pretty toggle only when body is JSON
-    const toggleEl = document.getElementById(`rep-resp-toggle-${id}`);
-    if (toggleEl) {
-      toggleEl.style.display = _isJsonBody(data.body || '') ? '' : 'none';
-      // Reset to Raw
-      ['raw','pretty'].forEach(m => {
-        const btn = document.getElementById(`rep-resp-btn-${m}-${id}`);
-        if (btn) btn.classList.toggle('on', m === 'raw');
-      });
-    }
-    // Snapshot this request+response into the tab's history for back/forward nav.
+    if (!r.ok || !data.status) throw new Error(data.error || `The dashboard answered ${r.status}`);
+    const hops = data.redirect_chain || [];
     _repHistPush(tab, {
       method, url, headers: hdrsRaw, body, followRedirects,
-      response: respText, status: tab.status,
+      summary: `HTTP ${data.status} · ${data.elapsed_ms} ms`,
+      note: hops.length ? `Redirected: ${[...hops, data.final_url].join(' → ')}` : '',
+      d: { method, url, request_headers: headers, request_body: body,
+           status: data.status, response_headers: data.headers || {}, response_body: data.body || '' },
     });
-  } catch(e) {
-    if (stEl) { stEl.textContent = 'Error'; stEl.style.color = 'var(--red)'; }
-    if (respEl) respEl.textContent = String(e);
+    _repShowResult(tab);
+  } catch (e) {
+    stEl.textContent = '';
+    respEl.className = 'blank';
+    respEl.innerHTML = `<b>No response</b><p>${esc(e.message || e)}</p>`;
   }
 }
 
@@ -333,6 +276,7 @@ function _repHistPush(tab, snapshot) {
   tab.history.push(snapshot);
   if (tab.history.length > _REP_HIST_MAX) tab.history.shift();
   tab.histIdx = tab.history.length - 1;
+  tab.result = snapshot;
   _repUpdateHistButtons(tab.id);
 }
 
@@ -350,24 +294,17 @@ function _repHistNav(id, dir) {
   const hdrEl    = document.getElementById(`rep-headers-${id}`);
   const bodyEl   = document.getElementById(`rep-body-${id}`);
   const followEl = document.getElementById(`rep-follow-${id}`);
-  const respEl   = document.getElementById(`rep-response-${id}`);
-  const stEl     = document.getElementById(`rep-status-${id}`);
   if (methodEl) methodEl.value = snap.method;
   if (urlEl)    urlEl.value    = snap.url;
   if (hdrEl)    hdrEl.value    = snap.headers;
   if (bodyEl)   bodyEl.value   = snap.body;
   if (followEl) followEl.checked = !!snap.followRedirects;
-  if (respEl)   respEl.textContent = snap.response || '';
-  if (stEl) {
-    stEl.textContent = snap.status ? snap.status + `  (history ${nextIdx+1}/${tab.history.length})` : '';
-    stEl.style.color = 'var(--txt2)';
-  }
   // Keep tab state in sync so switching tabs doesn't lose the restored view.
   tab.method = snap.method; tab.url = snap.url; tab.headers = snap.headers;
   tab.body = snap.body; tab.followRedirects = !!snap.followRedirects;
-  tab.response = snap.response || ''; tab.status = snap.status || '';
-  tab._rawText = snap.response || '';
+  tab.result = snap;
   _repUpdateHistButtons(id);
+  _repShowResult(tab);
 }
 
 function _repUpdateHistButtons(id) {
@@ -382,20 +319,11 @@ function _repUpdateHistButtons(id) {
 function _repClearTab(id) {
   const tab = _repTabs.find(t => t.id === id);
   if (!tab) return;
-  const u = document.getElementById(`rep-url-${id}`);
-  const h = document.getElementById(`rep-headers-${id}`);
-  const b = document.getElementById(`rep-body-${id}`);
-  const r = document.getElementById(`rep-response-${id}`);
-  const s = document.getElementById(`rep-status-${id}`);
-  if (u) u.value = '';
-  if (h) h.value = '';
-  if (b) b.value = '';
-  if (r) r.innerHTML = '<span style="color:var(--txt2)">Send a request to see the response here.</span>';
-  if (s) { s.textContent = ''; s.style.color = ''; }
-  tab.response = ''; tab.status = '';
+  for (const field of ['url', 'headers', 'body']) document.getElementById(`rep-${field}-${id}`).value = '';
+  tab.result = null;
+  tab.comparing = false;
+  _repShowResult(tab);
 }
-
-// Legacy shims so existing callers (itrLoadFromRepeater etc.) still work
 
 // ── Send to AI ──────────────────────────────────────────────────────────────
 let _sendToAiId = null;
@@ -495,6 +423,8 @@ function repLoadRaw(rawHttp) {
 let _itrJobId = null;
 let _itrPollTimer = null;
 let _itrResultCount = 0;
+let _itrSent = null;      // the request of the running attack, markers included
+let _itrResults = [];
 
 // Show/hide the custom-payloads textarea based on payload source selection
 document.querySelectorAll('input[name="itr-payload-src"]').forEach(el => {
@@ -552,7 +482,7 @@ function _itrResetResults() {
   _itrResultCount = 0;
   document.getElementById('itr-result-count').textContent = '0';
   document.getElementById('itr-results-tbody').innerHTML =
-    '<tr><td colspan="7" style="padding:12px 10px;color:var(--txt2);font-family:inherit">No results yet — configure and start an attack above.</td></tr>';
+    '<tr><td colspan="7" class="none">No results yet. Set up the request and start the attack.</td></tr>';
 }
 
 async function itrStartAttack() {
@@ -571,6 +501,7 @@ async function itrStartAttack() {
 
   // Reset UI
   _itrResetResults();
+  _itrSent = { method, url, headers: headersRaw, body };
   document.getElementById('itr-status').textContent = 'status: starting...';
   document.getElementById('itr-start-btn').disabled = true;
   document.getElementById('itr-stop-btn').disabled  = false;
@@ -643,30 +574,27 @@ async function itrStopAttack() {
 function _itrRenderResults(results) {
   if (!results || results.length === 0) return;
   _itrResultCount = results.length;
+  _itrResults = results;
   document.getElementById('itr-result-count').textContent = String(results.length);
-  const tbody = document.getElementById('itr-results-tbody');
-  tbody.innerHTML = '';
-  for (const r of results) {
-    const tr = document.createElement('tr');
-    const rowColor = r.finding ? 'background:var(--bad-bg)' :
-                     r.hit     ? 'background:var(--warn-bg)' : '';
-    if (rowColor) tr.style.cssText = rowColor;
-    // Payloads are attack strings by design (built-in, custom or LLM lists):
-    // esc() covers the quotes too, so "  onmouseover=..." cannot leave title="".
-    const payload = esc(String(r.payload ?? '').slice(0, 80));
-    const finding = r.finding_title
-      ? `<span style="color:var(--red);font-weight:600">${esc(r.finding_title)}</span>` : '';
-    const hitBadge = r.hit ? '<span style="color:var(--orange);font-weight:600">YES</span>' : '';
-    tr.innerHTML = `
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.n)}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr);max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis" title="${payload}">${payload}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.status_code ?? '')}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.duration_ms ?? '')}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${esc(r.length_bytes ?? '')}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${hitBadge}</td>
-      <td style="padding:3px 8px;border-bottom:1px solid var(--bdr)">${finding}</td>
-    `;
-    tbody.appendChild(tr);
-  }
+  // Payloads are attack strings by design (built-in, custom or AI lists):
+  // esc() covers the quotes too, so "  onmouseover=..." cannot leave title="".
+  document.getElementById('itr-results-tbody').innerHTML = results.map((r, i) => {
+    const payload = esc(String(r.payload ?? '').slice(0, 400));
+    const result = r.finding_title ? `<span class="tag bad">${esc(r.finding_title)}</span>`
+      : r.hit ? '<span class="tag warn" title="Server error, error text or a slow answer">Unusual answer</span>' : '';
+    return `<tr data-itr-row="${i}"><td>${esc(r.n)}</td><td class="mono" title="${payload}">${payload}</td>
+      <td class="${_entryStatusClass(r.status_code)}">${esc(r.status_code || 'none')}</td><td>${esc(r.duration_ms ?? '')}</td><td>${esc(r.length_bytes ?? '')}</td>
+      <td>${result}</td><td><button class="link" onclick="itrResultToRepeater(${i})" title="Open this request, with the payload in it, in a new Repeater tab">Repeater</button></td></tr>`;
+  }).join('');
 }
 
+// Opens the attack's request with one payload in it. The Intruder keeps only the
+// status, time and size of each answer, so the Repeater is where to read one.
+function itrResultToRepeater(index) {
+  const row = _itrResults[index];
+  if (!row || !_itrSent) return;
+  const payload = String(row.payload ?? ''), marker = /§[^§]*§/;
+  const body = marker.test(_itrSent.body) ? _itrSent.body.replace(marker, () => payload) : _itrSent.body || payload;
+  repNewTab({ ..._itrSent, body, label: `Payload ${row.n}` });
+  navigate('test', 'repeater');
+}

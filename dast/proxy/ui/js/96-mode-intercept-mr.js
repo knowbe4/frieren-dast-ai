@@ -68,6 +68,7 @@ async function interceptLoadStatus() {
     _interceptEnabled     = d.enabled;
     _interceptRespEnabled = d.intercept_response || false;
     _interceptUpdateBtn();
+    if (!_interceptQueue.length) _interceptRenderQueue();
     if (d.queue_size > 0) {
       const qr = await fetch('/api/intercept/queue');
       _interceptQueue = await qr.json();
@@ -87,6 +88,7 @@ async function interceptToggle() {
   const d = await r.json();
   _interceptEnabled = d.enabled;
   _interceptUpdateBtn();
+  if (!_interceptQueue.length) _interceptRenderQueue();
   showToast(_interceptEnabled ? 'Intercept ON — requests will pause for review' : 'Intercept OFF — pending requests forwarded');
   if (_interceptEnabled) switchProxySub('intercept');
 }
@@ -105,7 +107,8 @@ function _interceptUpdateBtn() {
   const btn = document.getElementById('intercept-toggle-btn');
   if (btn) {
     btn.classList.toggle('on', _interceptEnabled);
-    btn.textContent = _interceptEnabled ? 'Intercept ON' : 'Intercept';
+    btn.setAttribute('aria-pressed', String(!!_interceptEnabled));
+    btn.textContent = _interceptEnabled ? 'Intercept is on' : 'Intercept is off';
   }
   const chk = document.getElementById('intercept-resp-chk');
   if (chk) chk.checked = _interceptRespEnabled;
@@ -132,16 +135,16 @@ function _interceptRenderQueue() {
   if (!list) return;
   if (count) count.textContent = `${_interceptQueue.length} pending`;
   if (!_interceptQueue.length) {
-    list.innerHTML = `<div style="padding:20px;color:var(--txt2);font-size:var(--fs-sm);text-align:center">${
-      _interceptEnabled ? 'No requests intercepted yet.' : 'Intercept is OFF.'
-    }</div>`;
+    list.innerHTML = _interceptEnabled
+      ? '<div class="blank"><b>Waiting for requests</b><p>The next request that goes through the proxy stops here.</p></div>'
+      : '<div class="blank"><b>Intercept is off</b><p>Turn it on to stop requests here and edit them before they are sent.</p><button class="tbtn pri" onclick="interceptToggle()">Turn on</button></div>';
     _interceptSelId = null;
     _interceptClearEditor();
     return;
   }
   list.innerHTML = _interceptQueue.map(req => {
     const on    = req.id === _interceptSelId ? ' on' : '';
-    const phase = req.phase === 'response' ? '<span style="font-size:var(--fs-xs);color:var(--orange);margin-left:3px">[resp]</span>' : '';
+    const phase = req.phase === 'response' ? '<span class="tag info">Response</span>' : '';
     return `<div class="iq-item${on}" onclick="_interceptSelectReq(${jsArg(req.id)})">
       <span class="cm ${esc(req.method)} iq-method">${esc(req.method)}</span>
       <span class="iq-url" title="${esc(req.url)}">${esc(req.host)}${esc(req.path)}</span>${phase}
@@ -207,71 +210,57 @@ function _interceptPopulateEditor(req) {
   if (diffBtn) {
     diffBtn.disabled = false;
     // Hint when the proxy already changed the request (e.g. match & replace).
-    diffBtn.classList.toggle('on', _interceptDiffMode);
     diffBtn.title = _interceptHasChanges(req)
-      ? 'Toggle diff — this request was modified before you saw it'
-      : 'Toggle original-vs-modified diff';
+      ? 'A match and replace rule already changed this message'
+      : 'Compare what arrived with what will be sent';
   }
 
   textarea.value = _interceptBuildRaw(req, 'cur');
   if (_interceptDiffMode) _interceptRenderDiff(req);
 }
 
-// Toggle between the raw editor and the original-vs-modified diff view. The
-// "original" is the backend snapshot (as first intercepted); the "modified" is
-// the operator's live edits in the textarea.
+// Switch between the editor and the comparison of what arrived (the snapshot
+// the backend kept) with what will be sent (the text in the editor).
 function _interceptToggleDiff() {
   const req = _interceptQueue.find(r => r.id === _interceptSelId);
   if (!req) return;
   _interceptDiffMode = !_interceptDiffMode;
-  const diffBtn = document.getElementById('ie-diff-btn');
-  if (diffBtn) diffBtn.classList.toggle('on', _interceptDiffMode);
-  if (_interceptDiffMode) {
-    _interceptRenderDiff(req);
-  } else {
-    const textarea = document.getElementById('intercept-raw');
-    const diffEl   = document.getElementById('intercept-diff');
-    if (textarea) textarea.style.display = '';
-    if (diffEl)   diffEl.style.display = 'none';
-  }
+  _interceptShowDiff(_interceptDiffMode);
+  if (_interceptDiffMode) _interceptRenderDiff(req);
 }
 
-// Line-by-line diff of the original snapshot vs the current editor content.
+function _interceptShowDiff(on) {
+  const button = document.getElementById('ie-diff-btn');
+  button.textContent = on ? 'Back to editing' : 'Show changes';
+  button.setAttribute('aria-pressed', String(on));
+  document.getElementById('intercept-raw').hidden = on;
+  document.getElementById('intercept-diff-box').hidden = !on;
+}
+
 function _interceptRenderDiff(req) {
-  const textarea = document.getElementById('intercept-raw');
-  const diffEl   = document.getElementById('intercept-diff');
-  if (!diffEl || !textarea) return;
-  const origLines = _interceptBuildRaw(req, 'orig').split(/\r?\n/);
-  const curLines  = (textarea.value || '').split(/\r?\n/);
-  const origSet = new Set(origLines);
-  const curSet  = new Set(curLines);
-  const row = (sign, text, color, bg) =>
-    `<div style="padding:0 14px;white-space:pre-wrap;word-break:break-all;color:${color};background:${bg}">`
-    + `${sign} ${esc(text)}</div>`;
-  const parts = [];
-  // Removed lines (in original, not in current), then added (in current, not original).
-  origLines.forEach(l => { if (!curSet.has(l)) parts.push(row('-', l, 'var(--bad-fg)', 'var(--bad-bg)')); });
-  curLines.forEach(l  => { if (!origSet.has(l)) parts.push(row('+', l, 'var(--ok-fg)', 'var(--ok-bg)')); });
-  if (!parts.length) parts.push(`<div style="padding:8px 14px;color:var(--txt2)">No changes from the originally intercepted request.</div>`);
-  diffEl.innerHTML = parts.join('');
-  textarea.style.display = 'none';
-  diffEl.style.display = 'block';
+  const isResponse = _interceptActiveTab === 'response' && req.resp_status != null;
+  // Both texts go through the parser that Forward uses, so this shows what is sent.
+  const side = (label, source, raw) => {
+    const m = isResponse ? _interceptParseRawResponse(raw) : _interceptParseRaw(raw);
+    const d = isResponse
+      ? { method: req.method, url: req.url, request_headers: req.headers || {}, request_body: req.body || '',
+          status: m.status, response_headers: m.headers, response_body: m.body || '' }
+      : { method: m.method, url: m.url, request_headers: m.headers, request_body: m.body || '',
+          status: '', response_headers: {}, response_body: '' };
+    return { label, source, entryId: null, d, text: '', cut: { req: false, resp: false } };
+  };
+  rcShow('intercept-diff', [
+    side('Original', 'As it arrived', _interceptBuildRaw(req, 'orig')),
+    side('Modified', 'As it will be sent', document.getElementById('intercept-raw').value),
+  ], { part: isResponse ? 'resp' : 'req', actions: !isResponse });
 }
 
 function _interceptClearEditor() {
-  const el = document.getElementById('intercept-raw');
-  if (el) { el.value = ''; el.style.display = ''; }
-  const t = document.getElementById('ie-title');
-  if (t) t.textContent = '';
-  const d = document.getElementById('ie-drop-btn');
-  if (d) d.disabled = true;
-  const f = document.getElementById('ie-fwd-btn');
-  if (f) f.disabled = true;
-  const diffBtn = document.getElementById('ie-diff-btn');
-  if (diffBtn) { diffBtn.disabled = true; diffBtn.classList.remove('on'); }
-  const diffEl = document.getElementById('intercept-diff');
-  if (diffEl) diffEl.style.display = 'none';
+  document.getElementById('intercept-raw').value = '';
+  document.getElementById('ie-title').textContent = '';
+  for (const id of ['ie-drop-btn', 'ie-fwd-btn', 'ie-diff-btn']) document.getElementById(id).disabled = true;
   _interceptDiffMode = false;
+  _interceptShowDiff(false);
 }
 
 function _interceptParseRaw(raw) {

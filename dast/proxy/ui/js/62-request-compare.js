@@ -309,7 +309,7 @@ function _rcSection(title, rows, unchangedWord) {
     ? `<details class="rc-fold"><summary>${same.length} unchanged ${unchangedWord}${same.length > 1 ? 's' : ''}</summary>${same.map(_rcPairRow).join('')}</details>` : ''}</div>`;
 }
 
-function _rcDiffHtml(left, right) {
+function _rcDiffHtml(left, right, part) {
   const c = rcCompare(left, right);
   const line = i => `${c.method[i]} ${c.origin[0] === c.origin[1] ? '' : c.origin[i]}${c.path[i]}`;
   const [la, lb] = _rcMarkPair(line(0), line(1));
@@ -320,6 +320,7 @@ function _rcDiffHtml(left, right) {
   if (c.form) request += _rcSection('Form fields', c.form, 'field');
   else if (c.body.length) request += `<div class="rc-sec"><h5>Body</h5>${_rcLineRows(c.body)}</div>`;
   if (!c.changes.length) request += '<p class="rc-note">The two requests are the same.</p>';
+  if (part === 'req') return request;
 
   const has = [left, right].map(s => _dpHasResponse(s.d));
   let response;
@@ -339,7 +340,10 @@ function _rcDiffHtml(left, right) {
       response += `<div class="rc-row">${has[0] ? text + blank : blank + text}</div>`;
     }
   }
-  return `<h4>Request</h4>${request}<h4>Response</h4>${response}`;
+  if (part === 'resp' && [...c.respHeaders, ...c.respBody].every(row => !row.changed && row.left === row.right) && c.status[0] === c.status[1]) {
+    response += '<p class="rc-note">The two responses are the same.</p>';
+  }
+  return part === 'resp' ? response : `<h4>Request</h4>${request}<h4>Response</h4>${response}`;
 }
 
 // The message as text, from the same fields the other modes show.
@@ -373,13 +377,13 @@ function _rcPartHtml(side, part, mode, highlight) {
 function rcRender(containerId) {
   const el = document.getElementById(containerId), state = _rc[containerId];
   if (!el || !state) return;
-  const { sides, highlight, note } = state;
+  const { sides, highlight, note, part, actions } = state;
   const pair = sides.length === 2;
   const canDiff = pair && !sides.some(s => s.text);
   const mode = _rcMode === 'diff' && !canDiff ? (sides.some(s => s.text) ? 'raw' : 'pretty') : _rcMode;
   const head = sides.map((s, i) => `<div class="rc-head" data-rc-side="${i}">
       <div><b>${esc(s.label)}</b><span>${esc(s.source)}</span></div>
-      ${s.text ? '' : `<button class="tbtn" onclick="rcSendToRepeater(${jsArg(containerId)},${i})">Send to Repeater</button>`}
+      ${s.text || !actions ? '' : `<button class="tbtn" onclick="rcSendToRepeater(${jsArg(containerId)},${i})">Send to Repeater</button>`}
       <button class="tbtn" onclick="rcCopy(${jsArg(containerId)},${i})">Copy</button></div>`).join('');
   const cut = sides.filter(s => s.cut.req || s.cut.resp);
   const cutNote = cut.length
@@ -388,19 +392,22 @@ function rcRender(containerId) {
     `<div class="rc-cell" data-rc-side="${i}">${_rcPartHtml(s, part, mode, highlight)}</div>`).join('')}</div>`;
   const button = (m, label) => `<button type="button" class="${mode === m ? 'on' : ''}" onclick="rcSetMode(${jsArg(containerId)},'${m}')">${label}</button>`;
   // One request alone puts its response beside it instead of below.
-  const body = !pair
-    ? `<div class="rc-row"><div class="rc-cell" data-rc-side="0"><h4>Request</h4>${_rcPartHtml(sides[0], 'req', mode, highlight)}</div>
-       <div class="rc-cell" data-rc-side="0"><h4>Response</h4>${_rcPartHtml(sides[0], 'resp', mode, highlight)}</div></div>`
-    : mode === 'diff' ? _rcDiffHtml(sides[0], sides[1])
-    : `<h4>Request</h4>${columns('req')}<h4>Response</h4>${columns('resp')}`;
-  el.className = 'rc' + (pair ? ' pair' : ' single');
+  const body = pair && mode === 'diff' ? _rcDiffHtml(sides[0], sides[1], part)
+    : part ? columns(part)
+    : pair ? `<h4>Request</h4>${columns('req')}<h4>Response</h4>${columns('resp')}`
+    : `<div class="rc-row"><div class="rc-cell" data-rc-side="0"><h4>Request</h4>${_rcPartHtml(sides[0], 'req', mode, highlight)}</div>
+       <div class="rc-cell" data-rc-side="0"><h4>Response</h4>${_rcPartHtml(sides[0], 'resp', mode, highlight)}</div></div>`;
+  el.className = 'rc' + (pair ? ' pair' : part ? ' single one' : ' single');
   el.innerHTML = `<div class="rc-bar">${note ? `<span class="rc-bar-note">${esc(note)}</span>` : ''}
       <div class="segmented" role="group" aria-label="How to show the requests">${canDiff ? button('diff', 'Diff') : ''}${button('pretty', 'Pretty')}${button('raw', 'Raw')}</div></div>
     <div class="rc-heads">${head}</div>${cutNote}${body}`;
 }
 
+// options: highlight (terms to mark), note, part ('req' or 'resp' to show only
+// that half) and actions (false hides "Send to Repeater").
 function rcShow(containerId, sides, options) {
-  _rc[containerId] = { sides, highlight: options?.highlight || [], note: options?.note || '' };
+  _rc[containerId] = { sides, highlight: options?.highlight || [], note: options?.note || '',
+    part: options?.part || null, actions: options?.actions !== false };
   rcRender(containerId);
 }
 
@@ -427,9 +434,10 @@ function rcSendToRepeater(containerId, index) {
 async function rcCopy(containerId, index) {
   const side = rcSide(containerId, index);
   if (!side) return;
-  const response = _rcText(side, 'resp');
+  const part = _rc[containerId].part;
+  const text = (part ? [part] : ['req', 'resp']).map(p => _rcText(side, p)).filter(Boolean).join('\n\n');
   try {
-    await navigator.clipboard.writeText(_rcText(side, 'req') + (response ? '\n\n' + response : ''));
+    await navigator.clipboard.writeText(text);
     showToast(`${side.label} copied`);
   } catch (_) { showToast('The browser blocked access to the clipboard', true); }
 }

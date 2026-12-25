@@ -248,13 +248,18 @@
     }
     const cell = target.closest('[data-rc-side]');
     const box = cell?.closest('.rc').id;
-    const side = cell && rcSide(box, Number(cell.dataset.rcSide));
+    const side = cell && !cell.closest('#panel-repeater') && rcSide(box, Number(cell.dataset.rcSide));
     if (side) groups.push(side.entryId ? requestItems(side.entryId) : recordedItems(box, Number(cell.dataset.rcSide)));
     const finding = target.closest('[data-finding-idx]');
     if (finding) groups.push(findingItems(finding.dataset.entryId, Number(finding.dataset.findingIdx)));
     const id = side ? null : entryIdAt(target);
     const wsRow = target.closest('#ws-msg-tbody tr[data-ws-index]');
     const url = target.closest('[data-ctx-url]')?.dataset.ctxUrl;
+    const result = target.closest('[data-itr-row]');
+    if (result) groups.push([
+      { label: 'Open in Repeater', run: () => itrResultToRepeater(Number(result.dataset.itrRow)) },
+      { label: 'Copy payload', run: () => copyText(String(_itrResults[result.dataset.itrRow]?.payload ?? ''), 'Payload copied') },
+    ]);
     if (id) groups.push(requestItems(id));
     else if (wsRow) groups.push(websocketItems(wsRow));
     else if (!side && target.closest('#panel-repeater')) groups.push(repeaterItems());

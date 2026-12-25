@@ -306,13 +306,10 @@ tbody tr.r-oos td { opacity: .55; }
   box-shadow: 0 6px 24px var(--shadow); user-select: none;
 }
 #ctx-menu.visible { display: block; }
-.ctx-item {
-  padding: 6px 16px; font-size: var(--fs-base); color: var(--txt);
-  cursor: pointer; display: flex; align-items: center; gap: 8px;
-}
-.ctx-item:hover { background: var(--hov); }
-.ctx-item.ctx-sep { border-top: 1px solid var(--bdr); margin-top: 4px; padding-top: 8px; }
-.ctx-item .ctx-icon { width: 14px; text-align: center; color: var(--txt2); font-size: var(--fs-sm); }
+.ctx-item { display: block; width: 100%; padding: 6px 14px; border: 0; background: transparent; color: var(--txt);
+  font: var(--fs-sm)/1.4 var(--sans); text-align: left; cursor: pointer; }
+.ctx-item:hover, .ctx-item:focus { background: var(--sel); outline: none; }
+.ctx-item.ctx-sep { border-top: 1px solid var(--bdr); margin-top: 4px; padding-top: 9px; }
 /* validated_by badge in Issues */
 .vbdg { font-size: var(--fs-xs); font-weight: 600; padding: 1px 6px; border-radius: 3px; margin-left: 6px; }
 .vbdg-ai { background: var(--info-bg); color: var(--info-fg); }
@@ -641,6 +638,9 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: var(--fs-sm); lin
   font-weight: 600; font-size: var(--fs-md);
 }
 .modal-body { padding: 14px 18px; overflow-y: auto; flex: 1; }
+.modal-foot { padding: 12px 18px; border-top: 1px solid var(--bdr); display: flex; justify-content: flex-end; gap: 8px; }
+.field-label { display: block; margin: 10px 0 4px; font-size: var(--fs-xs); color: var(--txt2); }
+.mono-line { font: var(--fs-xs)/1.5 var(--mono); color: var(--txt2); overflow-wrap: anywhere; }
 
 /* MISC */
 .empty { color: var(--txt2); text-align: center; padding: 60px 20px; font-size: var(--fs-base); line-height: 1.9; }

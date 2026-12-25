@@ -58,7 +58,7 @@ async function loadLogs() {
         } catch { urlDisplay = `<span style="color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block">${esc(ev.url)}</span>`; }
       }
 
-      return `<div style="display:grid;grid-template-columns:80px 64px 70px 130px 1fr 200px;
+      return `<div data-ctx-url="${esc(ev.url || '')}" style="display:grid;grid-template-columns:80px 64px 70px 130px 1fr 200px;
                           border-bottom:1px solid var(--bdr);
                           ${isFinding ? 'background:var(--bad-bg)' : ''}">
         <div style="padding:4px 8px;color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ts)}</div>
@@ -134,7 +134,7 @@ function _scanCard(item, showCancel, showStop) {
              title="${esc(item.operation)}">${esc(item.operation)}</span>` : '';
   const statusBadge = isWaiting
     ? `<span style="color:var(--txt3);font-size:var(--fs-xs)">waiting...</span>` : '';
-  return `<div style="padding:6px 12px;border-bottom:1px solid var(--line);
+  return `<div data-entry-id="${esc(item.id || '')}" style="padding:6px 12px;border-bottom:1px solid var(--line);
                       display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-sm);
                       ${isWaiting ? 'opacity:0.6' : ''}">
     <span style="color:${_methodColor(item.method)};font-weight:700;width:44px;flex-shrink:0;
@@ -172,7 +172,7 @@ function _completedCard(item) {
   const reason = (status === 'skipped' || status === 'cancelled') && item.reason
     ? `<div style="color:var(--txt3);font-size:var(--fs-xs);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(item.reason)}">${esc(item.reason)}</div>`
     : '';
-  return `<div style="padding:5px 12px;border-bottom:1px solid var(--line);
+  return `<div data-entry-id="${esc(item.id || '')}" style="padding:5px 12px;border-bottom:1px solid var(--line);
                       display:flex;align-items:flex-start;gap:8px;font-size:var(--fs-sm)
                       ${status==='vulnerable'?';background:var(--bad-bg)':''}">
     <span style="color:${color};font-weight:700;font-size:var(--fs-xs);width:44px;flex-shrink:0;

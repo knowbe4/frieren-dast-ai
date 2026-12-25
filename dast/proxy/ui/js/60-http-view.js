@@ -27,7 +27,7 @@ function _buildFindingSteps(f, rrvId, detailsId) {
     const clickable = canLink && eid;
     if (clickable) anyLinked = true;
     const rowAttrs = clickable
-      ? ` style="border-bottom:1px solid var(--bdr);cursor:pointer" title="Load this request + response below"`
+      ? ` data-entry-id="${esc(eid)}" style="border-bottom:1px solid var(--bdr);cursor:pointer" title="Load this request + response below"`
         + ` onclick="_rrvChainClick(${jsArg(rrvId)},${jsArg(detailsId)},${jsArg(eid)})"`
       : ` style="border-bottom:1px solid var(--bdr)"`;
     const openCell = clickable

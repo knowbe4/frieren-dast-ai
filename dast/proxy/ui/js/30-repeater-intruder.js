@@ -445,23 +445,26 @@ function _repClearTab(id) {
 // Legacy shims so existing callers (itrLoadFromRepeater etc.) still work
 
 // ── Send to AI ──────────────────────────────────────────────────────────────
-function openSendToAI() {
-  if (!detail) return;
-  const pop = document.getElementById('send-ai-popover');
+let _sendToAiId = null;
+
+function openSendToAI(entryId) {
+  _sendToAiId = entryId;
+  const entry = entries[entryId];
+  document.getElementById('send-ai-target').textContent = entry ? `${entry.method} ${entry.url}` : '';
   document.getElementById('send-ai-note').value = '';
-  pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
+  document.getElementById('send-ai-popover').style.display = 'flex';
+  document.getElementById('send-ai-note').focus();
 }
 function closeSendToAI() {
   document.getElementById('send-ai-popover').style.display = 'none';
 }
 async function confirmSendToAI() {
-  if (!detail) return;
   const note = document.getElementById('send-ai-note').value.trim();
   closeSendToAI();
   const resp = await fetch('/api/manual/send-to-ai', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ entry_id: detail.id, note })
+    body: JSON.stringify({ entry_id: _sendToAiId, note })
   });
   if (resp.ok) {
     showToast('Queued for AI analysis');

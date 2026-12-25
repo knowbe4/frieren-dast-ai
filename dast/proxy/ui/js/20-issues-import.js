@@ -376,8 +376,8 @@ function _buildIssueCard(host, f, globalIdx) {
         onclick="event.stopPropagation();restoreFinding(${jsArg(entryId)},${fidx})">Restore</button>`
     : `<button class="tbtn" style="font-size:var(--fs-xs);padding:1px 7px;margin-left:auto;flex-shrink:0;color:var(--txt2)"
         title="Mark as false positive — moves to False Positives tab"
-        onclick="event.stopPropagation();dismissFinding(${jsArg(entryId)},${globalIdx})">Dismiss FP</button>`;
-  return `<div class="iissue" id="iissue-${uid}" data-entry-id="${entryId}" onclick="toggleIssue(${jsArg(uid)},${jsArg(entryId)})">
+        onclick="event.stopPropagation();dismissFinding(${jsArg(entryId)},${fidx})">Dismiss FP</button>`;
+  return `<div class="iissue" id="iissue-${uid}" data-entry-id="${entryId}" data-finding-idx="${fidx}" onclick="toggleIssue(${jsArg(uid)},${jsArg(entryId)})">
     <div class="iissue-row">
       <span class="iissue-sev s${sc}">${_SEV_LABEL[sev]}</span>
       <div class="iissue-info">
@@ -403,16 +403,9 @@ function _buildIssueCard(host, f, globalIdx) {
   </div>`;
 }
 
-async function dismissFinding(entryId, globalIdx) {
-  // Look in both lists — the user may dismiss from either tab
-  const item = (_issuesActiveTab === 'fp' ? _issuesFP : _issuesAll)[globalIdx]
-    || _issuesAll.find(i => i.f._entryId === entryId && i._fidx === globalIdx)
-    || _issuesFP.find(i => i.f._entryId === entryId && i._fidx === globalIdx);
-  if (!item) return;
+async function dismissFinding(entryId, findingIdx) {
   const entry = entries[entryId];
-  if (!entry || !entry.findings) return;
-  const findingIdx = item._fidx;
-  if (findingIdx == null || findingIdx < 0 || findingIdx >= entry.findings.length) return;
+  if (!entry?.findings?.[findingIdx]) return;
   // Mark dismissed in-place so it moves to the FP tab instead of disappearing
   const r = await fetch(`/api/findings/${encodeURIComponent(entryId)}/${findingIdx}/dismiss`, { method: 'POST' });
   if (!r.ok) { showToast('Could not dismiss finding', true); return; }

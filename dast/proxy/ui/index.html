@@ -258,19 +258,6 @@
       <div class="panel-resizer" id="proxy-resizer-right" title="Drag to resize"></div>
       <!-- col 3: detail -->
       <div class="detail-col" id="proxy-detail-col">
-        <!-- Send to AI popover — triggered by context menu, anchored to panel -->
-        <div id="send-ai-popover" style="display:none;position:absolute;right:8px;top:36px;z-index:200;
-             background:var(--bg2);border:1px solid var(--bdr);border-radius:6px;padding:12px 14px;
-             width:280px;box-shadow:0 4px 20px var(--shadow)">
-          <div style="font-size:var(--fs-sm);font-weight:600;color:var(--txt);margin-bottom:8px">Send to AI Scanner</div>
-          <textarea id="send-ai-note" placeholder="Optional note for the AI (e.g. 'test mass assignment on role field')"
-            style="width:100%;box-sizing:border-box;height:64px;resize:vertical;background:var(--bg);border:1px solid var(--bdr);
-                   color:var(--txt);border-radius:3px;font-family:inherit;font-size:var(--fs-sm);padding:5px 7px;margin-bottom:8px"></textarea>
-          <div style="display:flex;gap:6px;justify-content:flex-end">
-            <button class="tbtn" onclick="closeSendToAI()" style="font-size:var(--fs-xs)">Cancel</button>
-            <button class="tbtn pri" onclick="confirmSendToAI()" style="font-size:var(--fs-xs)">Queue</button>
-          </div>
-        </div>
         <div class="detail-body" id="dbody">
           <div class="empty" id="empty-msg">Select a request to inspect it</div>
         </div>
@@ -2467,31 +2454,24 @@
 <script src="/ui/js/98-onboarding.js"></script>
 <script src="/ui/js/99-bootstrap-ctxmenu.js"></script>
 
-<!-- Right-click context menu -->
-<div id="ctx-menu">
-  <div class="ctx-item" onclick="_ctxSendRepeater()">
-    <span class="ctx-icon">↗</span> Send to Repeater
-  </div>
-  <div class="ctx-item" onclick="_ctxSendIntruder()">
-    <span class="ctx-icon">⚡</span> Send to Intruder
-  </div>
-  <div class="ctx-item" onclick="_ctxSendDecoder()" title="Send the selected text to the Decoder (Extras tab)">
-    <span class="ctx-icon">⇄</span> Send to Decoder
-  </div>
-  <div class="ctx-item ctx-sep" onclick="_ctxSendAI()">
-    <span class="ctx-icon">▶</span> Scan with AI
-  </div>
-  <div class="ctx-item ctx-sep" onclick="_ctxReplay()">
-    <span class="ctx-icon">↻</span> Replay through proxy
-  </div>
-  <div class="ctx-item" onclick="_ctxCopyUrl()">
-    <span class="ctx-icon">⎘</span> Copy URL
-  </div>
-  <div class="ctx-item" onclick="_ctxCopyCurl()">
-    <span class="ctx-icon">⎘</span> Copy as cURL
-  </div>
-  <div class="ctx-item" onclick="_ctxReproduceBrowser()" title="Copies a link that replays this request as a real navigation (GET) or a form with an OK button (POST) — uses the browser's own session cookies">
-    <span class="ctx-icon">⎘</span> Copy Reproduce Link
+<!-- Scan one request with AI, opened from the right-click menu of any request -->
+<div id="send-ai-popover" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeSendToAI()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="send-ai-title" style="width:min(440px,92vw)">
+    <div class="modal-hdr" id="send-ai-title">Scan with AI</div>
+    <div class="modal-body">
+      <div id="send-ai-target" class="mono-line"></div>
+      <label class="field-label" for="send-ai-note">Note for the AI (optional)</label>
+      <textarea id="send-ai-note" rows="3" style="width:100%;resize:vertical"
+        placeholder="e.g. test mass assignment on the role field"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="tbtn" onclick="closeSendToAI()">Cancel</button>
+      <button class="tbtn pri" onclick="confirmSendToAI()">Queue scan</button>
+    </div>
   </div>
 </div>
+
+<!-- Right-click menu: filled by 99-bootstrap-ctxmenu.js for whatever was clicked -->
+<div id="ctx-menu" role="menu" aria-label="Actions"></div>
 </body>
+</html>

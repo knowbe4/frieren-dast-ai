@@ -210,7 +210,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # fall out of scope.
             if not is_imported and not runner._settings.is_in_scope(entry.url):
                 logger.debug("Scan skipped — out of scope", url=entry.url)
-                qs.finish(entry_id, 0, "skipped", "URL is out of scope — configure scope in Proxy → Settings")
+                qs.finish(entry_id, 0, "skipped", "URL is out of scope — set the scope in Settings → Scope & rules")
                 return
 
             # The dashboard's "Active scanning" switch is an operator-level kill

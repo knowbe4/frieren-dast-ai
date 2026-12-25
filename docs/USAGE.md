@@ -7,10 +7,10 @@ make proxy                  # asks you to confirm authorization; AUTHORIZED=1 sk
 ```
 
 1. The dashboard opens at `http://127.0.0.1:8088`.
-2. Set your browser's HTTP and HTTPS proxy to `127.0.0.1:8080`, or use Discovery >
-   Manual Browse, which opens a browser already routed through the proxy.
+2. Set your browser's HTTP and HTTPS proxy to `127.0.0.1:8080`, or use Discover >
+   Browse, which opens a browser already routed through the proxy.
 3. Trust the CA once: [INSTALL](INSTALL.md#trust-the-proxy-ca).
-4. Browse the target. Requests appear in Proxy > HTTP history, findings in Findings.
+4. Browse the target. Requests appear in Traffic > History, findings in Findings.
 
 | Task | Command |
 |---|---|
@@ -22,6 +22,29 @@ make proxy                  # asks you to confirm authorization; AUTHORIZED=1 sk
 A busy port makes the proxy take the next free one and print a WARNING; update your
 browser if that happens. `AUTH_URL`, `USERNAME` and `PASSWORD` are read from the make
 command line only, never from the environment. Logs: `~/.dast-ai/logs/`.
+
+## The dashboard
+
+The sidebar has seven areas. Each one reopens on the last view used.
+
+| Area | Views |
+|---|---|
+| Overview | Summary (what needs you first), Scan queue, Logs |
+| Findings | Findings, Reports (pentest report, SARIF, FedRAMP) |
+| Traffic | History, Site map, Intercept, WebSockets |
+| Discover | Browse, Crawl, Content, Logins, Source code |
+| Test | Repeater, Intruder, GraphQL, Decoder (text and JWT), Interactions |
+| Copilot | Copilot |
+| Settings | AI & models, Scope & rules, Plugins, Proxy setup |
+
+- **Right-click** a request, a finding, selected text or a field for the commands that apply
+  to it. Shift + right-click opens the browser's menu. Shift+F10 opens it from the keyboard.
+- **Findings** lists by severity; the arrow keys move through the list. The Requests tab puts the
+  original request beside the one the scanner sent and marks what changed. When only one request
+  was recorded, it says so. False positives and fixed findings are in the state filter.
+- **Repeater** compares a request with the one sent before it (Compare with previous).
+- **Intercept** compares what arrived with what will be sent (Show changes).
+- **Theme** in the sidebar: system, dark or light.
 
 ## CLI tools through the proxy
 
@@ -51,7 +74,7 @@ are replaced by free ones. Packaged builds (`make desktop-dist-mac`, `desktop-di
 ## Named sessions
 
 Multi-account agents (cross-session IDOR, the authorization ladder) need two or more
-named sessions with different roles. Create them in Discovery > Manual Browse >
+named sessions with different roles. Create them in Discover > Browse >
 Multi-User Testing, or from cookies and headers you already have:
 
 ```bash
@@ -84,7 +107,7 @@ minutes, and a schedule never overlaps itself. The same actions are on `/api/sch
 
 The proxy relays WebSocket upgrades and captures the frames of in-scope connections.
 
-- Proxy > WebSockets lists connections and messages. Edit a message and replay it on a
+- Traffic > WebSockets lists connections and messages. Edit a message and replay it on a
   fresh socket (`POST /api/websocket/replay`). Out-of-scope URLs are refused.
 - Scans of a captured handshake run `cswsh` (cross-site hijacking) and `ws_injection`
   (SQLi and XSS payloads in JSON message fields).
@@ -92,13 +115,13 @@ The proxy relays WebSocket upgrades and captures the frames of in-scope connecti
 ## Traffic archive
 
 Every completed request is also written to `~/.dast-ai/traffic.db` (SQLite, mode 600,
-oldest rows pruned past 200,000). Search past runs with Proxy > HTTP history > Past runs,
+oldest rows pruned past 200,000). Search past runs with Traffic > History > More > Search past runs,
 or `GET /api/history/archive/search?q=...`. `DAST_TRAFFIC_DB=0` turns it off.
 
 ## Out-of-band callbacks
 
 Blind checks (SSRF, XXE, command injection, deserialization) need a callback server.
-Choose it in Settings > AI & Models > Out-of-band Collaborator:
+Choose it in Settings > AI & models > Callbacks:
 
 | Backend | Use |
 |---|---|
@@ -106,7 +129,7 @@ Choose it in Settings > AI & Models > Out-of-band Collaborator:
 | `interactsh` | an interactsh server; empty URL means the public servers, a third party |
 
 `INTERACTSH_SERVER` and `INTERACTSH_TOKEN` prefill that setting but never enable it. The
-Extras > Interactions tab and the `oob_generate` tool always use interactsh:
+Test > Interactions view and the `oob_generate` tool always use interactsh:
 `INTERACTSH_SERVER` first, then the public servers.
 
 ### When the caller chooses the backend

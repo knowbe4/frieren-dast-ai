@@ -50,7 +50,7 @@ def test_finding_commands_act_on_the_clicked_finding(ui, sample_dashboard):
     """With a filter on, the position in the list is not the position in the request."""
     ui.evaluate("switchMain('findings')")
     ui.fill("#issues-filter", "race")
-    ui.locator("[data-finding-idx]").first.click(button="right")
+    ui.locator("#issues-wrap [data-finding-idx]").first.click(button="right")
     menu = _menu(ui)
     assert menu[:4] == ["Retest", "Validate with AI", "Mark as false positive", "Copy details"]
     assert menu[4:] == _REQUEST
@@ -63,7 +63,7 @@ def test_finding_commands_act_on_the_clicked_finding(ui, sample_dashboard):
 
 def test_scan_with_ai_opens_from_any_view(ui, sample_dashboard):
     ui.evaluate("switchMain('findings')")
-    ui.locator("[data-finding-idx]").first.click(button="right")
+    ui.locator("#issues-wrap [data-finding-idx]").first.click(button="right")
     ui.click("text=Scan with AI…")
     assert ui.locator("#send-ai-note").is_visible()
     assert "/api/items" in ui.locator("#send-ai-target").inner_text()

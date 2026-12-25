@@ -2,7 +2,7 @@
 // New users landed on an empty dashboard with no idea that Frieren is a proxy
 // they must route their browser through, nor what manual/AI mode means. This
 // shows a short welcome the first time (remembered in localStorage) and can be
-// reopened anytime from the "?" button in the top bar. Self-contained: it builds
+// reopened anytime from "Getting started" in the sidebar. Self-contained: it builds
 // its own overlay and handles Escape, so it needs no markup in index.html.
 
 (function () {
@@ -12,8 +12,8 @@
 
   // "host:port" a local browser should use. The listener can run on another
   // port (--proxy-port, a free port picked at launch) or host (bind-host
-  // setting), so the real values come from /api/status, the same source as the
-  // Settings tab; 8080 is only the placeholder until that answers.
+  // setting), so the real values come from /api/status, the same source as
+  // Settings > Proxy setup; 8080 is only the placeholder until that answers.
   function proxyAddress(host, port) {
     const p = parseInt(port, 10);
     const portText = (String(port).trim() === String(p) && p >= 1 && p <= 65535) ? String(p) : '8080';
@@ -26,7 +26,7 @@
   }
 
   function knownProxyAddress() {
-    // Already read by the Settings tab when it was opened.
+    // Already read by Settings > Proxy setup when it was opened.
     const port = (typeof _currentBindPort !== 'undefined') ? _currentBindPort : null;
     const host = (typeof _currentBindHost !== 'undefined') ? _currentBindHost : null;
     return proxyAddress(host, port);
@@ -76,25 +76,25 @@
             <li><strong>Point your browser at the proxy</strong> —
               <code id="_ob_proxy_addr" style="color:var(--orange)">${esc(addr)}</code>.</li>
             <li><strong>Install the CA certificate</strong> once, so intercepted HTTPS is trusted.
-              Both live under <strong>Proxy &rarr; Settings</strong>.</li>
+              Both are in <strong>Settings &rarr; Proxy setup</strong>.</li>
             <li><strong>Browse the target.</strong> Requests stream into
-              <strong>Proxy &rarr; HTTP history</strong>; confirmed findings land in
-              <strong>Proxy &rarr; Issues</strong>.</li>
+              <strong>Traffic &rarr; History</strong>; what the scanner finds is in
+              <strong>Findings</strong>, with the original and the changed request side by side.</li>
           </ol>
           <div class="card" style="padding:10px 12px;margin-bottom:14px">
             <div style="display:flex;gap:8px;align-items:baseline">
-              <span class="mode-pill on" style="pointer-events:none">manual</span>
+              <span class="mode-pill on" style="pointer-events:none">Manual</span>
               <span style="color:var(--txt2)">scan only what you pick.</span>
             </div>
             <div style="display:flex;gap:8px;align-items:baseline;margin-top:6px">
-              <span class="mode-pill on" style="pointer-events:none">ai</span>
+              <span class="mode-pill on" style="pointer-events:none">AI</span>
               <span style="color:var(--txt2)">auto-scan every in-scope request as it arrives.</span>
             </div>
           </div>
           <p style="color:var(--txt3);font-size:var(--fs-sm);margin-bottom:16px">
-            Tabs are grouped: <strong>Triage</strong>, <strong>Capture</strong>,
-            <strong>Analyze</strong>, <strong>Tools</strong>. Reopen this guide anytime
-            from the <strong>?</strong> in the top bar.
+            Right-click anything to see what you can do with it. Hold Shift while
+            right-clicking for the browser's own menu. This guide stays under
+            <strong>Getting started</strong> in the sidebar.
           </p>
           <div style="display:flex;gap:8px;justify-content:flex-end">
             <button class="tbtn" id="_ob_setup">Open proxy setup</button>

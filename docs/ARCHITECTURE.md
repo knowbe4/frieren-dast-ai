@@ -78,22 +78,13 @@ Browser (or automated crawler)
     v
 [Dashboard]                   dast/proxy/dashboard_server.py
   FastAPI + uvicorn + WebSocket
-  - Dashboard tab: overview metrics, findings by severity, agent status
-  - Findings tab: issues list, False Positives sub-tab (restorable)
-  - Copilot tab: interactive / autonomous AI pentester
-  - Proxy tab: HTTP history (resizable columns), Intercept, Site map, WebSockets
-  - Discovery tab: Manual Browse, Crawl (SPA crawler), Content Discovery
-                    (forced browsing), Logins
-  - Repeater tab: manual request edit/resend, one tab per request
-  - Intruder tab: payload-position fuzzing
-  - Scan tab: live scan queue (pending/running/completed, pause/cancel, replay)
-  - GraphQL tab: Schema Explorer + Query Builder, Fuzzer
-  - Plugins tab: enable/disable plugins
-  - Logs tab: rolling system log (plugins, agents, browser, crawler, system)
-  - Settings tab: AI & Models (provider, model tiers, scan engine config, app
-            context, threat model, activity log, service graph), Scope & Rules
-            (scope, bypass, match and replace, Setup / CA cert)
-  - Extras tab: Code, FedRAMP, Interactions, Decoder/Encoder, JWT editor
+  - Overview: what needs the user first, scan queue, logs
+  - Findings: list and detail with the original and the changed request compared; reports
+  - Traffic: History (resizable columns), Site map, Intercept, WebSockets
+  - Discover: Browse, Crawl, Content (forced browsing), Logins, Source code
+  - Test: Repeater, Intruder, GraphQL, Decoder (text and JWT), Interactions
+  - Copilot: interactive / autonomous AI pentester
+  - Settings: AI & models, Scope & rules, Plugins, Proxy setup
     |
     v
 [Scan queue]                  dast/proxy/runner.py, dast/proxy/workers/scan_worker.py
@@ -173,7 +164,7 @@ Browser (or automated crawler)
     v
 [Findings]                    SessionStore.add_finding()
   Displayed in real-time on dashboard
-  AI-rejected findings → False Positives sub-tab (restorable)
+  AI-rejected findings → False positive state in Findings (restorable)
 ```
 
 ---
@@ -558,7 +549,7 @@ Re-auth flow:
   1. Runs the profile flow replay (or AuthAgent.login()) against the saved credentials
   2. On success: applies the refreshed auth state to the ContextPool and syncs it into
      the shared proxy cookie jar (copilot send_request and the scan pool share it)
-  4. Logs outcome to the proxy event log (visible in Logs tab)
+  4. Logs outcome to the proxy event log (visible in Overview > Logs)
 
 Modular: SessionRefreshWorker has no dependency on the scan pipeline.
 ```
@@ -597,7 +588,7 @@ Aggregation:
 On LLM failure or a disabled validator: never auto-confirm; the finding is held
 for review (needs_review) when pattern confidence >= threshold, else dropped
 confidence_threshold: configurable at runtime in Settings > AI & Models; default 0.5
-AI-rejected findings: moved to the False Positives sub-tab of the Findings tab (restorable)
+AI-rejected findings: moved to the False positive state in Findings (restorable)
 ```
 
 ---
@@ -756,8 +747,8 @@ dast/
   `run_discovery_worker` (`dast/proxy/workers/recon_workers.py`) off `discovery_queue`; `POST /api/discovery` re-checks scope.
   Hits → `source="discovery"` sitemap + `source="content-discovery"` suggestions. Dir/file hits
   are neutral `recon` (never infer vuln from path); GraphQL hits → `graphql_injection`. Opt-in
-  LLM refinement via `discovery_llm_classify` flag (default OFF). UI: Discovery tab → Content
-  Discovery sub-tab.
+  LLM refinement via `discovery_llm_classify` flag (default OFF). UI: Discover →
+  Content.
 
 ### Param Mining (hidden-parameter discovery)
 - `dast/scanners/param_miner.py::run_param_mining()` — brute-forces unlinked param NAMES
@@ -880,7 +871,7 @@ blocks automated traffic until it is set again.
   `variables` (inline query-literal extraction NOT implemented — documented follow-up),
   cross-products against payloads one variable at a time. No vuln classification here — that's
   `graphql_analyzer.py`'s job on every proxied response.
-- GraphQL tab enabled/disabled via the `GraphQL Fuzzer` plugin (see Plugin-gated tab pattern).
+- GraphQL view enabled/disabled via the `GraphQL Fuzzer` plugin (see Plugin-gated view pattern).
 
 ## Mutation & WAF
 
@@ -1019,7 +1010,7 @@ blocks automated traffic until it is set again.
 ## Integration Layer
 
 ### Manual Toolbelt (Decoder/Encoder + JWT editor)
-- Two Extras sub-tabs via `switchExtrasSub('decoder'|'jwt')` (75-subtabs-ai-panel.js); both in
+- Two modes of Test > Decoder via `switchDecoderMode('decoder'|'jwt')` (25-navigation.js); both in
   `dast/proxy/ui/js/76-extras-decoder-jwt.js`.
 - **Decoder/Encoder** — CLIENT-SIDE ONLY, no backend. base64/base64url/URL/HTML/hex + JWT
   decode. Ops are a pure `_DECODER_OPS` list; add a transform by appending one entry. Errors
@@ -1059,7 +1050,7 @@ blocks automated traffic until it is set again.
 - Rolling 500-event buffer in `dast/proxy/plugin_manager._event_log`
 - Written by: `log_event(plugin, level, message, url, finding, source)` — call from anywhere
 - `source` values: `"plugin"`, `"agent"`, `"browser"`, `"crawler"`, `"system"`
-- Visible in Logs tab — 6-column table matching HTTP History layout
+- Visible in Overview > Logs — 6-column table matching HTTP History layout
 - API: `GET /api/logs`, `POST /api/logs/clear`
 
 ## Multi-Provider AI Gateway
@@ -1110,28 +1101,36 @@ blocks automated traffic until it is set again.
 
 ## Dashboard / UI Layout
 
-- Main tabs: Dashboard → Findings → Copilot → Proxy → Discovery → Repeater → Intruder → Scan → GraphQL → Plugins → Logs → Settings → Extras
-  - Proxy sub-tabs: HTTP history, Intercept, Site map, WebSockets
-  - Discovery sub-tabs: Manual Browse, Crawl, Content Discovery, Logins
-  - Settings sub-tabs: AI & Models (provider, model tiers, scan engine, activity log, service graph), Scope & Rules (scope, bypass, match and replace, Setup/CA cert)
-  - Extras sub-tabs: Code, FedRAMP, Interactions, Decoder, JWT
-- Top-bar badges: proxy connection (`ws-dot`), AI status (`ai-dot`), MCP status (`mcp-dot`).
+- Plain HTML, CSS and JavaScript in `dast/proxy/ui`, with no build step. Scripts load in the order
+  of their number and share one global scope.
+- Navigation: the `NAV` table in `25-navigation.js` is the only list of areas and views; `navigate(area,
+  view)` opens one. The older `switchMain`, `switchProxySub`, `switchBrowseSub`, `switchSettingsSub` and
+  `switchExtrasSub` call it and still take the old names.
+- Theme: every colour is a variable in `styles.css`, defined for dark and light
+  (`tests/unit/test_dashboard_theme.py` checks both, and the contrast).
+- Right-click: `99-bootstrap-ctxmenu.js` builds the menu from what is under the pointer
+  (`data-entry-id`, `data-finding-idx`, `data-rc-side`, selected text, fields). Shift keeps the browser's menu.
+- Comparison: `62-request-compare.js`. `rcShow(container, sides)` draws one request, or two with what
+  changed marked. A side is what was captured or sent, never a reconstruction. Used by Findings,
+  Intercept and Repeater.
+- Data from the target or the AI goes through `esc()`, and handler arguments through `jsArg()`.
+- Connection button in the top bar: live connection, AI and MCP (`updateConnection()`).
 - HTTP history table supports column resize by dragging the border handle on each `<th>`
 - Save notifications (sessions, project settings) show the full file path
-- Scan engine settings (model, workers, concurrency, confidence threshold) live in Settings > AI & Models;
+- Scan engine settings (model, workers, concurrency, confidence threshold) live in Settings > AI & models;
   applied at runtime via `POST /api/scan-config`; `GET /api/scan-config` returns current config
-- Overview dashboard auto-refreshes every 10 s; also refreshes on tab switch
-- Logs tab: filter by source, level, or text; red row tint for findings
-- GraphQL tab: fused Schema Explorer + Query Builder (endpoint picker + filterable operation
+- The Overview refreshes every 5 s while it is open
+- Logs (Overview > Logs): filter by source, level, or text; red row tint for findings
+- GraphQL (Test > GraphQL): fused Schema Explorer + Query Builder (endpoint picker + filterable operation
   list on the left; schema-driven query/variables editor + Send to Repeater/Fuzzer on the
   right; manual re-introspect + manual endpoint add in the same sidebar), plus a Fuzzer
   (variable extraction + payload cross-product, run/poll/stop like Intruder). Explorer and
   Builder were fused because picking an operation and re-running introspection both update the
   same editor pane.
-- **Plugin-gated tab pattern**: a top-level tab's visibility can be tied to a plugin's enabled
+- **Plugin-gated view pattern**: a view's visibility can be tied to a plugin's enabled
   state — frontend-only, no backend wiring. `loadPlugins()` calls a `_gql`-prefixed visibility
   helper after fetching `/api/plugins`; called eagerly from `ws.onopen` (not just when the
-  Plugins tab is opened) so the tab hides/shows correctly from the first page load. See
+  Plugins view is opened) so the view hides/shows correctly from the first page load. See
   `_gqlTabVisibility()` for the concrete example.
 
 ---

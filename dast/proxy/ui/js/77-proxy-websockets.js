@@ -1,4 +1,4 @@
-// Proxy > WebSockets sub-tab: captured WS connections relayed by the proxy,
+// Traffic > WebSockets: captured WS connections relayed by the proxy,
 // their messages, and a replay/tamper box that reopens the socket with the
 // captured handshake headers (POST /api/websocket/replay). The backend refuses
 // out-of-scope targets before sending anything; the refusal is shown here.

@@ -5,7 +5,7 @@ The interceptor runs silently in background capturing all network traffic.
 When the user closes the browser or presses Ctrl+C, the captured session
 is persisted to disk and can be attacked immediately or replayed later.
 
-This mirrors a "Proxy > HTTP history" workflow:
+This mirrors a "Traffic > History" workflow:
   1. Browse the app as a real user
   2. Every request/response is recorded
   3. Selected (or all) endpoints are sent to the attack engine

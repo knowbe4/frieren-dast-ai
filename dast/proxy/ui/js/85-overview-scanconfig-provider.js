@@ -576,7 +576,6 @@ window.addEventListener('unhandledrejection', function(ev) {
   }).catch(() => {});
 });
 
-loadOverview();
 setInterval(() => { if (isView('overview', 'summary') && !document.hidden) loadOverview(); }, 5000);
 
 // ── Noise governor status (3-G) ───────────────────────────────────────────────

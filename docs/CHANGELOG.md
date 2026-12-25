@@ -128,6 +128,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   proxy stops.
 
 ### Fixed
+- **injection missed after two clean endpoints (`dast/ai/coordinator.py`)** — a class with no signal on two paths
+  of a host was dropped for the rest of it, so a SQL injection on the third endpoint was reported as safe. SQL,
+  command, path, XPath, LDAP, NoSQL and template injection now always run where a parameter of the endpoint fits
+  them. After two clean paths they start behind the short agents and do not repeat the headers and cookies they
+  already tried on that host. On the local lab a clean endpoint scanned after that point takes 22-24 s with an id
+  parameter and 35 s with a text one, instead of 12 s.
+- **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what
+  was not tested and why (no signal on other paths, blocked by a firewall, no time left) next to `safe`.
 - **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.
 - **source file viewer** — its Close button left the page covered.
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that

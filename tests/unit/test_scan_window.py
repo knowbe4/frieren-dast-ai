@@ -323,7 +323,7 @@ def test_scan_cut_by_closing_time_runs_again_when_the_window_opens(monkeypatch) 
             close(monkeypatch)
             await asyncio.sleep(30)
         return SimpleNamespace(findings=[], observations=[], agents_ran=[], suggested_followups=[],
-                               blockers=[], needs=[], agent_runs=[])
+                               blockers=[], needs=[], agent_runs=[], not_tested={})
     monkeypatch.setattr("dast.scanners.active_checks.run_active_checks", checks)
 
     queue_state = ScanQueueState()

@@ -27,6 +27,14 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def not_tested_note(not_tested: dict[str, str]) -> str:
+    """One line for the classes that a scan left out, grouped by the reason."""
+    by_reason: dict[str, list[str]] = {}
+    for attack_type, why in sorted(not_tested.items()):
+        by_reason.setdefault(why, []).append(attack_type)
+    return "; ".join(f"Not tested: {', '.join(types)} ({why})" for why, types in by_reason.items())
+
+
 async def mine_params_for_entry(runner: "ProxyRunner", entry, proxy_url: str) -> int:
     """
     Run deterministic hidden-parameter mining against a single captured
@@ -428,6 +436,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                             "suggested_followups": list(outcome.suggested_followups),
                             "blockers": list(outcome.blockers),
                             "needs": list(outcome.needs),
+                            "not_tested": dict(outcome.not_tested),
                             "observations": [
                                 {"attack_type": o.attack_type, "kind": o.kind,
                                  "signal": (o.signal or "")[:160]}
@@ -455,6 +464,9 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
 
             # Update any stub imported findings on this entry to reflect scan outcome
             update_import_stubs(entry, bool(findings))
+            left_out = not_tested_note(outcome.not_tested)
+            if left_out:
+                log_event("scan-worker", "info", left_out, url=entry.url, source="agent")
 
             if findings:
                 for f in findings:
@@ -545,13 +557,13 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                                       f"Checking a similar endpoint for {variant.attack_type} "
                                       f"({variant.why}): {variant.entry.method} {variant.entry.url}",
                                       url=variant.entry.url, source="agent")
-                qs.finish(entry_id, len(findings), "vulnerable")
+                qs.finish(entry_id, len(findings), "vulnerable", left_out)
             else:
                 runner._store.add_finding(entry_id, {}, "safe")
                 log_event("scan-worker", "info", "Scan complete — no findings",
                           url=entry.url, source="agent")
                 logger.info("Active scan: safe", url=entry.url)
-                qs.finish(entry_id, 0, "safe")
+                qs.finish(entry_id, 0, "safe", left_out)
 
     # Tracks normalised path patterns already queued in AI mode this session
     # e.g. ("GET", "api.x.com", "/users/{id}") — avoids scanning 100 user IDs

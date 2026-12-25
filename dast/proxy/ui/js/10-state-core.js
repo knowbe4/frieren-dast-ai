@@ -601,7 +601,8 @@ function connect() {
         const n = (entry.findings || []).length;
         showToast(`AI scan: ${n} finding${n !== 1 ? 's' : ''} — ${method} ${path}`, false);
       } else if (entry.scan_result === 'safe') {
-        showToast(`AI scan: no findings — ${method} ${path}`, false);
+        const left = Object.keys(entry.scan_outcome?.not_tested || {}).length;
+        showToast(`AI scan: no findings${left ? `, ${left} class${left !== 1 ? 'es' : ''} not tested` : ''} — ${method} ${path}`, false);
       }
     }
   };

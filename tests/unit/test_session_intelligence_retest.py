@@ -83,9 +83,9 @@ def _target(path: str) -> CheckTarget:
 
 class TestSelectorReTest:
     def test_suppressed_type_skipped_then_retested(self) -> None:
-        intel = _suppressed("sqli")
+        intel = _suppressed("xss")  # injection classes are not skipped where a param fits
         picks = [
-            "sqli" in _select_attack_types_for_params(_target(f"/item{i}"), intel)
+            "xss" in _select_attack_types_for_params(_target(f"/item{i}"), intel)
             for i in range(_SUPPRESSED_RETEST_EVERY)
         ]
         assert picks == [False] * (_SUPPRESSED_RETEST_EVERY - 1) + [True]

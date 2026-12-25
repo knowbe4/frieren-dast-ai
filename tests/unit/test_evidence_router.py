@@ -73,17 +73,24 @@ def test_already_tested_endpoint_is_dropped():
     assert route(ev).recommend == []  # endpoint already scanned
 
 
-def test_confirmed_and_ineffective_are_excluded():
+def test_injection_class_is_recommended_whatever_other_endpoints_showed():
     intel = SimpleNamespace(consistently_ineffective_types=lambda: {"sqli"})
+    plan = route(RouterEvidence(call_edges=[_edge("https://h/api/u", "id", "123")], host_intel=intel))
+    assert ("run_scan", "sqli") in _kinds(plan)
+    assert plan.avoid == []
+
+
+def test_confirmed_and_ineffective_are_excluded():
+    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor"})
     ev = RouterEvidence(
         call_edges=[_edge("https://h/api/u", "id", "123")],
         host_intel=intel,
     )
     plan = route(ev)
-    # sqli ruled out host-wide, but idor still recommended
-    assert ("run_scan", "sqli") not in _kinds(plan)
-    assert ("idor_probe", "idor") in _kinds(plan)
-    assert any(a.attack_type == "sqli" for a in plan.avoid)
+    # idor ruled out host-wide, but sqli still recommended
+    assert ("idor_probe", "idor") not in _kinds(plan)
+    assert ("run_scan", "sqli") in _kinds(plan)
+    assert any(a.attack_type == "idor" for a in plan.avoid)
 
 
 def test_empty_evidence_is_empty_plan():

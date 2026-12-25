@@ -168,6 +168,37 @@ async def test_xss_takes_no_time_from_the_injection_agents(registry, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_prompt_injection_does_not_wait_for_the_injection_agents(registry, monkeypatch):
+    """Run last on a chat with three text fields, it never started before the scan time ended."""
+    monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay", _no_delay)
+    order: list[str] = []
+
+    class _Slow(_Agent):
+        name, attack_type = "sqli", "sqli"
+
+        async def run(self, target, client, collaborator=None):
+            await asyncio.sleep(0.05)
+            order.append("sqli done")
+            return []
+
+    class _Llm(_Agent):
+        name, attack_type = "llm_injection", "llm_injection"
+
+        async def run(self, target, client, collaborator=None):
+            order.append("llm_injection starts")
+            return []
+
+    Coordinator.register(_Slow)
+    Coordinator.register(_Llm)
+    intel = SessionIntelligence()
+    for path in ("/a", "/b"):
+        intel.get("lab.test").record_scan_result("llm_injection", found=False, path=path, params=("q",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_lab)) as client:
+        await _scan("/llm/chat?q=tea", intel, client)
+    assert order == ["llm_injection starts", "sqli done"]
+
+
+@pytest.mark.asyncio
 async def test_an_agent_cut_off_halfway_is_named(registry, monkeypatch):
     monkeypatch.setattr("dast.scanners.active_checks._get_probe_delay", _no_delay)
 
@@ -262,6 +293,7 @@ def _post(body: str, content_type: str = _FORM["content-type"]) -> CheckTarget:
     ("host_header", _target("/invite")),
     ("hpp", _target("/x?role=reader")),
     ("deserialization", _post("state_blob=abc")),
+    ("llm_injection", _post('{"model": "openai"}', "application/json")),
 ])
 def test_a_flaw_of_one_handler_is_looked_for_on_every_handler(attack_type, target):
     intel = _missed(attack_type, params=("id", "q", "ref", "url", "next", "address", "coupon", "pin",

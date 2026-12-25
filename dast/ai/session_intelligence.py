@@ -43,11 +43,11 @@ _CONSISTENT_INEFFECTIVE_MIN_PATHS = 2
 # The host-wide record may put these classes behind the other agents, never leave them out
 # where the request calls for them. Left out of this list on purpose: what the server, a
 # proxy or shared middleware decides for the whole host (cors, jwt, cache_poisoning,
-# rate_limit_trust...), and llm_injection, which sends over 150 requests per endpoint.
+# rate_limit_trust...).
 ENDPOINT_LOCAL_CLASSES = frozenset({
     # a parameter reaches an interpreter, a page or a fetch
     "sqli", "cmdi", "lfi", "xpath", "ldap", "nosql", "ssti", "xss", "ssrf", "open_redirect", "xxe",
-    "prototype_pollution", "deserialization", "hpp",
+    "prototype_pollution", "deserialization", "hpp", "llm_injection",
     # a check that one handler forgot
     "idor", "cross_session_idor", "bfla", "authz_ladder", "auth_bypass", "csrf", "race_condition", "type_juggling",
     # what one answer contains

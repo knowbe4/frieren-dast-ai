@@ -139,8 +139,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   loose comparison, parameter pollution, deserialization, host header injection, DOM clobbering and secrets in an
   answer. They now run on every endpoint whose request calls for them. On the local lab a later clean endpoint gets 6
   more requests (2 s) with an id parameter, about 38 (18 s) with a text one and 50 (8 s) with a URL. XSS runs last
-  there, so that a form with several fields still has time for the injection classes. CORS, JWT, cache poisoning,
-  rate limit trust and prompt injection are still left out after two clean endpoints, and named.
+  there, so that a form with several fields still has time for the injection classes. CORS, JWT, cache poisoning and
+  rate limit trust are still left out after two clean endpoints, and named.
+- **prompt injection missed after two clean endpoints** — it now runs on every chat-like endpoint too, next to the
+  other classes. It sends up to 158 more requests there, so a clean chat endpoint uses the whole scan time (120 s) and
+  XSS may not finish; with several text fields SQL, NoSQL and command injection may not finish either. The result
+  names them.
 - **an agent cut off halfway was not mentioned** — when the scan time ends before a class is finished, the result
   now says so.
 - **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what

@@ -394,7 +394,8 @@ _SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "s
 _STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
 # On a host where it found nothing twice, xss waits for every other agent: it sends about 34
 # requests per text field, and on a form with three fields the scan time ended before sqli
-# and cmdi were done.
+# and cmdi were done. llm_injection is not here although it sends more: only chat-like endpoints
+# get it, and on one with three text fields the scan time ended before it could start.
 _LAST_WHEN_BEHIND = frozenset({"xss"})
 
 # Classes that one canary request cannot rule out: a blind flaw shows nothing in the answer,

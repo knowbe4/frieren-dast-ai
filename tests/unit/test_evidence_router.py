@@ -81,17 +81,19 @@ def test_injection_class_is_recommended_whatever_other_endpoints_showed():
 
 
 def test_confirmed_and_ineffective_are_excluded():
-    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor", "llm_injection"})
+    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor", "llm_injection", "jwt"})
+    hyp = SimpleNamespace(attack_type="jwt", endpoint="https://h/api/u", parameter="", rationale="", priority="high")
     ev = RouterEvidence(
         call_edges=[_edge("https://h/api/u", "id", "123")],
         llm_endpoints=[("https://h/v1/chat", "/v1/chat")],
+        app_profile=SimpleNamespace(vuln_hypotheses=[hyp]),
         host_intel=intel,
     )
     plan = route(ev)
-    # llm_injection ruled out host-wide; idor is a flaw of one handler, so it stays
-    assert ("run_scan", "llm_injection") not in _kinds(plan)
-    assert {("idor_probe", "idor"), ("run_scan", "sqli")} <= _kinds(plan)
-    assert [a.attack_type for a in plan.avoid] == ["llm_injection"]
+    # jwt ruled out host-wide; idor and llm_injection are flaws of one handler, so they stay
+    assert ("run_scan", "jwt") not in _kinds(plan)
+    assert {("idor_probe", "idor"), ("run_scan", "sqli"), ("run_scan", "llm_injection")} <= _kinds(plan)
+    assert [a.attack_type for a in plan.avoid] == ["jwt"]
 
 
 def test_empty_evidence_is_empty_plan():

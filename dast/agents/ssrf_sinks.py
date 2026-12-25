@@ -134,6 +134,12 @@ _REFUSED_RE = re.compile(
     r"failed to connect to|couldn'?t connect to|failed to establish a new connection", re.IGNORECASE)
 # The same in a system that writes its messages in another language.
 _REFUSED_CODE_RE = re.compile(r"\b(?:Errno (?:61|111)|WinError 10061|10061)\b")
+# A client that refuses a port by itself (Chrome's ERR_UNSAFE_PORT, a "disallowed port"
+# error) answers with a stable page that is NOT connection-refused, so it reads as a port
+# that is open when nothing listens. Treat such an answer as no answer at all.
+_CLIENT_BLOCK_RE = re.compile(
+    r"ERR_UNSAFE_PORT|unsafe port|disallowed port|port number .*disallowed|"
+    r"port \d+ (?:is )?(?:not allowed|disallowed|blocked)|blocked for security", re.IGNORECASE)
 
 # Every HTTP library of the browser family refuses a list of ports by itself (22, 25, 135,
 # 389, ...), which looks like a difference made by the port. None of those is used here.
@@ -200,6 +206,8 @@ async def compare_loopback_ports(fetch: Fetch, baseline_text: Optional[str]) -> 
         response = await fetch(url)
         if response is None or _shape(response, url) == closed_shape:
             continue
+        if _CLIENT_BLOCK_RE.search(response.text or ""):
+            continue    # the client blocked the port itself; nothing is listening
         again = await fetch(url)
         if again is not None and _shape(again, url) == _shape(response, url):
             answering.append(port)

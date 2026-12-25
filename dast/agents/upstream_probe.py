@@ -104,12 +104,17 @@ async def _examine(upstream: MockUpstream, send_value: SendValue, selector: Back
     outcome = _Outcome()
     redirects = (False,) if selector.carries_url else (False, True)
     for redirect in redirects:
+        before = len(upstream.requests)
         token, stage_url = upstream.new_stage()
         response = await _ask(upstream, send_value, selector, Plan(url=stage_url, redirect=redirect))
-        # The target may answer before its worker has fetched anything.
-        if not await upstream.wait_for(lambda: upstream.requests, _CONTACT_WAIT_S):
-            return None
-        followed = await upstream.wait_for(lambda: upstream.stages[token], 0.5)
+        # Wait for a request from THIS pass, not one the previous pass already left behind
+        # (upstream.requests is non-empty on the redirect pass, so a bare truthiness check
+        # would return at once and only give the slow redirect-follow 0.5s to arrive).
+        if not await upstream.wait_for(lambda: len(upstream.requests) > before, _CONTACT_WAIT_S):
+            if before == 0:
+                return None     # the target never contacted the backend at all
+            continue            # it reached us earlier but did not act on this plan
+        followed = await upstream.wait_for(lambda: upstream.stages[token], _CONTACT_WAIT_S)
         outcome.response = outcome.response or response
         if followed:
             outcome.followed = "redirect" if redirect else "document"

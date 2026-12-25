@@ -268,6 +268,17 @@ async def test_ports_are_not_reported_without_a_connection(portal):
     assert await compare_loopback_ports(_server(portal), "ok") is None
 
 
+async def test_a_port_the_client_blocks_itself_is_not_reported_open():
+    # 445/3389 come back with the client's OWN "unsafe port" page (not connection-refused),
+    # which differs from the closed ports — but nothing is listening, the client blocked it.
+    # No clean refusal signal on the closed ports, so only a wrongly-counted port could flag.
+    def portal(url: str) -> str:
+        if re.search(r":(?:445|3389)/", url):
+            return "net::ERR_UNSAFE_PORT the port number was disallowed"
+        return "backend unavailable"
+    assert await compare_loopback_ports(_server(portal), "ok") is None
+
+
 def test_metadata_that_asks_for_its_header_was_reached():
     assert metadata_structure('{"error":"Bad request. Required metadata header not specified"}') \
         == "azure_metadata_header_required"

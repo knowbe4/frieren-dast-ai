@@ -163,7 +163,7 @@ async def _prime_session(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
     try:
         async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
                                      follow_redirects=True, timeout=15,
-                                         event_hooks=redirect_guard()) as client:
+                                     event_hooks=redirect_guard()) as client:
             resp = await client.request(method, url, headers=headers)
             status = resp.status_code
             try:

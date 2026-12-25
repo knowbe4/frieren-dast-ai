@@ -10,6 +10,9 @@ async function loadOverview() {
   } catch (e) {
     _ovSet('ov-todo', `<div class="ov-row"><span class="tag warn">Not updated</span><span class="grow">The dashboard did not answer.</span>
       <button class="tbtn" onclick="loadOverview()">Try again</button></div>`);
+    // Do not leave the other panels showing stale numbers next to the "Not updated" row.
+    ['ov-findings', 'ov-severity', 'ov-activity', 'ov-agents'].forEach(id => _ovSet(id, '<p class="ov-calm">Not updated.</p>'));
+    _ovSet('ov-agents-count', '—');
     return;
   }
   _buildIssuesList();

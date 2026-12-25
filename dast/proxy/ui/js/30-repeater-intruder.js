@@ -594,7 +594,11 @@ function itrResultToRepeater(index) {
   const row = _itrResults[index];
   if (!row || !_itrSent) return;
   const payload = String(row.payload ?? ''), marker = /§[^§]*§/;
-  const body = marker.test(_itrSent.body) ? _itrSent.body.replace(marker, () => payload) : _itrSent.body || payload;
-  repNewTab({ ..._itrSent, body, label: `Payload ${row.n}` });
+  const sub = s => (typeof s === 'string' && marker.test(s)) ? s.replace(marker, () => payload) : s;
+  // The injection point may sit in the URL, a header or the body. Substitute wherever
+  // the marker is; only fall back to using the payload AS the body when none carries one.
+  const anyMarker = [_itrSent.url, _itrSent.headers, _itrSent.body].some(s => typeof s === 'string' && marker.test(s));
+  const body = anyMarker ? sub(_itrSent.body) : (_itrSent.body || payload);
+  repNewTab({ ..._itrSent, url: sub(_itrSent.url), headers: sub(_itrSent.headers), body, label: `Payload ${row.n}` });
   navigate('test', 'repeater');
 }

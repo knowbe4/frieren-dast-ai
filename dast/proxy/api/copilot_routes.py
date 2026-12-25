@@ -448,17 +448,18 @@ def make_router(ctx: DashboardContext) -> APIRouter:
         session["status"] = "idle"
         return {"ok": True}
 
+    @router.delete("/api/copilot/sessions")
+    async def clear_sessions():
+        """Remove every copilot conversation and its persisted snapshot, so the
+        list does not fill back up with old runs after a restart."""
+        return {"ok": True, "removed": service.remove_all_sessions()}
+
     @router.delete("/api/copilot/session/{sid}")
     async def delete_session(sid: str):
-        """Cancel, close browser, and remove a copilot session."""
-        session = service.get(sid)
-        if session is None:
+        """Cancel, close the browser, remove the session, and delete its snapshot
+        so it does not reappear after a restart."""
+        if not service.remove_session(sid):
             return JSONResponse({"error": "session not found"}, status_code=404)
-        task: Optional[asyncio.Task] = session.get("_task")
-        if task and not task.done():
-            task.cancel()
-        service._cleanup_session(session)
-        service._sessions.pop(sid, None)
         return {"ok": True, "session_id": sid}
 
     @router.websocket("/ws/copilot")

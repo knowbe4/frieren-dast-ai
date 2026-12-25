@@ -2125,6 +2125,7 @@
     <div style="width:230px;min-width:230px;border-right:1px solid var(--bdr);display:flex;flex-direction:column;overflow:hidden">
       <div style="padding:10px 12px;border-bottom:1px solid var(--bdr);display:flex;gap:8px;align-items:center">
         <span style="font-weight:600;font-size:var(--fs-base);flex:1">Conversations</span>
+        <button class="tbtn" id="cp-clear-all" onclick="cpClearSessions()" title="Remove every conversation and its saved snapshot">Clear all</button>
         <button class="tbtn pri" onclick="cpNewChat()" title="Start a new conversation">New</button>
       </div>
       <div id="cp-session-list" style="flex:1;overflow-y:auto"></div>

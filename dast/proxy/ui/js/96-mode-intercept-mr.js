@@ -360,6 +360,10 @@ function showAddMrForm() {
     document.getElementById('mr-comment').value = '';
     const h = document.getElementById('mr-host');   if (h) h.value = '';
     const u = document.getElementById('mr-url-regex'); if (u) u.value = '';
+    const enc = document.getElementById('mr-encoding'); if (enc) enc.value = 'raw';
+    const ts = document.getElementById('mr-test-sample'); if (ts) ts.value = '';
+    const res = document.getElementById('mr-test-result'); if (res) res.style.display = 'none';
+    onMrTypeChange();
   }
 }
 
@@ -372,9 +376,14 @@ function onMrTypeChange() {
   if (m) m.placeholder = hmac ? 'Signature header, e.g. X-Signature' : 'e.g. Authorization: .*';
   if (r) r.placeholder = hmac ? 'Message: {method} {path} {query} {body} {header:X-Ts}' : 'e.g. Authorization: Bearer token123';
   if (hmac) document.getElementById('mr-scope').value = 'request';
+  const t = document.getElementById('mr-type').value;
+  const encWrap = document.getElementById('mr-encoding-wrap');
+  if (encWrap) encWrap.style.display = (t === 'body' || t === 'url') ? '' : 'none';
 }
 
-async function saveMrRule() {
+// Build a rule object from the add-form fields. `includeSecrets` pulls the HMAC
+// key (consumed on save; left out of the validate/test call).
+function _mrRuleFromForm(includeSecrets) {
   const rule = {
     enabled: true,
     scope:   document.getElementById('mr-scope').value,
@@ -383,17 +392,67 @@ async function saveMrRule() {
     replace: document.getElementById('mr-replace').value,
     comment: document.getElementById('mr-comment').value.trim(),
   };
+  const enc = document.getElementById('mr-encoding');
+  if (enc && enc.value && enc.value !== 'raw' && (rule.type === 'body' || rule.type === 'url')) {
+    rule.encoding = enc.value;
+  }
   const h = document.getElementById('mr-host');
   const u = document.getElementById('mr-url-regex');
   if (h && h.value.trim()) rule.host = h.value.trim();
   if (u && u.value.trim()) rule.url_regex = u.value.trim();
   if (rule.type === 'hmac') {
-    rule.hmac_key = document.getElementById('mr-hmac-key').value;
+    if (includeSecrets) rule.hmac_key = document.getElementById('mr-hmac-key').value;
     rule.hmac_alg = document.getElementById('mr-hmac-alg').value;
     rule.hmac_encoding = document.getElementById('mr-hmac-enc').value;
     rule.hmac_prefix = document.getElementById('mr-hmac-prefix').value;
-    document.getElementById('mr-hmac-key').value = '';
   }
+  return rule;
+}
+
+async function testMrRule() {
+  const rule = _mrRuleFromForm(false);
+  const box = document.getElementById('mr-test-result');
+  const sampleRaw = (document.getElementById('mr-test-sample') || {}).value || '';
+  const payload = { ...rule };
+  const s = sampleRaw.trim();
+  if (s) {
+    // A short token is treated as a history entry id; anything else as a raw body.
+    if (/^[A-Za-z0-9_-]{1,40}$/.test(s)) payload.entry_id = s;
+    else payload.sample = { method: 'POST', url: 'http://sample/', body: sampleRaw };
+  }
+  const r = await fetch('/api/settings/match-replace/validate', {
+    method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify(payload)
+  });
+  const d = await r.json().catch(() => ({}));
+  if (box) box.style.display = 'block';
+  if (!r.ok) { if (box) box.textContent = `error: ${d.error || r.status}`; return; }
+  if (!d.valid) { if (box) box.textContent = `invalid: ${d.error}`; return; }
+  let out = 'valid ✓';
+  const p = d.preview;
+  if (p) {
+    out += `\nmatched: ${p.matched}   changed: ${p.fired}`;
+    if (p.fired && p.before && p.after) {
+      if (p.before.body !== p.after.body) {
+        out += `\n\n- body (before): ${p.before.body}\n+ body (after):  ${p.after.body}`;
+      }
+      if (p.before.url !== p.after.url) {
+        out += `\n\n- url (before): ${p.before.url}\n+ url (after):  ${p.after.url}`;
+      }
+      if (JSON.stringify(p.before.headers) !== JSON.stringify(p.after.headers)) {
+        out += `\n\nheaders changed (before→after):\n- ${JSON.stringify(p.before.headers)}\n+ ${JSON.stringify(p.after.headers)}`;
+      }
+    } else if (!p.fired) {
+      out += p.matched ? '\n(rule matched scope but changed nothing — check the pattern/encoding)'
+                       : '\n(rule did not match this sample — check host/url/method/status matchers)';
+    }
+  } else if (s) {
+    out += '\n(no preview — sample could not be loaded)';
+  }
+  if (box) box.textContent = out;
+}
+
+async function saveMrRule() {
+  const rule = _mrRuleFromForm(true);
   if (!rule.match && rule.type !== 'header') {
     showToast('Match regex is required for body/url rules'); return;
   }
@@ -405,6 +464,8 @@ async function saveMrRule() {
     showToast(`Rule rejected: ${err.error || r.status}`);
     return;
   }
+  const keyEl = document.getElementById('mr-hmac-key'); if (keyEl) keyEl.value = '';
+  const res = document.getElementById('mr-test-result'); if (res) res.style.display = 'none';
   document.getElementById('add-mr-form').style.display = 'none';
   await loadMatchReplace();
   showToast('Match & Replace rule added');
@@ -466,7 +527,7 @@ function _renderMrTable() {
                onchange="toggleMrRule(${jsArg(r.id)}, this.checked)">
       </td>
       <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.scope)}</td>
-      <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.type)}</td>
+      <td style="padding:3px 8px;white-space:nowrap;font-size:11px">${esc(r.type)}${(r.encoding && r.encoding !== 'raw') ? `<span style="font-size:9px;color:var(--acc);display:block" title="matches the ${esc(r.encoding)} body">${esc(r.encoding)}</span>` : ''}</td>
       <td style="padding:3px 8px;font-size:11px;font-family:monospace;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.match)}">${esc(r.match) || '<em style="color:var(--txt2)">any</em>'}</td>
       <td style="padding:3px 8px;font-size:11px;font-family:monospace;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.replace)}">${esc(r.replace)}</td>
       <td style="padding:3px 8px;font-size:10px;color:var(--txt2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${_mrMatchers(r)}</td>

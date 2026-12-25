@@ -228,7 +228,7 @@ class TestApi:
         from dast.proxy.api.settings_routes import make_router
 
         ctx = SimpleNamespace(settings=ps, scan_queue_state=None,
-                              mcp_last_heartbeat=[0.0], _scan_cfg={})
+                              mcp_last_heartbeat=[0.0], _scan_cfg={}, store=None)
         app = FastAPI()
         app.include_router(make_router(ctx))
         return TestClient(app)
@@ -259,6 +259,143 @@ class TestApi:
         assert r.status_code == 200
         (rule,) = ps.get_match_replace()
         assert rule["enabled"] is False
+
+    def test_nested_rule_body_returns_422(self, ps):
+        c = self._client(ps)
+        r = c.post("/api/settings/match-replace", json={"rule": _rule()})
+        assert r.status_code == 422
+        assert "top level" in r.json()["error"]
+        assert ps.get_match_replace() == []        # nothing created
+
+    def test_delete_by_path_param(self, ps):
+        c = self._client(ps)
+        rid = c.post("/api/settings/match-replace", json=_rule()).json()["rule"]["id"]
+        r = c.delete(f"/api/settings/match-replace/{rid}")
+        assert r.status_code == 200
+        assert ps.get_match_replace() == []
+
+    def test_delete_by_path_unknown_is_404(self, ps):
+        c = self._client(ps)
+        r = c.delete("/api/settings/match-replace/nope")
+        assert r.status_code == 404
+
+    def test_validate_endpoint_valid_with_sample(self, ps):
+        c = self._client(ps)
+        r = c.post("/api/settings/match-replace/validate", json={
+            **_rule(type="body", encoding="url-decoded",
+                    match=r"tmpname=[^&]*", replace="tmpname=PWN"),
+            "sample": {"method": "POST", "url": "https://a.com/u",
+                       "body": "uploader-0-tmpname%3Dabc"},
+        })
+        assert r.status_code == 200
+        body = r.json()
+        assert body["valid"] is True
+        assert body["preview"]["fired"] is True
+        assert "tmpname%3DPWN" in body["preview"]["after"]["body"]
+
+    def test_validate_endpoint_invalid_regex(self, ps):
+        c = self._client(ps)
+        r = c.post("/api/settings/match-replace/validate", json=_rule(match="("))
+        assert r.status_code == 200
+        assert r.json()["valid"] is False
+
+
+# ── encoding-aware body/url rules (form-upload engagement) ────────────────────
+
+class TestEncoding:
+    def test_url_decoded_body_matches_decoded_and_re_encodes(self, ps):
+        # Body uses single-URL-encoded form delimiters (%3D for =, %26 for &);
+        # the operator writes the pattern against the DECODED view.
+        ps.add_match_replace(_rule(
+            type="body", encoding="url-decoded",
+            match=r"tmpname=[^&]*", replace="tmpname=../../../etc/passwd"))
+        body = b"uploader-0-tmpname%3Dabc%26uploader-0-name%3Dx.txt"
+        _, _, out, fired = ps.apply_to_request(
+            "https://a.com/upload", {}, body, method="POST")
+        assert fired  # rule changed something
+        # The injected value is re-encoded: '/' → %2F, '=' → %3D, '&' → %26.
+        assert b"tmpname%3D..%2F..%2F..%2Fetc%2Fpasswd" in out
+        assert b"uploader-0-name%3Dx.txt" in out
+
+    def test_double_url_decoded_round_trip(self, ps):
+        ps.add_match_replace(_rule(
+            type="body", encoding="double-url-decoded",
+            match=r"val", replace="PWN"))
+        body = b"name%253Dval"           # '=' encoded twice
+        _, _, out, fired = ps.apply_to_request(
+            "https://a.com/", {}, body, method="POST")
+        assert fired
+        assert out == b"name%253DPWN"     # re-encoded the same two passes
+
+    def test_no_match_leaves_encoded_body_byte_for_byte(self, ps):
+        # A rule that does NOT match must not re-encode (no silent corruption).
+        ps.add_match_replace(_rule(
+            type="body", encoding="url-decoded",
+            match=r"DOES_NOT_EXIST", replace="x"))
+        body = b"a%3Db%26c%3Dd"
+        _, _, out, fired = ps.apply_to_request(
+            "https://a.com/", {}, body, method="POST")
+        assert not fired
+        assert out == body
+
+    def test_raw_encoding_is_unchanged_behaviour(self, ps):
+        ps.add_match_replace(_rule(type="body", match=r"abc", replace="xyz"))
+        _, _, out, fired = ps.apply_to_request(
+            "https://a.com/", {}, b"abc%3D1", method="POST")
+        assert fired and out == b"xyz%3D1"   # raw: %3D untouched
+
+
+class TestEncodingValidation:
+    def test_invalid_encoding_rejected(self, ps):
+        with pytest.raises(ValueError, match="encoding"):
+            ps.add_match_replace(_rule(type="body", encoding="rot13", match="x"))
+
+    def test_encoding_on_header_rule_rejected(self, ps):
+        with pytest.raises(ValueError, match="body/url"):
+            ps.add_match_replace(_rule(type="header", encoding="url-decoded"))
+
+    def test_encoding_allowed_on_url_rule(self, ps):
+        rule = ps.add_match_replace(_rule(type="url", encoding="url-decoded", match="x"))
+        assert rule["encoding"] == "url-decoded"
+
+    def test_legacy_rule_defaults_encoding_raw(self, monkeypatch, tmp_path):
+        import json
+        cfg = tmp_path / "proxy-settings.json"
+        cfg.write_text(json.dumps({"match_replace": [
+            {"scope": "request", "type": "body", "match": "a", "replace": "b"}]}))
+        monkeypatch.setattr(ps_mod, "_SETTINGS_PATH", cfg)
+        monkeypatch.setattr(ProxySettings, "_load", _REAL_LOAD)
+        s = ProxySettings()
+        (rule,) = s.get_match_replace()
+        assert rule["encoding"] == "raw"
+
+
+class TestDryRun:
+    def test_valid_rule_with_sample_preview(self, ps):
+        res = ps.dry_run_match_replace(
+            _rule(type="body", encoding="url-decoded",
+                  match=r"tmpname=[^&]*", replace="tmpname=PWN"),
+            sample={"method": "POST", "url": "https://a.com/u",
+                    "body": "uploader-0-tmpname%3Dabc"})
+        assert res["valid"] is True
+        assert res["preview"]["matched"] is True
+        assert res["preview"]["fired"] is True
+        assert "tmpname%3DPWN" in res["preview"]["after"]["body"]
+
+    def test_invalid_rule_reports_error_without_preview(self, ps):
+        res = ps.dry_run_match_replace(_rule(match="("))
+        assert res["valid"] is False
+        assert "regex" in res["error"]
+        assert "preview" not in res
+
+    def test_matchers_block_preview_fired(self, ps):
+        # host matcher does not accept the sample → matched False, fired False
+        res = ps.dry_run_match_replace(
+            _rule(type="body", match="a", replace="b", host="other.com"),
+            sample={"method": "POST", "url": "https://a.com/", "body": "a"})
+        assert res["valid"] is True
+        assert res["preview"]["matched"] is False
+        assert res["preview"]["fired"] is False
 
 
 # ── entry trace field ────────────────────────────────────────────────────────

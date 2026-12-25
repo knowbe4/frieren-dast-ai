@@ -349,6 +349,8 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
     try:
         import httpx
 
+        from dast.scanners.redirect_guard import redirect_guard
+
         follow = bool(args.get("follow_redirects", True))
         request_body = body if method in ("POST", "PUT", "PATCH", "DELETE") else ""
         # Noise governor (3-G): copilot send_request is scanner-side traffic —
@@ -358,6 +360,7 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
         try:
             async with httpx.AsyncClient(
                 proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=follow, timeout=15,
+                event_hooks=redirect_guard(),
             ) as client:
                 resp = await client.request(
                     method, url, headers=headers or None,

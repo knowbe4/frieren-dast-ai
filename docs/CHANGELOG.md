@@ -86,6 +86,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   model no longer counts as proof of impact, so reports may show fewer findings as validated.
 
 ### Security
+- **dashboard: text from a target could run as script** — the "Explore" buttons of the app-context hypotheses put
+  the endpoint and the model's text into an inline handler without escaping. A script there could read the captured
+  traffic and drive the whole API.
+- **a visited site could reach services on this machine (`dast/scanners/redirect_guard.py`)** — the passive CORS
+  confirmation and the active plugins repeated a captured request, body included, and followed the site's
+  redirect, so a page could post to a service that only listens on loopback. They no longer follow redirects,
+  and the CORS confirmation repeats only GET, HEAD and OPTIONS. Senders that must follow them refuse to go from a
+  public site to an internal address, and the proxy does not carry Frieren's own requests to its dashboard.
+- **auto-scan: a public page could choose an internal target** — with AI mode on and no include rule in the scope,
+  a request that a public page made to an internal address was scanned. It now needs an explicit scan or a rule.
+- **dashboard: requests made by other sites are refused** — GET included, by `Sec-Fetch-Site`. Their answers could
+  not be read, but could be timed. `/docs` and `/redoc`, which loaded a script from a CDN, are gone.
 - **collaborator: strict check of redirect targets (`dast/utils/internal_url.py`)** — names such as
   `localhost.example.com`, an encoded line break or a backslash passed as internal, which made it an open redirect.
 - **proxy: CA key and saved sessions are owner-only** — written as 0600, and older files are corrected

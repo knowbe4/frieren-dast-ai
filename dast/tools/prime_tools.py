@@ -29,6 +29,7 @@ from dast.session.auth_provider import scan_history_bearer
 from dast.tools.app_knowledge_tools import _cookie_header, _host_of
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
+from dast.scanners.redirect_guard import redirect_guard
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -82,7 +83,8 @@ async def _app_bearer(ctx: ToolContext, host: str, app: str, probe_path: str) ->
     if field:
         try:
             async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
-                                         follow_redirects=True, timeout=15) as client:
+                                         follow_redirects=True, timeout=15,
+                                         event_hooks=redirect_guard()) as client:
                 resp = await client.get(f"https://{host}/spa/session", headers={
                     "Cookie": _cookie_header(ctx, host),
                     "X-Requested-With": "XMLHttpRequest", "Accept": "application/json",
@@ -160,7 +162,8 @@ async def _prime_session(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
     set_cookie_strs: list = []
     try:
         async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
-                                     follow_redirects=True, timeout=15) as client:
+                                     follow_redirects=True, timeout=15,
+                                         event_hooks=redirect_guard()) as client:
             resp = await client.request(method, url, headers=headers)
             status = resp.status_code
             try:

@@ -762,7 +762,12 @@ async def _active_cors_probe(entry: "ProxyEntry", rule_id: str) -> Tuple[Optiona
     Send a repeat of the intercepted request with a crafted Origin header to
     produce a definitive before/after proof.  Returns (probe_request_text, probe_response_text)
     or (None, None) on any error.
+
+    Nobody asked for this request: it goes out because a page was visited. So it never
+    repeats one that changes state, and never follows where the site points.
     """
+    if entry.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+        return None, None
     try:
         import httpx
     except ImportError:
@@ -782,7 +787,7 @@ async def _active_cors_probe(entry: "ProxyEntry", rule_id: str) -> Tuple[Optiona
 
         body = entry.request_body or b""
 
-        async with httpx.AsyncClient(verify=False, timeout=10.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(verify=False, timeout=10.0, follow_redirects=False) as client:
             resp = await client.request(
                 method=entry.method,
                 url=entry.url,

@@ -373,7 +373,8 @@ def build_app(
     if store is not None and getattr(store, "session_intelligence", None) is not None:
         store.session_intelligence.escalation_sink = ctx.copilot.escalate_block
 
-    app = FastAPI(title="Frieren DAST-AI Proxy Dashboard")
+    # No /docs or /redoc: they run a script from a CDN on the origin that holds the history.
+    app = FastAPI(title="Frieren DAST-AI Proxy Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     # Loopback-Host + same-Origin guard: the dashboard has no login, so this is what
     # stops a website in the operator's browser from driving it (CSRF, cross-site
     # WebSocket reads of captured traffic, DNS rebinding). See origin_guard.py.

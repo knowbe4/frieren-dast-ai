@@ -524,6 +524,11 @@ class ProxySettings:
         with self._lock:
             return ext in self._hidden_ext
 
+    def has_include_scope(self) -> bool:
+        """Whether the operator named what may be tested. Without it, everything may."""
+        with self._lock:
+            return any(r.get("kind") == "include" and r.get("enabled", True) for r in self._scope_rules)
+
     def is_in_scope(self, url: str) -> bool:
         """
         Return True if url is in scope according to structured rules.

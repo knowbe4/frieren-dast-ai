@@ -26,6 +26,7 @@ from dast.session import subapp_map
 from dast.session.auth_provider import scan_history_bearer
 from dast.tools.base import Tool, register
 from dast.tools.context import ToolContext
+from dast.scanners.redirect_guard import redirect_guard
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -128,7 +129,8 @@ async def _get_app_token(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, An
         cookie = _cookie_header(ctx, host)
         try:
             async with httpx.AsyncClient(proxy=with_proxy_auth(ctx.proxy_url), verify=False,
-                                         follow_redirects=True, timeout=15) as client:
+                                         follow_redirects=True, timeout=15,
+                                         event_hooks=redirect_guard()) as client:
                 resp = await client.get(session_url, headers={
                     "Cookie": cookie, "X-Requested-With": "XMLHttpRequest",
                     "Accept": "application/json",

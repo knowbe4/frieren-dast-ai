@@ -463,13 +463,15 @@ async def _validate_http(
     try:
         import httpx
 
+        from dast.scanners.redirect_guard import redirect_guard
+
         headers = _build_request_headers(report, _sanitise_cookies(cookies or {}))
         # Only carry a body for methods that take one.
         request_body = prepared.body if method in _BODY_METHODS else ""
 
         async with httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{proxy_port}", verify=False, follow_redirects=True,
-            timeout=_HTTP_TIMEOUT_SECONDS, headers=headers,
+            timeout=_HTTP_TIMEOUT_SECONDS, headers=headers, event_hooks=redirect_guard(),
         ) as client:
             run.checks_run.append("http_request")
             response = await client.request(

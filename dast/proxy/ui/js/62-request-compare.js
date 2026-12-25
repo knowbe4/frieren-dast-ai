@@ -343,7 +343,9 @@ function _rcDiffHtml(left, right, part) {
   if (part === 'resp' && [...c.respHeaders, ...c.respBody].every(row => !row.changed && row.left === row.right) && c.status[0] === c.status[1]) {
     response += '<p class="rc-note">The two responses are the same.</p>';
   }
-  return part === 'resp' ? response : `<h4>Request</h4>${request}<h4>Response</h4>${response}`;
+  return part === 'resp' ? response
+    : `<section class="rc-block"><h4 class="rc-block-h rc-block-req">Request</h4>${request}</section>`
+    + `<section class="rc-block"><h4 class="rc-block-h rc-block-resp">Response</h4>${response}</section>`;
 }
 
 // The message as text, from the same fields the other modes show.

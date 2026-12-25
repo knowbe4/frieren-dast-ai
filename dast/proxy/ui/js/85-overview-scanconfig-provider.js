@@ -35,11 +35,14 @@ async function loadOverview() {
   _ovSet('ov-todo', todo.join('') || '<p class="ov-calm">Nothing is waiting for you.</p>');
 
   const top = open.slice(0, 8);
-  _ovSet('ov-findings', top.length ? top.map(item => `<button type="button" class="ov-row" data-entry-id="${esc(item.entryId)}" data-finding-idx="${item.index}"
+  _ovSet('ov-findings', top.length ? top.map(item => {
+    const where = item.host + (entries[item.entryId]?.path || '');
+    return `<button type="button" class="ov-row" data-entry-id="${esc(item.entryId)}" data-finding-idx="${item.index}"
       onclick="goToFinding(${jsArg(item.entryId)},${jsArg(item.f.title)})">
       <span class="fl-dot s${_SEV_CLASS[item.sev]}"></span><span class="ov-sev">${_SEV_LABEL[item.sev]}</span>
-      <span class="grow ov-title">${esc(item.f.title)}</span><span class="ov-host">${esc(item.host)}</span>
-      ${item.state === 'review' ? '<span class="tag warn">Needs review</span>' : ''}</button>`).join('')
+      <span class="grow ov-title">${esc(item.f.title)}</span><span class="ov-host" title="${esc(where)}">${esc(where)}</span>
+      ${item.state === 'review' ? '<span class="tag warn">Needs review</span>' : ''}</button>`;
+    }).join('')
       + (open.length > top.length ? `<button type="button" class="link" onclick="openFindings('open')">See all ${open.length}</button>` : '')
     : '<p class="ov-calm">No findings yet.</p>');
 

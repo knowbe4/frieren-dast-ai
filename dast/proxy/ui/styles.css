@@ -542,6 +542,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: var(--fs-sm); lin
 /* SHARED PIECES */
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--bdr); flex-shrink: 0; flex-wrap: wrap; }
 .toolbar input[type=search] { flex: 1 1 200px; max-width: 360px; }
+.toolbar .filter-select { font-weight: 600; color: var(--txt); border-color: var(--acc); box-shadow: inset 0 0 0 1px var(--acc); }
 .tag { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; }
 .tag.ok { background: var(--ok-bg); color: var(--ok-fg); }
 .tag.warn { background: var(--warn-bg); color: var(--warn-fg); }
@@ -624,6 +625,11 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: var(--fs-sm); lin
 .rc-head b { font-size: var(--fs-base); }
 .rc-head span { margin-left: 8px; color: var(--txt2); }
 .rc h4 { margin: 18px 0 6px; font-size: var(--fs-md); color: var(--txt); font-weight: 600; }
+.rc-block { border: 1px solid var(--bdr); border-radius: 8px; margin: 0 0 14px; overflow: hidden; }
+.rc .rc-block-h { margin: 0 0 4px; padding: 7px 12px; font-size: var(--fs-sm); font-weight: 700; letter-spacing: .5px; text-transform: uppercase;
+  background: var(--bg3); border-bottom: 1px solid var(--bdr); border-left: 3px solid var(--bdr); }
+.rc .rc-block-req { border-left-color: var(--acc); }
+.rc .rc-block-resp { border-left-color: var(--acc2); }
 .rc h5 { margin: 12px 0 3px; font-size: var(--fs-sm); font-weight: 600; color: var(--txt2); }
 .rc-cell { min-width: 0; padding: 2px 10px; font: var(--fs-sm)/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rc-cell + .rc-cell, .rc-head + .rc-head { border-left: 1px solid var(--bdr); }
@@ -667,11 +673,13 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: var(--fs-sm); lin
 .settings-body::-webkit-scrollbar { width: 8px; }
 .settings-body::-webkit-scrollbar-thumb { background: var(--bg4); border-radius: 4px; }
 .settings-body h2 { font-size: var(--fs-lg); color: var(--txt); margin-bottom: 14px; font-weight: 600; }
-.settings-body h3 { font-size: var(--fs-base); color: var(--txt); margin: 20px 0 5px; font-weight: 600; }
-.settings-body p  { font-size: var(--fs-base); color: var(--txt); margin-bottom: 6px; line-height: 1.6; }
-.settings-body .help, .help { color: var(--txt2); font-size: var(--fs-sm); line-height: 1.55; margin-bottom: 8px; }
+.settings-body h3 { font-size: var(--fs-base); color: var(--txt); margin: 26px 0 6px; font-weight: 600; }
+.settings-body p  { font-size: var(--fs-base); color: var(--txt); margin-bottom: 6px; line-height: 1.6; max-width: 70ch; }
+.settings-body .help, .help { color: var(--txt2); font-size: var(--fs-sm); line-height: 1.6; margin-bottom: 8px; }
+/* Long explanations read better on a comfortable measure and set apart from the controls. */
+.settings-body .help { max-width: 72ch; margin-bottom: 12px; padding-left: 11px; border-left: 2px solid var(--line); }
 .settings-body .field-name { margin-bottom: 4px; font-size: var(--fs-sm); font-weight: 600; }
-.settings-body hr { border: 0; border-top: 1px solid var(--bdr); margin: 22px 0; }
+.settings-body hr { border: 0; border-top: 1px solid var(--bdr); margin: 26px 0; }
 .settings-body [id^="sec-"] { scroll-margin-top: 92px; }
 .opt { display: flex; align-items: center; gap: 8px; padding: 2px 0; font-size: var(--fs-base); color: var(--txt); cursor: pointer; }
 .log-box { height: 320px; padding: 10px 14px; border: 1px solid var(--bdr); border-radius: var(--r); background: var(--bg2); color: var(--txt2);
@@ -900,7 +908,8 @@ button.ov-row:hover { background: var(--hov); }
 #ov-todo .tag { min-width: 62px; text-align: center; }
 .ov-sev { width: 56px; color: var(--txt2); font-size: var(--fs-sm); }
 .ov-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.ov-host { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--txt2); font-size: var(--fs-sm); }
+.ov-host { max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--txt); font-family: var(--mono); font-size: var(--fs-sm); background: var(--hov); border-radius: 4px; padding: 2px 7px; }
 .ov-calm { padding: 12px 4px; color: var(--txt2); }
 .ov .link { margin-top: 10px; }
 .ov-bar { display: grid; grid-template-columns: 62px 1fr 34px; align-items: center; gap: 10px; width: 100%; padding: 6px 4px; border: 0; border-radius: var(--r-sm);

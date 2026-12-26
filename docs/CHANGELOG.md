@@ -141,6 +141,42 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   path no longer 404s.
 
 ### Fixed
+- **injection missed after two clean endpoints (`dast/ai/coordinator.py`)** — a class with no signal on two paths
+  of a host was dropped for the rest of it, so a SQL injection on the third endpoint was reported as safe. SQL,
+  command, path, XPath, LDAP, NoSQL and template injection now always run where a parameter of the endpoint fits
+  them. After two clean paths they start behind the short agents and do not repeat the headers and cookies they
+  already tried on that host. On the local lab a clean endpoint scanned after that point takes 22-24 s with an id
+  parameter and 35 s with a text one, instead of 12 s.
+- **other flaws missed after two clean endpoints (`dast/ai/session_intelligence.py`)** — the same rule hid XSS, IDOR,
+  SSRF, open redirect, XXE, prototype pollution, missing authentication or authorization, CSRF, race conditions,
+  loose comparison, parameter pollution, deserialization, host header injection, DOM clobbering and secrets in an
+  answer. They now run on every endpoint whose request calls for them. On the local lab a later clean endpoint gets 6
+  more requests (2 s) with an id parameter, about 38 (18 s) with a text one and 50 (8 s) with a URL. XSS runs last
+  there, so that a form with several fields still has time for the injection classes. CORS, JWT, cache poisoning and
+  rate limit trust are still left out after two clean endpoints, and named.
+- **prompt injection missed after two clean endpoints** — it now runs on every chat-like endpoint too, next to the
+  other classes. It sends up to 158 more requests there, so a clean chat endpoint uses the whole scan time (120 s) and
+  XSS may not finish; with several text fields SQL, NoSQL and command injection may not finish either. The result
+  names them.
+- **CRLF injection missed after two clean endpoints** — the discovery agent now runs on every GET endpoint with a
+  query parameter. A clean endpoint with one parameter gets 5 or 6 more requests (1-2 s). Without a query parameter
+  it is still left out after two clean endpoints, and named.
+- **an agent cut off halfway was not mentioned** — when the scan time ends before a class is finished, the result
+  now says so.
+- **classes left out of a scan are named** — the scan queue, the log and the result given to the copilot list what
+  was not tested and why (no signal on other paths, blocked by a firewall, no time left) next to `safe`.
+- **payloads with a line break or a non-ASCII character were never sent** — the copy of the payload kept for
+  the history (`x-dast-payload`) made the HTTP client refuse the whole request, and the class looked clean. It hit
+  most XXE payloads and some LLM, NoSQL, command and template injection ones, and also any payload that begins
+  or ends with a blank. The history now shows those characters as escapes (`\n`, `\xe9`); the payload sent to
+  the target is unchanged.
+- **a probe that could not be sent counted as a clean test** — the log now says how many probes of an agent were
+  not sent and why, the class stays open in the coverage, and a retest no longer answers `fixed` from such a run.
+  Payloads that no header can carry are listed as skipped.
+- **CRLF injection was missed** — the payload was encoded twice, so the server got the text `%0d%0a` instead of a
+  line break. It is now encoded once. The doubly encoded form is still sent, but only when the first answer
+  shows a filter. The proof is now a `Set-Cookie` header of its own, which needs no AI check; the same text
+  kept inside another cookie no longer counts.
 - **dismissing a finding while the list was filtered** — could dismiss another finding of the same request.
 - **source file viewer** — its Close button left the page covered.
 - **agents cut off before finishing on a slow page** — when a host is busy, the turn goes to the agent that

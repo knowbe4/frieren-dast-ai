@@ -168,8 +168,8 @@ function _completedCard(item) {
     ? ((item.finished_at - item.started_at).toFixed(1) + 's') : '';
   const findings = item.findings_count > 0
     ? `<span style="color:var(--red);font-weight:700;font-size:var(--fs-xs)">+${item.findings_count} vuln</span>` : '';
-  // Show skip/cancel reason as a dim subtitle
-  const reason = (status === 'skipped' || status === 'cancelled') && item.reason
+  // Why it was skipped or cancelled, or what a finished scan left out
+  const reason = item.reason
     ? `<div style="color:var(--txt3);font-size:var(--fs-xs);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(item.reason)}">${esc(item.reason)}</div>`
     : '';
   return `<div data-entry-id="${esc(item.id || '')}" style="padding:5px 12px;border-bottom:1px solid var(--line);

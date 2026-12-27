@@ -79,11 +79,130 @@ RESULT = {"target": "t", "deterministic": True, "duration_seconds": 10.0, "false
 
 
 def test_two_runs_are_compared_by_outcome_not_by_time() -> None:
-    other = {**copy.deepcopy(RESULT), "duration_seconds": 99.0, "provenance": {"commit": "b"}}
+    other = {
+        **copy.deepcopy(RESULT),
+        "duration_seconds": 99.0,
+        "provenance": {"commit": "b"},
+        "telemetry": {"probe_requests_total": 42},
+    }
     assert vuln_bench.differences(RESULT, other) == []
     other["endpoints"][0].update(found=[], poe={})
     other["false_positives"] = [{"path": "/y", "attack_type": "xss"}]
     assert len(vuln_bench.differences(RESULT, other)) == 2
+
+
+def test_telemetry_counts_agent_probes_and_computes_delta() -> None:
+    spec = {
+        "target": {"base_url": "http://t:1"},
+        "scope": {"host": "t", "port": "1"},
+        "endpoints": [{"path": "/open/orders", "query": {"id": "1"}, "expect": ["sqli"]}],
+    }
+    bench = vuln_bench.ProxyBench(spec, 1, 2, 3.0)
+    entries = [
+        {"id": "old-1", "method": "GET", "path": "/open/orders", "source": "agent", "host": "t:1"},
+        {
+            "id": "driven-1",
+            "method": "GET",
+            "path": "/open/orders",
+            "source": "proxy",
+            "host": "t:1",
+            "scan_outcome": {"agents_ran": ["sqli", "xss"]},
+            "coverage_ledger": [{"risk_area": "sqli", "outcome": "reported"}, {"risk_area": "xss", "outcome": "no_issue_found"}],
+        },
+        {"id": "p-1", "method": "GET", "path": "/open/orders", "source": "agent", "host": "t:1"},
+        {"id": "p-2", "method": "GET", "path": "/open/orders", "source": "agent", "host": "t:1"},
+        {"id": "p-3", "method": "GET", "path": "/open/orders/mutated", "source": "agent", "host": "t:1"},
+    ]
+    with patch.object(bench, "_scoped_entries", return_value=entries):
+        telemetry = bench._collect_telemetry(pre_existing_ids={"old-1"}, scanned_ids=["driven-1"])
+    assert telemetry["probe_requests_total"] == 3
+    assert telemetry["driven_requests_total"] == 1
+    assert telemetry["path_mutated_probes"] == 1
+    assert telemetry["by_endpoint"] == [{
+        "method": "GET",
+        "path": "/open/orders",
+        "wire_probes": 2,
+        "ledger_entries": 2,
+        "agents_ran_count": 2,
+        "agents_ran": ["sqli", "xss"],
+    }]
+    before = {"telemetry": {"probe_requests_total": 10}}
+    after = {"telemetry": telemetry}
+    assert vuln_bench.telemetry_delta(before, after) == "probe_requests_total: 10 -> 3 (-7, -70.0%)"
+
+
+def test_workflow_lab_spec_pairs_every_open_endpoint_with_a_fixed_twin() -> None:
+    wf_endpoints = SPECS["lab_workflows"]["endpoints"]
+    by_path = {e["path"]: e for e in wf_endpoints}
+    open_paths = [p for p in by_path if p.startswith("/workflow/open/")]
+    fixed_paths = [p for p in by_path if p.startswith("/workflow/fixed/")]
+    assert len(open_paths) == len(fixed_paths) >= 5
+    for open_path in open_paths:
+        fixed_path = open_path.replace("/workflow/open/", "/workflow/fixed/", 1)
+        assert fixed_path in by_path
+        assert by_path[fixed_path]["expect"] == []
+
+
+def test_workflow_lab_flaws_are_real_and_fixed_twins_block_them() -> None:
+    lab_app.reset_workflow_state()
+
+    # 1. SPA modal + required file upload
+    assert lab_app.answer("/workflow/open/modal-import", {"title": "<b>pwn</b>"})[0] == 422
+    assert "<b>pwn</b>" in lab_app.answer(
+        "/workflow/open/modal-import", {"title": "<b>pwn</b>", "attachment": "f.txt"}, method="POST"
+    )[2]
+    assert "<b>pwn</b>" not in lab_app.answer(
+        "/workflow/fixed/modal-import", {"title": "<b>pwn</b>", "attachment": "f.txt"}, method="POST"
+    )[2]
+
+    # 2. Single-use CSRF + double-URL-encoded form body + LFI traversal
+    tok_open = lab_app.mint_workflow_csrf(fixed=False)
+    double_encoded_open = (
+        f"__RequestVerificationToken%3D{tok_open}%26uploader-0-tmpname%3D..%252f..%252fetc%252fpasswd"
+    )
+    status_open, _, body_open = lab_app.answer(
+        "/workflow/open/ticket-submit", {"_raw_body": double_encoded_open}, method="POST"
+    )
+    assert status_open == 200 and "root:x:0:0:" in body_open
+    # Reusing the same single-use token is rejected with 403
+    assert lab_app.answer(
+        "/workflow/open/ticket-submit", {"_raw_body": double_encoded_open}, method="POST"
+    )[0] == 403
+    tok_fixed = lab_app.mint_workflow_csrf(fixed=True)
+    double_encoded_fixed = (
+        f"__RequestVerificationToken%3D{tok_fixed}%26uploader-0-tmpname%3D..%252f..%252fetc%252fpasswd"
+    )
+    assert lab_app.answer(
+        "/workflow/fixed/ticket-submit", {"_raw_body": double_encoded_fixed}, method="POST"
+    )[0] == 400
+
+    # 3. 400 slash validation filter vs backslash traversal bypass
+    assert lab_app.answer("/workflow/open/template-load", {"file": "../../etc/passwd"})[0] == 400
+    assert "root:x:0:0:" in lab_app.answer(
+        "/workflow/open/template-load", {"file": r"..\..\etc\passwd"}
+    )[2]
+    assert lab_app.answer("/workflow/fixed/template-load", {"file": r"..\..\etc\passwd"})[0] == 400
+
+    # 4. Second-order stored flow (no reflection on POST, surfaces on GET)
+    _, _, post_body = lab_app.answer(
+        "/workflow/open/profile-note", {"bio": "<svg/onload=alert(1)>"}, method="POST"
+    )
+    assert "<svg" not in post_body
+    assert "<svg/onload=alert(1)>" in lab_app.answer("/workflow/open/team-directory", {})[2]
+    lab_app.answer("/workflow/fixed/profile-note", {"bio": "<svg/onload=alert(1)>"}, method="POST")
+    assert "<svg/onload=alert(1)>" not in lab_app.answer("/workflow/fixed/team-directory", {})[2]
+
+    # 5. Persisted mass assignment vs fixed vs transient echo trap (Read-After-Write)
+    lab_app.answer("/workflow/open/account-prefs", {"theme": "light", "role": "admin"}, method="POST")
+    assert json.loads(lab_app.answer("/workflow/open/account-prefs", {}, method="GET")[2])["role"] == "admin"
+    lab_app.answer("/workflow/fixed/account-prefs", {"theme": "light", "role": "admin"}, method="POST")
+    assert json.loads(lab_app.answer("/workflow/fixed/account-prefs", {}, method="GET")[2])["role"] == "viewer"
+    echo_post = json.loads(
+        lab_app.answer("/workflow/echo_trap/account-prefs", {"theme": "light", "role": "admin"}, method="POST")[2]
+    )
+    echo_get = json.loads(lab_app.answer("/workflow/echo_trap/account-prefs", {}, method="GET")[2])
+    assert echo_post["role"] == "admin" and echo_get["role"] == "viewer"
+    lab_app.reset_workflow_state()
 
 
 def test_provenance_records_code_image_model_and_cost() -> None:

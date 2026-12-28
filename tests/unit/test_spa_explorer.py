@@ -354,3 +354,109 @@ async def test_agentless_bypass_explores_client_guarded_spa(guarded_server, monk
     # guard pass and the post-login shell's links were explored.
     assert f"{host}/admin-panel" in visited_keys
     assert f"{host}/audit-log" in visited_keys
+
+
+# ── in-page modal without URL change + file upload + multi-button handle refresh ──
+
+_MODAL_SPA_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>modal app</title></head>
+<body>
+  <h1>Operations Console</h1>
+  <button type="button" id="btn-audit" onclick="window.location.href='/onclick-audit'">Open Audit</button>
+  <button type="button" id="btn-modal" onclick="openImportModal()">New Import</button>
+  <button type="button" id="btn-billing" onclick="window.location.href='/onclick-billing'">Open Billing</button>
+  <div id="modal-host"></div>
+  <script>
+    function closeImportModal() {
+      document.getElementById('modal-host').innerHTML = '';
+    }
+    function openImportModal() {
+      document.getElementById('modal-host').innerHTML =
+        '<div role="dialog" aria-modal="true" id="import-dialog" ' +
+        'style="position:fixed;inset:0;background:rgba(0,0,0,0.6);padding:40px">' +
+          '<h2>Import Package</h2>' +
+          '<a href="/modal-docs">Modal Guide</a>' +
+          '<form action="/modal-import" method="post" enctype="multipart/form-data">' +
+            '<input type="text" name="title" required />' +
+            '<input type="file" name="attachment" accept=".pdf" required />' +
+            '<button type="submit">Upload</button>' +
+          '</form>' +
+          '<button type="button" aria-label="Close dialog" onclick="closeImportModal()">Cancel</button>' +
+        '</div>';
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeImportModal();
+    });
+  </script>
+</body></html>"""
+
+
+class _ModalSpaHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path in ("/onclick-audit", "/onclick-billing", "/modal-docs"):
+            body = f"<!doctype html><html><body><h1>{self.path}</h1></body></html>".encode()
+        else:
+            body = _MODAL_SPA_HTML.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        self.server.uploads.append((self.path, raw))  # type: ignore[attr-defined]
+        has_pdf = b"%PDF-1.4" in raw
+        status = 200 if has_pdf else 422
+        body = b"imported" if has_pdf else b"missing pdf file"
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def modal_spa_server():
+    server = HTTPServer(("127.0.0.1", 0), _ModalSpaHandler)
+    server.uploads = []  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_explorer_handles_inpage_modal_file_upload_and_multiple_onclick_buttons(
+    modal_spa_server, monkeypatch
+):
+    server, url = modal_spa_server
+    _patched_launcher(monkeypatch)
+    host = normalise_route_key(url).split("/")[0]
+
+    # 1. submit_forms=False: opens the modal, discovers /modal-docs inside it,
+    #    dismisses the modal without submitting, and reaches BOTH sibling onClick routes.
+    store_passive = await _run_explorer(url, submit_forms=False)
+    visited_passive = {r.route_key: r for r in store_passive.ui_route_graph.visited()}
+    assert server.uploads == [], "modal form must not be submitted when submit_forms=False"
+    assert f"{host}/modal-docs" in visited_passive
+    assert visited_passive[f"{host}/modal-docs"].discovered_via == "modal"
+    assert f"{host}/onclick-audit" in visited_passive
+    assert f"{host}/onclick-billing" in visited_passive
+
+    # 2. submit_forms=True: attaches an in-memory PDF payload to <input type="file">,
+    #    submits /modal-import, dismisses the modal, and still explores sibling buttons.
+    server.uploads.clear()
+    store_active = await _run_explorer(url, submit_forms=True)
+    visited_active = {r.route_key for r in store_active.ui_route_graph.visited()}
+    assert any(path == "/modal-import" and b"%PDF-1.4" in raw for path, raw in server.uploads)
+    assert store_active.ui_route_graph.stats()["forms_submitted"] >= 1
+    assert f"{host}/onclick-audit" in visited_active
+    assert f"{host}/onclick-billing" in visited_active

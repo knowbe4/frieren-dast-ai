@@ -107,6 +107,7 @@ class SpaExplorer:
         self._session_safe = False
         self._vision = False
         self._vision_calls = 0
+        self._modals_explored = 0
         self._bypass_plan = None          # AuthBypassPlan once the wall round built it
         self._wall_landed_url: Optional[str] = None
 
@@ -305,11 +306,18 @@ class SpaExplorer:
         for url in new_routes:
             graph.add_discovered(url, via="link", parent=route.route_key, depth=route.depth + 1)
 
-        interactions = await self._click_nav_elements(page, route, graph, is_allowed_host)
+        submitted_form_sigs: set = set()
+        self._modal_forms_submitted = 0
+        interactions = await self._click_nav_elements(
+            page, route, graph, is_allowed_host, submitted_form_sigs=submitted_form_sigs
+        )
         # Also drive nav via the accessibility tree (role+name), which reaches
         # web-component nav inside shadow DOM that CSS selectors miss.
         cap = _SESSION_SAFE_INTERACTIONS if self._session_safe else _MAX_INTERACTIONS_PER_ROUTE
-        interactions += await self._click_ax_nav(page, route, graph, is_allowed_host, set(), cap)
+        interactions += await self._click_ax_nav(
+            page, route, graph, is_allowed_host, set(), cap,
+            submitted_form_sigs=submitted_form_sigs,
+        )
 
         # Vision fallback: the link collector + DOM + accessibility paths discovered
         # NO new route on a page that clearly rendered (web-component/canvas UI whose
@@ -330,9 +338,11 @@ class SpaExplorer:
                          routes_discovered=routes_discovered, interactions=interactions,
                          url=page.url[:80], session_id=self.session_id)
 
-        forms_submitted = 0
+        forms_submitted = self._modal_forms_submitted
         if self._submit_forms:
-            forms_submitted = await self._submit_forms_on_page(page, route, graph, is_allowed_host)
+            forms_submitted += await self._submit_forms_on_page(
+                page, route, graph, is_allowed_host, seen_sigs=submitted_form_sigs
+            )
 
         api_entries = max(0, len(self._store.in_scope_entries()) - entries_before)
         graph.mark_visited(
@@ -484,31 +494,143 @@ class SpaExplorer:
                 continue
         return out
 
-    async def _click_nav_elements(self, page, route, graph, is_allowed_host) -> int:
-        """Click interactive elements that have no href (onClick-only nav) to
-        discover routes the DOM collector can't see. After a navigating click we
-        return to the route to keep enumerating it. Per-route fingerprinting so a
-        shared nav is followed (each destination once) rather than skipped."""
+    async def _dom_state(self, page) -> dict:
+        """Snapshot open dialogs, visible form signatures, and route count."""
+        try:
+            state = await page.evaluate(dom_probe.DOM_STATE_JS)
+            if isinstance(state, dict):
+                return state
+        except Exception as exc:
+            logger.debug("explorer: dom_state failed", error=str(exc))
+        return {"dialog_keys": [], "form_sigs": [], "validation_errors": [], "route_count": 0}
+
+    async def _return_to_route(self, page, target_url: str) -> bool:
+        """Return to ``target_url`` preferring SPA-friendly history back before a full reload."""
+        try:
+            await page.go_back(wait_until="domcontentloaded", timeout=4000)
+            await asyncio.sleep(_CLICK_SETTLE_PAUSE_S)
+            if page.url == target_url:
+                return True
+        except Exception:
+            pass
+        try:
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+            await asyncio.sleep(0.4)
+            return True
+        except Exception:
+            return False
+
+    async def _dismiss_open_dialog(self, page, before_dialogs: set) -> None:
+        """Dismiss a newly opened modal/drawer so its backdrop does not block the page."""
+        try:
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.15)
+        except Exception:
+            pass
+        after = await self._dom_state(page)
+        if not (set(after.get("dialog_keys") or []) - before_dialogs):
+            return
+        for close_sel in (
+            '[role="dialog"] [aria-label*="close" i]',
+            'dialog[open] [aria-label*="close" i]',
+            '[aria-modal="true"] [aria-label*="close" i]',
+            '[role="dialog"] button.close',
+            '[role="dialog"] button:has-text("Close")',
+            '[role="dialog"] button:has-text("Cancel")',
+            'dialog[open] button:has-text("Close")',
+            'dialog[open] button:has-text("Cancel")',
+        ):
+            try:
+                btn = await page.query_selector(close_sel)
+                if btn is not None and await btn.is_visible():
+                    await btn.click(timeout=1500)
+                    await asyncio.sleep(0.15)
+                    break
+            except Exception:
+                continue
+
+    async def _explore_inpage_mutation(
+        self,
+        page,
+        route,
+        graph,
+        is_allowed_host,
+        state_before: dict,
+        submitted_form_sigs: set,
+    ) -> bool:
+        """Inspect DOM mutations when a click stayed on the same URL (modals, drawers, tabs).
+
+        Returns True if the DOM state mutated (so the caller refreshes element handles).
+        """
+        state_after = await self._dom_state(page)
+        before_dialogs = set(state_before.get("dialog_keys") or [])
+        after_dialogs = set(state_after.get("dialog_keys") or [])
+        new_dialogs = after_dialogs - before_dialogs
+        new_forms = set(state_after.get("form_sigs") or []) - set(state_before.get("form_sigs") or [])
+        grew_routes = int(state_after.get("route_count") or 0) > int(state_before.get("route_count") or 0)
+
+        if not (new_dialogs or new_forms or grew_routes):
+            return False
+
+        if new_dialogs:
+            self._modals_explored += 1
+            self._log(f"  -> in-page modal opened: {', '.join(sorted(new_dialogs))[:60]}")
+
+        via_kind = "modal" if new_dialogs else "click"
+        for url in await self._collect_routes(page, is_allowed_host):
+            if graph.add_discovered(url, via=via_kind, parent=route.route_key, depth=route.depth + 1):
+                self._log(f"  -> {via_kind} route: {url}")
+
+        if self._submit_forms and (new_dialogs or new_forms):
+            extra = await self._submit_forms_on_page(
+                page, route, graph, is_allowed_host,
+                only_in_dialog=bool(new_dialogs),
+                seen_sigs=submitted_form_sigs,
+            )
+            self._modal_forms_submitted = getattr(self, "_modal_forms_submitted", 0) + extra
+
+        if page.url != route.url:
+            await self._return_to_route(page, route.url)
+        elif new_dialogs:
+            await self._dismiss_open_dialog(page, before_dialogs)
+        return True
+
+    async def _click_nav_elements(
+        self,
+        page,
+        route,
+        graph,
+        is_allowed_host,
+        submitted_form_sigs: Optional[set] = None,
+    ) -> int:
+        """Click interactive elements that have no href (onClick-only nav and modal
+        triggers) to discover routes and in-page dialogs the static collector cannot
+        see. Re-queries handles whenever a click navigates or mutates DOM state so
+        remaining buttons are never dropped due to detached ElementHandles."""
         cap = _SESSION_SAFE_INTERACTIONS if self._session_safe else _MAX_INTERACTIONS_PER_ROUTE
         clicked_fps: set = set()
+        if submitted_form_sigs is None:
+            submitted_form_sigs = set()
         interactions = 0
-        # Tag every interactive-looking element (div/span nav with click handlers,
-        # role, tabindex, cursor:pointer) across open shadow DOM, then collect those
-        # handles — SPAs rarely use plain <a>/<button> for nav.
-        try:
-            tagged = await page.evaluate(dom_probe.TAG_CLICKABLES_JS)
-            self._log(f"Tagged {tagged} clickable element(s) on {page.url[:70]}")
-        except Exception as exc:
-            logger.debug("explorer: clickable tagging failed", error=str(exc))
-        try:
-            handles = await page.query_selector_all("[data-dast-clickable]")
-        except Exception as exc:
-            logger.debug("explorer: element query failed", error=str(exc))
-            return 0
 
-        for el in handles:
-            if self._stop.is_set() or interactions >= cap:
-                break
+        async def _tag_and_query():
+            try:
+                tagged = await page.evaluate(dom_probe.TAG_CLICKABLES_JS)
+                if interactions == 0:
+                    self._log(f"Tagged {tagged} clickable element(s) on {page.url[:70]}")
+            except Exception as exc:
+                logger.debug("explorer: clickable tagging failed", error=str(exc))
+            try:
+                return await page.query_selector_all("[data-dast-clickable]")
+            except Exception as exc:
+                logger.debug("explorer: element query failed", error=str(exc))
+                return []
+
+        handles = await _tag_and_query()
+        idx = 0
+        while idx < len(handles) and not self._stop.is_set() and interactions < cap:
+            el = handles[idx]
+            idx += 1
             try:
                 if not await el.is_visible():
                     continue
@@ -540,6 +662,7 @@ class SpaExplorer:
                 clicked_fps.add(fp)
 
                 url_before = page.url
+                state_before = await self._dom_state(page)
                 await el.scroll_into_view_if_needed(timeout=2000)
                 await el.click(timeout=2500)
                 interactions += 1
@@ -551,23 +674,39 @@ class SpaExplorer:
                     if parsed.netloc and is_allowed_host(parsed.netloc):
                         if graph.add_discovered(landed, via="click", parent=route.route_key, depth=route.depth + 1):
                             self._log(f"  → onClick route: {landed}")
-                    # Return to the route so remaining elements are still enumerated.
-                    try:
-                        await page.goto(route.url, wait_until="domcontentloaded", timeout=15000)
-                        await asyncio.sleep(0.6)
-                    except Exception:
+                    if not await self._return_to_route(page, route.url):
                         break
+                    handles = await _tag_and_query()
+                    idx = 0
+                else:
+                    mutated = await self._explore_inpage_mutation(
+                        page, route, graph, is_allowed_host, state_before, submitted_form_sigs
+                    )
+                    if mutated:
+                        handles = await _tag_and_query()
+                        idx = 0
             except Exception as exc:
                 logger.debug("explorer: element interaction failed", error=str(exc))
         return interactions
 
-    async def _click_ax_nav(self, page, route, graph, is_allowed_host, clicked_fps, cap) -> int:
+    async def _click_ax_nav(
+        self,
+        page,
+        route,
+        graph,
+        is_allowed_host,
+        clicked_fps,
+        cap,
+        submitted_form_sigs: Optional[set] = None,
+    ) -> int:
         """Click nav items via the ACCESSIBILITY TREE (role + name). The AX tree
         surfaces interactive elements the browser computes even inside web-component
         shadow DOM that CSS querySelectorAll cannot reach — this is how a modern
         component-based SPA (e.g. a micro-frontend console) exposes its nav.
         Playwright role locators resolve across shadow DOM."""
         interactions = 0
+        if submitted_form_sigs is None:
+            submitted_form_sigs = set()
         try:
             snap = await page.accessibility.snapshot(interesting_only=True)
         except Exception as exc:
@@ -600,7 +739,17 @@ class SpaExplorer:
                 loc = page.get_by_role(role, name=name, exact=True).first
                 if not await loc.is_visible():
                     continue
+                # Never submit a form via AX nav when form submission belongs to _submit_forms.
+                try:
+                    in_form_or_submit = await loc.evaluate(
+                        "e => (e.getAttribute && (e.getAttribute('type') || '').toLowerCase() === 'submit') || !!(e.closest && e.closest('form'))"
+                    )
+                    if in_form_or_submit:
+                        continue
+                except Exception:
+                    pass
                 url_before = page.url
+                state_before = await self._dom_state(page)
                 await loc.scroll_into_view_if_needed(timeout=1500)
                 await loc.click(timeout=2500)
                 interactions += 1
@@ -611,11 +760,13 @@ class SpaExplorer:
                     if parsed.netloc and is_allowed_host(parsed.netloc):
                         if graph.add_discovered(landed, via="click", parent=route.route_key, depth=route.depth + 1):
                             self._log(f"  -> AX nav route: {name!r} -> {landed}")
-                    try:
-                        await page.goto(route.url, wait_until="domcontentloaded", timeout=15000)
-                        await self._wait_for_spa_render(page)
-                    except Exception:
+                    if not await self._return_to_route(page, route.url):
                         break
+                    await self._wait_for_spa_render(page)
+                else:
+                    await self._explore_inpage_mutation(
+                        page, route, graph, is_allowed_host, state_before, submitted_form_sigs
+                    )
             except Exception as exc:
                 logger.debug("explorer: ax nav click failed", role=role, name=name[:40], error=str(exc))
         return interactions
@@ -667,11 +818,22 @@ class SpaExplorer:
                 logger.debug("explorer: vision click failed", x=x, y=y, error=str(exc))
         return interactions
 
-    async def _submit_forms_on_page(self, page, route, graph, is_allowed_host) -> int:
-        """Fill forms with benign canaries and submit to capture the update/mutation
-        request and advance wizard steps. Active + opt-in only; never submits a form
-        whose submit control reads as a destructive action."""
+    async def _submit_forms_on_page(
+        self,
+        page,
+        route,
+        graph,
+        is_allowed_host,
+        *,
+        only_in_dialog: bool = False,
+        seen_sigs: Optional[set] = None,
+    ) -> int:
+        """Fill forms (including file uploads and modal forms) with benign canaries and
+        submit to capture the update/mutation request and advance wizard steps. Active +
+        opt-in only; never submits a form whose submit control reads as destructive."""
         submitted = 0
+        if seen_sigs is None:
+            seen_sigs = set()
         for _step in range(_MAX_WIZARD_STEPS):
             if self._stop.is_set() or submitted >= _MAX_FORMS_PER_ROUTE:
                 break
@@ -687,15 +849,38 @@ class SpaExplorer:
             for form in forms:
                 if submitted >= _MAX_FORMS_PER_ROUTE:
                     break
+                if only_in_dialog and not form.get("in_dialog"):
+                    continue
+                sig = str(form.get("signature") or "")
+                if sig and sig in seen_sigs:
+                    continue
                 if await self._fill_one_form(page, form):
-                    submit_ok = await self._click_submit(page)
+                    url_before = page.url
+                    submit_ok = await self._click_submit(page, in_dialog=bool(form.get("in_dialog")))
                     if submit_ok:
-                        submitted += 1
-                        progressed = True
                         try:
                             await page.wait_for_load_state("networkidle", timeout=3000)
                         except Exception:
                             await asyncio.sleep(0.6)
+                        # If client/server validation flagged fields invalid and stayed put,
+                        # attempt one smart repair pass on invalid fields before moving on.
+                        if page.url == url_before and await self._repair_invalid_fields(page):
+                            await self._click_submit(page, in_dialog=bool(form.get("in_dialog")))
+                            try:
+                                await page.wait_for_load_state("networkidle", timeout=2500)
+                            except Exception:
+                                await asyncio.sleep(0.4)
+                        if sig:
+                            seen_sigs.add(sig)
+                        submitted += 1
+                        progressed = True
+                        landed = page.url
+                        if landed != url_before:
+                            parsed = urlparse(landed)
+                            if parsed.netloc and is_allowed_host(parsed.netloc):
+                                graph.add_discovered(
+                                    landed, via="wizard", parent=route.route_key, depth=route.depth + 1
+                                )
                         break  # re-collect forms (wizard may have advanced)
             if not progressed:
                 break
@@ -703,15 +888,29 @@ class SpaExplorer:
 
     async def _fill_one_form(self, page, form: dict) -> bool:
         filled_any = False
+        scope_prefix = '[role="dialog"] ' if form.get("in_dialog") else ""
         for field in form.get("fields", []):
-            if field.get("hidden") or field.get("type") in ("submit", "button", "file", "hidden"):
+            ftype = field.get("type") or ""
+            if field.get("hidden") or ftype in ("submit", "button", "hidden", "reset", "image"):
                 continue
             name = field.get("name") or field.get("id")
-            if not name:
+            if field.get("name"):
+                base_sel = f'[name="{field["name"]}"]'
+            elif field.get("id"):
+                base_sel = f'#{field["id"]}'
+            elif ftype == "file":
+                base_sel = 'input[type="file"]'
+            else:
                 continue
-            selector = f'[name="{name}"]' if field.get("name") else f'#{field.get("id")}'
+            selector = f"{scope_prefix}{base_sel}"
             try:
-                if field.get("tag") == "select":
+                if scope_prefix and await page.query_selector(selector) is None:
+                    selector = base_sel
+                if ftype == "file":
+                    payload = canaries.form_file_payload(field.get("accept", ""), name or "")
+                    await page.set_input_files(selector, payload, timeout=2000)
+                    filled_any = True
+                elif field.get("tag") == "select":
                     options = await page.query_selector_all(f"{selector} option")
                     for opt in options:
                         value = await opt.get_attribute("value")
@@ -719,32 +918,93 @@ class SpaExplorer:
                             await page.select_option(selector, value=value)
                             filled_any = True
                             break
-                elif field.get("type") in ("checkbox", "radio"):
+                elif field.get("role") == "combobox":
+                    await page.click(selector, timeout=1500)
+                    await asyncio.sleep(0.1)
+                    opt = await page.query_selector('[role="option"]')
+                    if opt is not None and await opt.is_visible():
+                        await opt.click(timeout=1500)
+                        filled_any = True
+                elif ftype in ("checkbox", "radio"):
                     await page.check(selector, timeout=1500)
                     filled_any = True
                 else:
-                    await page.fill(selector, canaries.form_field_value(field.get("type", ""), name), timeout=1500)
+                    val = canaries.form_field_value(
+                        ftype,
+                        name or "",
+                        min_val=str(field.get("min") or ""),
+                        max_val=str(field.get("max") or ""),
+                        maxlength=int(field.get("maxlength") or 0),
+                        placeholder=str(field.get("placeholder") or ""),
+                    )
+                    await page.fill(selector, val, timeout=1500)
                     filled_any = True
             except Exception as exc:
-                logger.debug("explorer: fill field failed", field=name, error=str(exc))
+                logger.debug("explorer: fill field failed", field=name or ftype, error=str(exc))
         return filled_any
 
-    async def _click_submit(self, page) -> bool:
-        for selector in ('button[type="submit"]', 'input[type="submit"]',
-                         'button:has-text("Save")', 'button:has-text("Next")',
-                         'button:has-text("Continue")', 'button:has-text("Submit")'):
-            try:
-                btn = await page.query_selector(selector)
-                if btn is None or not await btn.is_visible():
+    async def _repair_invalid_fields(self, page) -> bool:
+        """One-shot repair when HTML5/ARIA validation marks filled inputs invalid."""
+        try:
+            forms = await page.evaluate(dom_probe.COLLECT_FORMS_JS)
+        except Exception:
+            return False
+        repaired = False
+        for form in forms or []:
+            for field in form.get("fields", []):
+                if not field.get("invalid") or field.get("hidden"):
                     continue
-                label = ((await btn.text_content() or "") + " " + (await btn.get_attribute("aria-label") or "")).lower()
-                if any(kw in label for kw in _DANGEROUS_KEYWORDS):
+                selector = f'[name="{field["name"]}"]' if field.get("name") else (
+                    f'#{field["id"]}' if field.get("id") else ""
+                )
+                if not selector:
                     continue
-                await btn.click(timeout=2500)
-                self._log(f"  submitted form via '{label.strip()[:30]}'")
-                return True
-            except Exception as exc:
-                logger.debug("explorer: submit click failed", selector=selector, error=str(exc))
+                # Fallback values that satisfy common strict format masks (digits, dates, slugs).
+                ftype = (field.get("type") or "").lower()
+                fallback = "123456" if ftype in ("text", "tel", "number") else "2025-01-15"
+                if "email" in (field.get("name") or "").lower():
+                    fallback = "test.user@example.com"
+                try:
+                    await page.fill(selector, fallback, timeout=1500)
+                    repaired = True
+                except Exception:
+                    continue
+        return repaired
+
+    async def _click_submit(self, page, *, in_dialog: bool = False) -> bool:
+        base_selectors = (
+            'button[type="submit"]',
+            'input[type="submit"]',
+            'button:has-text("Upload")',
+            'button:has-text("Import")',
+            'button:has-text("Create")',
+            'button:has-text("Save")',
+            'button:has-text("Next")',
+            'button:has-text("Continue")',
+            'button:has-text("Submit")',
+        )
+        prefixes = ('[role="dialog"] ', 'dialog[open] ', '') if in_dialog else ('',)
+        for prefix in prefixes:
+            for sel in base_selectors:
+                selector = f"{prefix}{sel}"
+                try:
+                    btn = await page.query_selector(selector)
+                    if btn is None or not await btn.is_visible():
+                        continue
+                    if await btn.is_disabled():
+                        continue
+                    label = (
+                        (await btn.text_content() or "")
+                        + " "
+                        + (await btn.get_attribute("aria-label") or "")
+                    ).lower()
+                    if any(kw in label for kw in _DANGEROUS_KEYWORDS):
+                        continue
+                    await btn.click(timeout=2500)
+                    self._log(f"  submitted form via '{label.strip()[:30]}'")
+                    return True
+                except Exception as exc:
+                    logger.debug("explorer: submit click failed", selector=selector, error=str(exc))
         return False
 
 

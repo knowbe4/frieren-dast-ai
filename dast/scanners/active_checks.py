@@ -123,6 +123,10 @@ class CheckTarget:
     csrf_form: Optional[Dict[str, str]] = None
     # In-scope hosts the captured response refers to (subdomain takeover checks).
     related_hosts: Optional[List[str]] = None
+    # Shared session TaintStore so agents can inspect cross-endpoint taint sinks.
+    taint_store: Optional[object] = None
+    # Observed same-host GET URLs in proxy history for Read-After-Write persistence checks.
+    known_read_urls: Optional[List[str]] = None
     # Test the application's own sign-in form (see dast/ai/sign_in.py); part = one of its scans.
     test_sign_in: bool = False
     sign_in_part: bool = False
@@ -2122,6 +2126,8 @@ async def run_active_checks(
         # cross-endpoint data flows (stored/second-order) can be correlated as the
         # markers surface on later traffic. Best-effort — never block the scan.
         if taint_store is not None:
+            if target.taint_store is None:
+                target.taint_store = taint_store
             try:
                 await seed_taint_markers(target, client, taint_store)
             except Exception as exc:

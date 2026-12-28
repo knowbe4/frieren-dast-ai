@@ -20,6 +20,7 @@ from dast.agents.sqli_exploit import ExploitProof, extract_db_facts
 from dast.payloads.loader import get_payloads, get_signatures, get_value
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send, prepend_import_payloads, scaled_delay_variant, serialize_time_probe, zero_delay_variant
+from dast.scanners.taint import second_order_sink_urls
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -601,6 +602,7 @@ class SqliAgent(VulnAgent):
         baseline_has_error = (
             bool(error_re.search(baseline_text)) if baseline_text is not None else None
         )
+        sink_urls = second_order_sink_urls(target, param["name"])
 
         for iteration, payload in enumerate(payloads_to_try):
             if payload in tried:
@@ -657,6 +659,25 @@ class SqliAgent(VulnAgent):
                 )
                 return await self._prove_impact(target, client, param, finding, payload)
 
+            # Second-order SQLi error check: when TaintStore/TrafficGraph proved that
+            # this parameter flows to a downstream endpoint, test break-then-repair on
+            # the sink (bounded to the first 3 quote-carrying seeds; zero extra requests
+            # when sink_urls is empty).
+            if sink_urls and iteration < 3 and ("'" in payload or '"' in payload):
+                so_finding = await self._check_second_order_sqli_error(
+                    target,
+                    client,
+                    param,
+                    payload,
+                    resp,
+                    sink_urls,
+                    error_re,
+                    baseline_raw_request,
+                    baseline_raw_response,
+                )
+                if so_finding is not None:
+                    return so_finding
+
             # Record WAF/filter signal on EVERY seed response (not just the last),
             # so a block on any seed is seen. The central detector catches block
             # pages even on HTTP 200, so a WAF that hides behind a 200 still
@@ -704,6 +725,98 @@ class SqliAgent(VulnAgent):
             )
             payloads_to_try.append(mutation.payload)
 
+        return None
+
+    async def _check_second_order_sqli_error(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        param: dict,
+        payload: str,
+        inject_resp: "httpx.Response",
+        sink_urls: List[str],
+        error_re: re.Pattern,
+        baseline_raw_request: str,
+        baseline_raw_response: str,
+    ) -> Optional[AgentFinding]:
+        """Confirm second-order error-based SQLi across ``target.url -> sink_url``.
+
+        Requires break-then-repair differential on ``sink_url``: the unescaped quote
+        payload stored at ``target.url`` triggers a DBMS syntax error on ``GET sink_url``,
+        and storing the quote-doubled repair twin clears that error on ``GET sink_url``.
+        """
+        escaped = payload.replace("'", "''").replace('"', '""')
+        if escaped == payload:
+            return None
+        read_headers = {
+            k: v for k, v in (target.headers or {}).items()
+            if k.lower() not in ("content-type", "content-length")
+        }
+
+        for sink_url in sink_urls:
+            try:
+                sink_resp = await _send(client, "GET", sink_url, read_headers, None)
+            except Exception as exc:
+                logger.debug("sqli: second-order GET failed", url=sink_url, error=str(exc))
+                continue
+            if sink_resp is None:
+                continue
+            m = error_re.search(sink_resp.text or "")
+            if not m:
+                continue
+
+            # Repair control: store quote-doubled variant and verify the SQL error disappears.
+            try:
+                repair_inject = await self._send_probe(target, client, param, escaped)
+                if repair_inject is None:
+                    continue
+                repair_sink = await _send(client, "GET", sink_url, read_headers, None)
+            except Exception as exc:
+                logger.debug("sqli: second-order repair control failed", error=str(exc))
+                continue
+            if repair_sink is None or error_re.search(repair_sink.text or ""):
+                continue
+
+            # Best-effort restore of original parameter value.
+            try:
+                await self._send_probe(target, client, param, str(param.get("value", "1")))
+            except Exception:
+                pass
+
+            snippet = sink_resp.text[max(0, m.start() - 30):m.end() + 60].strip()
+            inject_req, _ = _fmt_http_pair(inject_resp)
+            _, sink_raw_resp = _fmt_http_pair(sink_resp)
+            log_event(
+                "agent",
+                "finding",
+                f"Second-Order SQLi confirmed: {param['name']} on {target.url} -> {sink_url}",
+                url=target.url,
+                finding="Second-Order SQLi",
+                source="agent",
+            )
+            return AgentFinding(
+                title="Second-Order SQL Injection (Error-Based)",
+                severity="critical",
+                cwe="CWE-89",
+                attack_type="sqli",
+                evidence=(
+                    f"Payload {payload!r} stored via parameter '{param['name']}' on "
+                    f"{target.method} {target.url} triggered DBMS SQL error {snippet!r} "
+                    f"when rendered at GET {sink_url}; storing the quote-escaped control "
+                    f"{escaped!r} repaired the query on {sink_url}."
+                ),
+                confirmed=True,
+                payload=payload,
+                parameter=param["name"],
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_response_snippet=snippet,
+                raw_request=baseline_raw_request or inject_req,
+                raw_response=baseline_raw_response,
+                probe_request=inject_req,
+                probe_response=sink_raw_resp,
+            )
         return None
 
     async def _probe_time_based(

@@ -35,6 +35,7 @@ from dast.scanners.active_checks import (
     _IDOR_ID_RE,
     _PATH_ID_RE,
 )
+from dast.scanners.taint import _endpoint_key
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -124,11 +125,20 @@ class IdorAgent(VulnAgent):
         baseline_status = baseline_resp.status_code
         baseline_text   = baseline_resp.text
 
+        # Parameters empirically linked by TrafficGraph call edges (upstream response
+        # field flowed into this parameter) qualify even when not named *_id.
+        target_ep = _endpoint_key(target.url)
+        edge_params = {
+            getattr(edge, "target_param", "")
+            for edge in (getattr(target.discovery_context, "call_edges", None) or [])
+            if _endpoint_key(getattr(edge, "target_url", "")) == target_ep
+        }
+
         # ── Query and body parameters ──────────────────────────────────────────
         for param in target.params:
             name  = param["name"]
             value = param["value"]
-            if not _IDOR_ID_RE.search(name):
+            if not (_IDOR_ID_RE.search(name) or name in edge_params):
                 continue
             probe_id = _idor_neighbour(value)
             if not probe_id:

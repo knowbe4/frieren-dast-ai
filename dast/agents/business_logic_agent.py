@@ -35,6 +35,7 @@ from dast.ai.prompt_safety import _sanitize_for_prompt
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import BL_EVAL_SCHEMA, BL_HINT_PROBES_SCHEMA
 from dast.scanners.active_checks import _fmt_http_pair, _inject_query, _send
+from dast.scanners.taint import second_order_sink_urls
 from dast.utils.jwt import b64url_encode_json, decode_jwt_claims, decode_jwt_header
 from dast.utils.logger import get_logger
 
@@ -1085,6 +1086,24 @@ def _persistence_read_urls(target: "CheckTarget", probe_resp: "httpx.Response",
                 if isinstance(ident, (int, str)) and str(ident) and "/" not in str(ident):
                     urls.append(f"{base.rstrip('/')}/{ident}")
                     break
+
+    # Append empirically observed same-host read URLs (proxy history GETs on the
+    # same path, cross-endpoint taint sinks, TrafficGraph outbound edges, or
+    # OpenAPI/JS-discovered GET endpoints) — catches singleton POST preferences/profile
+    # echo traps without guessing unverified GET paths.
+    for known_url in (getattr(target, "known_read_urls", None) or []):
+        if urlparse(known_url).netloc == host:
+            urls.append(known_url)
+    for sink_url in second_order_sink_urls(target):
+        if urlparse(sink_url).netloc == host:
+            urls.append(sink_url)
+    disc = getattr(target, "discovery_context", None)
+    target_path = urlparse(target.url).path or "/"
+    for ep in (getattr(disc, "api_endpoints", None) or []):
+        if getattr(ep, "method", "").upper() == "GET" and getattr(ep, "path", "") == target_path:
+            urls.append(base)
+            break
+
     seen: set = set()
     return [u for u in urls if not (u in seen or seen.add(u))]
 
@@ -1348,18 +1367,46 @@ class BusinessLogicAgent(VulnAgent):
 
             baseline_req, baseline_resp_text = _fmt_http_pair(baseline_resp)
             probe_req, probe_resp_text = _fmt_http_pair(probe_resp)
+            llm_confirmed = True
+            needs_review = False
+            evidence_text = f"[{test_type}] '{param_name}' = {probe_value_str!r} — {reasoning}"
+            if (
+                (target.method or "").upper() in _MASS_ASSIGNMENT_METHODS
+                and test_type in _MASS_ASSIGNMENT_TEST_TYPES
+                and probe.get("param_location", "body") == "body"
+            ):
+                synthetic_proof = MassAssignmentProof(
+                    field_path=param_name,
+                    old_value="<baseline>",
+                    new_value=_display_json_value(_coerce_probe_value(probe_value_str)),
+                    baseline_absent=False,
+                    server_keys=(),
+                )
+                persisted, read_url = await self._verify_persistence(
+                    target, client, probe, probe_resp, synthetic_proof
+                )
+                if persisted is False:
+                    llm_confirmed = False
+                    needs_review = True
+                    evidence_text += (
+                        f" Re-read {read_url} does NOT show the injected value"
+                        " — echoed, not persisted."
+                    )
+                elif persisted is True:
+                    evidence_text += f" Persisted: re-read {read_url} confirms the state change."
+
             findings.append(AgentFinding(
                 title=title or f"Business Logic Flaw — {probe.get('description', test_type)}",
                 severity=severity,
                 cwe=_cwe_for_type(test_type),
                 attack_type="business_logic",
-                evidence=(
-                    f"[{test_type}] '{param_name}' = {probe_value_str!r} — {reasoning}"
-                ),
+                evidence=evidence_text,
                 payload=f"{param_name}={probe_value_str}",
                 parameter=param_name,
                 url=target.url,
                 request_method=target.method,
+                confirmed=llm_confirmed,
+                needs_review=needs_review,
                 bypass_validation=False,
                 reasoning=reasoning,
                 raw_request=baseline_req,

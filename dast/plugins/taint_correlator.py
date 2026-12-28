@@ -28,6 +28,65 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+_SECOND_ORDER_CLASSES = ("xss", "ssti", "sqli")
+
+
+def _schedule_second_order_probe(store: "SessionStore", taint_store, marker, sink_url: str) -> bool:
+    """Queue a one-time targeted second-order verification on the taint source entry."""
+    if not hasattr(taint_store, "claim_second_order_probe"):
+        return False
+    if not (
+        hasattr(store, "_best_entry_for_url")
+        and hasattr(store, "get_entry")
+        and hasattr(store, "enqueue_for_scan")
+    ):
+        return False
+
+    src_id = store._best_entry_for_url(marker.source_url, marker.source_method)
+    if not src_id:
+        return False
+    src_entry = store.get_entry(src_id)
+    if src_entry is None:
+        return False
+
+    # Respect "AI Disabled By Default": only schedule active agent follow-ups when
+    # agents are already enabled for this session or this specific entry.
+    agents_allowed = bool(
+        getattr(store, "ai_mode", False)
+        or getattr(src_entry, "ai_queued", False)
+        or getattr(src_entry, "source", "") == "imported"
+    )
+    if not agents_allowed:
+        return False
+
+    if not taint_store.claim_second_order_probe(marker.source_url, marker.source_param, sink_url):
+        return False
+
+    if getattr(src_entry, "scan_result", None):
+        existing_only = list(getattr(src_entry, "only_attack_types", None) or [])
+        merged = list(dict.fromkeys([*existing_only, *_SECOND_ORDER_CLASSES]))
+        src_entry.only_attack_types = merged
+        src_entry.skip_dedup = True
+        src_entry.queued_for_scan = True
+        store.enqueue_for_scan(src_entry.id)
+    else:
+        existing_focus = list(getattr(src_entry, "focus_attack_types", None) or [])
+        src_entry.focus_attack_types = list(dict.fromkeys([*existing_focus, *_SECOND_ORDER_CLASSES]))
+        if not getattr(src_entry, "queued_for_scan", False):
+            src_entry.queued_for_scan = True
+            store.enqueue_for_scan(src_entry.id)
+
+    logger.info(
+        "Taint correlator: scheduled second-order verification on source endpoint",
+        source_entry_id=src_entry.id,
+        source_url=marker.source_url,
+        source_param=marker.source_param,
+        sink_url=sink_url,
+        classes=list(_SECOND_ORDER_CLASSES),
+    )
+    return True
+
+
 class TaintCorrelatorPlugin(ProxyPlugin):
     name        = "taint-correlator"
     description = "Correlates injected taint markers with the responses they surface in (stored/second-order flows)"
@@ -88,3 +147,4 @@ class TaintCorrelatorPlugin(ProxyPlugin):
                 source_param=marker.source_param,
                 sink_url=entry.url,
             )
+            _schedule_second_order_probe(store, taint_store, marker, entry.url)

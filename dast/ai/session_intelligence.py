@@ -39,6 +39,21 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 # IS the real vulnerability gets silently skipped.
 _CONSISTENT_INEFFECTIVE_MIN_PATHS = 2
 
+# Flaws of one handler: clean results on other endpoints say nothing about the next one.
+# The host-wide record may put these classes behind the other agents, never leave them out
+# where the request calls for them. Left out of this list on purpose: what the server, a
+# proxy or shared middleware decides for the whole host (cors, jwt, cache_poisoning,
+# rate_limit_trust...).
+ENDPOINT_LOCAL_CLASSES = frozenset({
+    # a parameter reaches an interpreter, a page or a fetch
+    "sqli", "cmdi", "lfi", "xpath", "ldap", "nosql", "ssti", "xss", "ssrf", "open_redirect", "xxe",
+    "prototype_pollution", "deserialization", "hpp", "llm_injection", "discovery",
+    # a check that one handler forgot
+    "idor", "cross_session_idor", "bfla", "authz_ladder", "auth_bypass", "csrf", "race_condition", "type_juggling",
+    # what one answer contains
+    "sensitive_data", "host_header", "dom_clobbering",
+})
+
 # Once a type is suppressed it is never dispatched again, so it can never collect
 # the evidence that would clear the suppression — a single early streak of
 # non-injectable endpoints would blind the rest of the session. Every
@@ -501,10 +516,10 @@ class HostIntel:
             lines.append(
                 f"Attack types that worked on this host: {', '.join(sorted(self.effective_attack_types))}"
             )
-        if self.ineffective_attack_types:
-            lines.append(
-                f"Attack types with no signal so far: {', '.join(sorted(self.ineffective_attack_types))}"
-            )
+        # The planner is told to skip what is listed here.
+        no_signal = sorted(self.ineffective_attack_types - ENDPOINT_LOCAL_CLASSES)
+        if no_signal:
+            lines.append(f"Attack types with no signal so far: {', '.join(no_signal)}")
 
         # Auth model observed
         if self.auth_headers_seen:

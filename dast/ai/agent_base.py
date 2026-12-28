@@ -118,14 +118,29 @@ class VulnAgent(ABC):
         self.probe_count: int = 0
         # How many of those got no answer. Requests that all timed out tested nothing.
         self.unanswered_count: int = 0
+        # Probes the HTTP client refused to send (not part of probe_count), and
+        # why the last one was refused.
+        self.unsent_count: int = 0
+        self.unsent_reason: str = ""
+        # Payloads that cannot exist where they were aimed, such as a line break
+        # inside a header. Not sent, and not a gap in the test.
+        self.skipped_count: int = 0
         # Why the last run_safe() crashed, "" when it completed. An empty result
         # from a crashed agent is not evidence that the class is absent.
         self.error: str = ""
 
     @property
     def unanswered(self) -> bool:
-        """It sent requests and got no answer to any of them."""
-        return 0 < self.probe_count <= self.unanswered_count
+        """It tried to probe and got no answer to any request, sent or not."""
+        return self.probe_count + self.unsent_count > 0 and self.probe_count <= self.unanswered_count
+
+    @property
+    def unsent_summary(self) -> str:
+        """How many of its probes never left the scanner, "" when all did."""
+        if not self.unsent_count:
+            return ""
+        total = self.probe_count + self.unsent_count
+        return f"{self.unsent_count} of {total} probes could not be sent ({self.unsent_reason})"
 
     def observe(self, kind: str, payload: str = "", signal: str = "") -> None:
         """Record a non-finding observation for the coordinator to consume."""
@@ -156,12 +171,18 @@ class VulnAgent(ABC):
 
         self.probe_count = 0
         self.unanswered_count = 0
+        self.unsent_count = 0
+        self.unsent_reason = ""
+        self.skipped_count = 0
         self.error = ""
         token = _CURRENT_AGENT.set(self)
         try:
             findings = await self.run(target, client, collaborator)
-            if self.unanswered and not findings:
-                self.error = "the target answered none of its requests"
+            if not findings:
+                if self.unsent_count:
+                    self.error = self.unsent_summary
+                elif self.unanswered:
+                    self.error = "the target answered none of its requests"
             return findings
         except asyncio.CancelledError:
             raise

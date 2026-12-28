@@ -102,7 +102,7 @@ async def _enqueue_and_wait(store, scan_queue, scan_queue_state, entry,
                             agents_ran: bool) -> Dict[str, Any]:
     """Enqueue one entry for the scan worker, wait for completion, and shape the result for the
     copilot: the compacted findings PLUS the structured scan-outcome signals (observations /
-    suggested_followups / blockers / needs) the coordinator produced. Shared by run_scan and
+    suggested_followups / blockers / needs / not_tested) the coordinator produced. Shared by run_scan and
     dispatch_agents. Register the completion event BEFORE enqueuing so a fast finish() cannot
     fire before we are waiting on it."""
     scan_queue_state.completion_event(entry.id)
@@ -149,6 +149,7 @@ async def _enqueue_and_wait(store, scan_queue, scan_queue_state, entry,
         result["suggested_followups"] = outcome.get("suggested_followups") or []
         result["blockers"] = outcome.get("blockers") or []
         result["needs"] = outcome.get("needs") or []
+        result["not_tested"] = outcome.get("not_tested") or {}
     if not agents_ran:
         result["note"] = ("AI mode is off and this is a proxied (not imported) entry, so only "
                           "the deterministic layer ran — enable AI mode for the full arsenal.")
@@ -400,7 +401,7 @@ async def _scan_surface(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
         # omitted in the breadth summary; use run_scan/dispatch_agents for the full outcome).
         _outcome = getattr(scanned, "scan_outcome", None)
         if isinstance(_outcome, dict):
-            for _k in ("suggested_followups", "blockers", "needs"):
+            for _k in ("suggested_followups", "blockers", "needs", "not_tested"):
                 if _outcome.get(_k):
                     row[_k] = _outcome[_k]
         results.append(row)
@@ -468,7 +469,7 @@ register(Tool(
         "suggested_followup from a prior scan's result — instead of run_scan, which lets the "
         "planner decide and only ADDS your attack_types. The endpoint must already be in history. "
         "Blocks until the scan finishes; returns the findings plus the structured outcome "
-        "(observations / suggested_followups / blockers / needs)."
+        "(observations / suggested_followups / blockers / needs / not_tested)."
     ),
     input_schema=_DISPATCH_SCHEMA,
     handler=_dispatch_agents,

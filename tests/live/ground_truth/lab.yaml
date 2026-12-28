@@ -80,3 +80,21 @@ endpoints:
   - path: /fixed/preview
     query: { url: "http://127.0.0.1:5055/files/report.txt" }
     expect: []
+
+  # The value is copied into a response header; the fixed twin keeps it without the line break.
+  - path: /open/language
+    query: { lang: "en" }
+    expect: [crlf]
+    min_poe: 3
+  - path: /fixed/language
+    query: { lang: "en" }
+    expect: []
+
+  # Line breaks are refused, then the value is decoded a second time.
+  - path: /open/region
+    query: { region: "north" }
+    expect: [crlf]
+    min_poe: 3
+  - path: /fixed/region
+    query: { region: "north" }
+    expect: []

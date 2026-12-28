@@ -17,13 +17,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import time
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Type, Union
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Type, Union
 
 from dast.ai import bedrock_client
 from dast.ai.agent_base import AgentFinding, AgentObservation, VulnAgent
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import BASELINE_SCHEMA, PLANNER_SCHEMA
+from dast.ai.session_intelligence import ENDPOINT_LOCAL_CLASSES
 from dast.scanners import noise_governor
 from dast.coverage import ledger as coverage_ledger
 from dast.discovery.backend_selector import find_backend_selectors
@@ -44,7 +45,7 @@ class AgentRun:
     attack_type: str
     probes: int = 0
     raw_findings: List[AgentFinding] = field(default_factory=list)    # before validation
-    error: str = ""                                                   # non-empty = crashed or never answered
+    error: str = ""                    # non-empty = crashed, never answered or probes not sent
 
 
 @dataclass
@@ -63,6 +64,8 @@ class ScanOutcome:
     # What each dispatched agent did, before validation. Lets a caller tell "tested and
     # clean" apart from "never tested", "crashed" or "signal seen but not confirmed".
     agent_runs: List["AgentRun"] = field(default_factory=list)
+    # Classes that apply to the endpoint and were left out: attack_type -> why.
+    not_tested: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -77,6 +80,15 @@ class _OutcomeSink:
     blockers: List[str] = field(default_factory=list)
     needs: List[str] = field(default_factory=list)
     agent_runs: List[AgentRun] = field(default_factory=list)
+    not_tested: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class SelectionNotes:
+    """What the host's record changed in a candidate selection."""
+
+    not_tested: Dict[str, str] = field(default_factory=dict)          # left out: attack_type -> why
+    behind: Set[str] = field(default_factory=set)                     # kept, with a later and shorter run
 
 
 # ── Activity log ───────────────────────────────────────────────────────────
@@ -380,6 +392,11 @@ _JWT_RE = _re.compile(r'^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*$')
 # so the ones that queue many requests for a less common flaw wait for them.
 _SHORT_AGENTS = frozenset({"auth_bypass", "cors", "csrf", "rate_limit_trust", "sensitive_data"})
 _STARTS_AFTER_SHORT_AGENTS = frozenset({"ldap", "xpath"})
+# On a host where it found nothing twice, xss waits for every other agent: it sends about 34
+# requests per text field, and on a form with three fields the scan time ended before sqli
+# and cmdi were done. llm_injection is not here although it sends more: only chat-like endpoints
+# get it, and on one with three text fields the scan time ended before it could start.
+_LAST_WHEN_BEHIND = frozenset({"xss"})
 
 # Classes that one canary request cannot rule out: a blind flaw shows nothing in the answer,
 # and a filter or an allow-list that stops the canary may still let another form through.
@@ -562,10 +579,11 @@ def _should_record_miss(agent: "VulnAgent") -> bool:
     observation. An agent that self-gated — zero requests, zero observations —
     did not test its class on this endpoint, so its silence must not be fed
     into host-wide "consistently ineffective" learning. Neither did one whose
-    requests all went unanswered.
+    requests all went unanswered, or one with probes that could not be sent.
     """
     return bool(
-        (int(getattr(agent, "probe_count", 0) or 0) > 0 and not getattr(agent, "unanswered", False))
+        (int(getattr(agent, "probe_count", 0) or 0) > 0 and not getattr(agent, "unanswered", False)
+         and not getattr(agent, "unsent_count", 0))
         or getattr(agent, "observations", None)
     )
 
@@ -1015,6 +1033,7 @@ def _planner_param_listing(params: List[dict]) -> str:
 def _select_attack_types_for_params(
     target: "CheckTarget",
     host_intel: Optional[object],
+    notes: Optional[SelectionNotes] = None,
 ) -> List[str]:
     """
     Deterministically select which attack types to attempt based on parameter
@@ -1023,7 +1042,9 @@ def _select_attack_types_for_params(
     Rules:
     1. Skip params that are auth tokens or have class "token"/"boolean"
     2. Map each param to a set of candidate attack types from _PARAM_ATTACK_MAP
-    3. Apply host intelligence: skip types consistently ineffective, boost effective
+    3. Apply host intelligence: skip types consistently ineffective, except a class of
+       ENDPOINT_LOCAL_CLASSES that this request calls for, which only loses priority.
+       ``notes`` receives both
     4. For GraphQL: always include sqli + nosql; add business_logic for mutations
     5. For state-changing methods (POST/PUT/PATCH/DELETE): add csrf + business_logic
     """
@@ -1042,7 +1063,9 @@ def _select_attack_types_for_params(
     for _, _, at in waf_obs:
         waf_blocks[at] = waf_blocks.get(at, 0) + 1
 
-    candidate_types: set = set()
+    notes = notes if notes is not None else SelectionNotes()
+    candidate_types: set = set()  # classes that this request calls for
+    common_types: set = set()     # classes that only something every request has calls for, such as a header or a cookie
 
     is_graphql = "graphql" in target.url.lower()
     if is_graphql:
@@ -1054,12 +1077,12 @@ def _select_attack_types_for_params(
         if pname.lower() in _AUTH_TOKEN_PARAMS:
             continue
         ptype = _classify_param(pname, pval)
-        for at in _PARAM_ATTACK_MAP.get(ptype, []):
-            candidate_types.add(at)
+        called_for = common_types if param.get("location") in ("header", "cookie") else candidate_types
+        called_for.update(_PARAM_ATTACK_MAP.get(ptype, []))
         # A name such as "uid" reads as a numeric id, but with text in it, it is how a
         # directory is searched.
         if ptype == "numeric_id" and pval and not str(pval).isdigit():
-            candidate_types.add("ldap")
+            called_for.add("ldap")
 
     # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
     # A body param named `id` holding an opaque seed string classifies as
@@ -1190,10 +1213,12 @@ def _select_attack_types_for_params(
     # the agent itself bails fast if the response is not cacheable.
     if target.method == "GET":
         candidate_types.add("cache_poisoning")
-        # Discovery sweeps (SSTI/open-redirect/CRLF/method-tampering subchecks,
-        # each self-gating) and Blazor (the agent probes base-URL assets and bails
-        # fast when the app is not Blazor) are cheap GET-side additions.
-        candidate_types.update(["discovery", "blazor"])
+        # Blazor: the agent probes base-URL assets and bails fast when the app is not Blazor.
+        candidate_types.add("blazor")
+        # Discovery tries CRLF injection in each query parameter. Without one, only its
+        # TRACE/TRACK check is left, and that is decided for the whole host.
+        has_query = any(p.get("location") == "query" for p in (target.params or []))
+        (candidate_types if has_query else common_types).add("discovery")
         # Opens a browser only when a page script reads a global that HTML can replace.
         if "text/html" in {k.lower(): v for k, v in (target.headers or {}).items()}.get("accept", ""):
             candidate_types.add("dom_clobbering")
@@ -1257,7 +1282,14 @@ def _select_attack_types_for_params(
     _retest = getattr(host_intel, "allow_suppressed_retest", None) if host_intel else None
     from urllib.parse import urlparse as _up
     _path = _up(target.url).path or "/"
-    for at in sorted(candidate_types):
+    for at in sorted(candidate_types | common_types):
+        waf_blocked = waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective
+        if waf_blocked:
+            why_not = f"a firewall blocked it {waf_blocks[at]} times on this host"
+        else:
+            missed_on = (getattr(host_intel, "ineffective_paths", None) or {}).get(at, ())
+            misses = len(set(missed_on) - {_path})
+            why_not = f"no signal on {misses} other path{'' if misses == 1 else 's'} of this host"
         if at in ineffective and at not in effective:
             # Param-scoped: a param this type never saw on the host is a new
             # test, not a repeat of the failures that suppressed it.
@@ -1267,19 +1299,35 @@ def _select_attack_types_for_params(
                          if p.get("location") not in ("header", "cookie")]):
                 result.append(at)
                 continue
+            if at in ENDPOINT_LOCAL_CLASSES and at in candidate_types and not waf_blocked:
+                notes.behind.add(at)
+                result.append(at)
+                continue
             # Consistently failed, no new signal — skip, unless the periodic
             # re-test is due (a suppressed type can never clear itself otherwise).
             if callable(_retest) and _retest(at, _path):
                 logger.info("Re-testing suppressed attack type %s on %s", at, _path)
                 result.append(at)
+            else:
+                notes.not_tested[at] = why_not
             continue
-        if waf_blocks.get(at, 0) >= _WAF_BLOCK_DISABLE_THRESHOLD and at not in effective:
+        if waf_blocked:
+            notes.not_tested[at] = why_not
             continue  # WAF blocks everything for this type — escalated in _run_inner
         result.append(at)
 
     # Sort: deterministic types first (faster, no LLM needed), contextual last
     result.sort(key=lambda t: (t in _CONTEXTUAL_TYPES, t))
     return result
+
+
+def _shorter_target(target: "CheckTarget", host_intel: object, attack_type: str) -> "CheckTarget":
+    """``target`` without the headers and cookies that ``attack_type`` already tried on this
+    host. They are the same on every endpoint and take most of an injection agent's requests."""
+    tried = (getattr(host_intel, "ineffective_params", None) or {}).get(attack_type, ())
+    return replace(target, params=[
+        p for p in target.params or []
+        if p.get("location") not in ("header", "cookie") or str(p.get("name", "")).lower() not in tried])
 
 
 class Coordinator:
@@ -1488,6 +1536,7 @@ class Coordinator:
             blockers=list(sink.blockers),
             needs=list(sink.needs),
             agent_runs=list(sink.agent_runs),
+            not_tested=dict(sink.not_tested),
         )
 
     @classmethod
@@ -1513,12 +1562,15 @@ class Coordinator:
             # A self-gated agent sent nothing and observed nothing: it did not
             # examine its class on this endpoint, so recording "no_issue_found"
             # would overstate coverage. Leave the ledger entry absent.
-            if not titles and not obs and probes_sent == 0:
+            unsent = str(getattr(agent, "unsent_summary", "") or "")
+            if not titles and not obs and probes_sent == 0 and not unsent:
                 continue
             blockers = [f"{o.kind}: {str(getattr(o, 'signal', '') or '')[:80]}"
                         for o in obs
                         if getattr(o, "kind", "") in ("waf_block", "rate_limit",
                                                       "structural_error")]
+            if unsent:
+                blockers.insert(0, unsent)
             try:
                 coverage_ledger.record_scan_outcome(
                     target.method, _host, _path, _operation, agent.attack_type,
@@ -1637,7 +1689,8 @@ class Coordinator:
         plan_reason = ""
 
         # Deterministic candidate selection — never calls LLM
-        candidate_types = _select_attack_types_for_params(target, host_intel)
+        selection = SelectionNotes()
+        candidate_types = _select_attack_types_for_params(target, host_intel, selection)
 
         # Escalate WAF-disabled attack types to the Exploration Copilot instead of
         # silently dropping them. If the dashboard has wired an escalation sink,
@@ -2008,6 +2061,13 @@ class Coordinator:
             if t in cls._registry
         ]
 
+        # A class left out is not a clean one: say so. With a targeted dispatch the caller chose.
+        if outcome_sink is not None and not _restricted:
+            running = {a.attack_type for a in agents}
+            outcome_sink.not_tested.update({
+                at: why for at, why in selection.not_tested.items()
+                if at in cls._registry and at not in running})
+
         # Side-channel OUT for per-dimension coverage: record which attack types this
         # endpoint was actually EVALUATED for — canary-probed types (a probe is a test,
         # even with no signal) plus the dispatched agents. Candidates whose canary was
@@ -2079,16 +2139,33 @@ class Coordinator:
         dispatch_started = time.monotonic()
 
         async def _run_and_tag(agent: VulnAgent) -> Tuple[VulnAgent, List[AgentFinding]]:
-            if agent.attack_type in _STARTS_AFTER_SHORT_AGENTS:
-                short = [t for a, t in zip(agents, agent_tasks) if a.attack_type in _SHORT_AGENTS]
-                if short:
-                    await asyncio.wait(short)
-            result = await agent.run_safe(target, client, collaborator)
+            behind = agent.attack_type in selection.behind
+            first: frozenset = frozenset()
+            if behind and agent.attack_type in _LAST_WHEN_BEHIND:
+                first = frozenset(a.attack_type for a in agents) - _LAST_WHEN_BEHIND
+            elif agent.attack_type not in _SHORT_AGENTS and (  # a short one would wait for itself
+                    behind or agent.attack_type in _STARTS_AFTER_SHORT_AGENTS):
+                first = _SHORT_AGENTS
+            waited_for = [t for a, t in zip(agents, agent_tasks) if a.attack_type in first]
+            if waited_for:
+                await asyncio.wait(waited_for)
+            tested = (_shorter_target(target, host_intel, agent.attack_type)
+                      if behind and not _restricted else target)
+            result = await agent.run_safe(tested, client, collaborator)
             findings_out = result if isinstance(result, list) else []
             logger.info("Agent finished", url=target.url, agent=agent.attack_type,
                         elapsed_s=round(time.monotonic() - dispatch_started, 1),
                         probes=int(getattr(agent, "probe_count", 0) or 0),
                         findings=len(findings_out))
+            unsent = str(getattr(agent, "unsent_summary", "") or "")
+            if unsent:
+                _log_event("coordinator", "warn", f"{agent.name}: {unsent}",
+                           url=target.url, source="agent")
+            skipped = int(getattr(agent, "skipped_count", 0) or 0)
+            if skipped:
+                _log_event("coordinator", "info",
+                           f"{agent.name}: {skipped} payload(s) skipped, a header cannot carry them",
+                           url=target.url, source="agent")
             return agent, findings_out
 
         raw_findings: List[AgentFinding] = []
@@ -2170,9 +2247,13 @@ class Coordinator:
                                 probes=int(getattr(agent, "probe_count", 0) or 0))
                     task.cancel()
                     # Cut off before its first request: not tested.
-                    if (not getattr(agent, "probe_count", 0) and agent.attack_type not in canary_probed_types
+                    started = bool(getattr(agent, "probe_count", 0))
+                    if (not started and agent.attack_type not in canary_probed_types
                             and agent.attack_type in (target.attempted_attack_types or [])):
                         target.attempted_attack_types.remove(agent.attack_type)
+                    if outcome_sink is not None:
+                        outcome_sink.not_tested[agent.attack_type] = (
+                            f"the scan time ended before it {'finished' if started else 'started'}")
 
         # Write back scan results to session intelligence
         if host_intel is not None and session_intelligence is not None:
@@ -2286,7 +2367,7 @@ class Coordinator:
                     "attack_type": agent.attack_type,
                     "finding_title": None,
                     "confirmed": False,
-                    "reasoning": "",
+                    "reasoning": str(getattr(agent, "unsent_summary", "") or ""),
                 })
 
         _activity_log.appendleft({
@@ -2322,7 +2403,8 @@ class Coordinator:
             else:
                 _log_event(
                     agent.name, "info",
-                    "No findings",
+                    "No findings, but the test is incomplete" if getattr(agent, "unsent_count", 0)
+                    else "No findings",
                     url=target.url, source="agent",
                 )
 

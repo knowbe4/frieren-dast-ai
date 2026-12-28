@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, List, Set, Tuple
 
+from dast.ai.session_intelligence import ENDPOINT_LOCAL_CLASSES
 from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -218,7 +219,7 @@ def route(evidence: RouterEvidence) -> RoutingPlan:
     ineffective: Set[str] = set()
     if evidence.host_intel is not None:
         try:
-            ineffective = set(evidence.host_intel.consistently_ineffective_types())
+            ineffective = set(evidence.host_intel.consistently_ineffective_types()) - ENDPOINT_LOCAL_CLASSES
         except Exception:  # noqa: BLE001
             ineffective = set()
 

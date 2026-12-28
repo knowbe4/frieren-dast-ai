@@ -119,7 +119,8 @@ async def _scan(engine_config, held=False):
         finding = SimpleNamespace(title="SQLi", severity="high", cwe="CWE-89", attack_type="sqli",
                                   evidence="e", payload="'", parameter="id", needs_review=held, confidence=1.0)
         return SimpleNamespace(findings=[finding] if len(targets) == 1 else [], observations=[], agents_ran=[],
-                               suggested_followups=[], blockers=[], needs=[], agent_runs=[])
+                               suggested_followups=[], blockers=[], needs=[], agent_runs=[],
+                               not_tested={})
 
     runner = MagicMock()
     runner._store, runner._scan_queue, runner._scan_queue_state = store, asyncio.Queue(), ScanQueueState()

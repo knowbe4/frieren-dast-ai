@@ -73,17 +73,27 @@ def test_already_tested_endpoint_is_dropped():
     assert route(ev).recommend == []  # endpoint already scanned
 
 
-def test_confirmed_and_ineffective_are_excluded():
+def test_injection_class_is_recommended_whatever_other_endpoints_showed():
     intel = SimpleNamespace(consistently_ineffective_types=lambda: {"sqli"})
+    plan = route(RouterEvidence(call_edges=[_edge("https://h/api/u", "id", "123")], host_intel=intel))
+    assert ("run_scan", "sqli") in _kinds(plan)
+    assert plan.avoid == []
+
+
+def test_confirmed_and_ineffective_are_excluded():
+    intel = SimpleNamespace(consistently_ineffective_types=lambda: {"idor", "llm_injection", "jwt"})
+    hyp = SimpleNamespace(attack_type="jwt", endpoint="https://h/api/u", parameter="", rationale="", priority="high")
     ev = RouterEvidence(
         call_edges=[_edge("https://h/api/u", "id", "123")],
+        llm_endpoints=[("https://h/v1/chat", "/v1/chat")],
+        app_profile=SimpleNamespace(vuln_hypotheses=[hyp]),
         host_intel=intel,
     )
     plan = route(ev)
-    # sqli ruled out host-wide, but idor still recommended
-    assert ("run_scan", "sqli") not in _kinds(plan)
-    assert ("idor_probe", "idor") in _kinds(plan)
-    assert any(a.attack_type == "sqli" for a in plan.avoid)
+    # jwt ruled out host-wide; idor and llm_injection are flaws of one handler, so they stay
+    assert ("run_scan", "jwt") not in _kinds(plan)
+    assert {("idor_probe", "idor"), ("run_scan", "sqli"), ("run_scan", "llm_injection")} <= _kinds(plan)
+    assert [a.attack_type for a in plan.avoid] == ["jwt"]
 
 
 def test_empty_evidence_is_empty_plan():

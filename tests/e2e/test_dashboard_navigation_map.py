@@ -90,10 +90,8 @@ def test_top_bar_menus(ui):
 
 
 def test_connection_light_names_the_problem(ui):
-    label = ui.locator("#conn-lbl")
-    ui.evaluate("updateConnection({live: true, ai: true, aiText: 'Opus', local: true})")
-    assert label.inner_text() == "Opus" and ui.locator("#conn-local").is_visible()
-    ui.evaluate("updateConnection({ai: false})")
-    assert label.inner_text() == "AI not connected"
-    ui.evaluate("updateConnection({live: false})")
-    assert label.inner_text() == "Disconnected"
+    # All in one step: the page also refreshes the light by itself, with the real status.
+    shown = ui.evaluate("""() => [{live: true, ai: true, aiText: 'Opus', local: true}, {ai: false}, {live: false}].map(change => {
+        updateConnection(change);
+        return [document.getElementById('conn-lbl').innerText, document.getElementById('conn-local').checkVisibility()] })""")
+    assert shown == [["Opus", True], ["AI not connected", False], ["Disconnected", False]]

@@ -70,7 +70,7 @@ is a false positive:
 |---|---|
 | `ground_truth/dvwa_fixed.yaml` | DVWA at level `impossible`, same container |
 | `ground_truth/vampi_fixed.yaml` | VAmPI started with `vulnerable=0`: `docker compose -f tests/live/docker-compose.yml up -d vampi-fixed` |
-| `ground_truth/lab.yaml` | `uv run python -m tests.live.lab_app`: LDAP, XPath, SQL, loose comparison and DOM clobbering, each with its fixed twin |
+| `ground_truth/lab.yaml` | `uv run python -m tests.live.lab_app`: LDAP, XPath, SQL, loose comparison, DOM clobbering, SSRF and CRLF injection, each with its fixed twin |
 
 `ground_truth/juiceshop_sign_in.yaml` measures the optional test of sign-in forms. A spec
 turns on options that are off by default with `scan_config`.

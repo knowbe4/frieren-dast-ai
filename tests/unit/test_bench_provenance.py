@@ -15,6 +15,12 @@ from tests.live import lab_app, vuln_bench
 
 LIVE = Path("tests/live")
 SPECS = {p.stem: yaml.safe_load(p.read_text()) for p in sorted((LIVE / "ground_truth").glob("*.yaml"))}
+LAB_ROUTES = [*lab_app.ROUTES, *lab_app.HEADER_ROUTES]
+
+
+def _agents(classes) -> set:
+    """The agents that report these classes: the name is the same, except for CRLF."""
+    return {"discovery" if c == "crlf" else c for c in classes}
 
 
 def test_images_are_pinned_and_containers_exist() -> None:
@@ -30,7 +36,7 @@ def test_images_are_pinned_and_containers_exist() -> None:
 def test_expected_classes_exist(name) -> None:
     import dast.agents  # noqa: F401 - registers the agents
     expected = {c for e in SPECS[name]["endpoints"] for c in e["expect"]}
-    assert expected <= set(Coordinator._registry)
+    assert _agents(expected) <= set(Coordinator._registry)
 
 
 @pytest.mark.parametrize("fixed,vulnerable", [("dvwa_fixed", "dvwa"), ("vampi_fixed", "vampi")])
@@ -41,8 +47,8 @@ def test_fixed_spec_drives_the_same_routes(fixed, vulnerable) -> None:
 
 def test_lab_has_a_fixed_twin_for_every_flaw() -> None:
     by_path = {e["path"]: e for e in SPECS["lab"]["endpoints"]}
-    assert set(by_path) == {f"/{v}/{name}" for v in ("open", "fixed") for name in lab_app.ROUTES}
-    for name in lab_app.ROUTES:
+    assert set(by_path) == {f"/{v}/{name}" for v in ("open", "fixed") for name in LAB_ROUTES}
+    for name in LAB_ROUTES:
         opened, fixed = by_path[f"/open/{name}"], by_path[f"/fixed/{name}"]
         assert opened["expect"] and fixed["expect"] == []
         fields = opened.get("query") or opened["json"]
@@ -61,6 +67,15 @@ def test_lab_flaws_are_real_and_the_twins_are_fixed(name, attack, shown) -> None
     assert shown not in lab_app.answer(f"/fixed/{name}", attack)[2]
 
 
+@pytest.mark.parametrize("name,attack", [
+    ("language", {"lang": "x\r\nSet-Cookie:a=b"}),
+    ("region", {"region": "x%0D%0ASet-Cookie:a=b"}),
+])
+def test_lab_header_flaws_are_real_and_the_twins_are_fixed(name, attack) -> None:
+    assert "\r\n" in lab_app.copied_header(f"/open/{name}", attack)[1]
+    assert "\n" not in lab_app.copied_header(f"/fixed/{name}", attack)[1]
+
+
 def test_every_lab_flaw_is_chosen_from_its_own_request() -> None:
     from dast.ai.coordinator import _select_attack_types_for_params
     from dast.scanners.active_checks import CheckTarget
@@ -70,7 +85,7 @@ def test_every_lab_flaw_is_chosen_from_its_own_request() -> None:
             method=ep.get("method", "GET"), url=f"http://t.example{ep['path']}", headers=ep.get("headers", {}),
             body=json.dumps(fields) if where == "body" else None,
             params=[{"name": k, "value": str(v), "location": where} for k, v in fields.items()])
-        assert set(ep["expect"]) <= set(_select_attack_types_for_params(target, None)), ep["path"]
+        assert _agents(ep["expect"]) <= set(_select_attack_types_for_params(target, None)), ep["path"]
 
 
 RESULT = {"target": "t", "deterministic": True, "duration_seconds": 10.0, "false_positives": [],

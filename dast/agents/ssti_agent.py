@@ -25,6 +25,7 @@ from dast.payloads.loader import get_payloads
 from dast.proxy.plugin_manager import log_event
 from dast.agents import probe_common
 from dast.scanners.active_checks import _fmt_http_pair, _send
+from dast.scanners.taint import second_order_sink_urls
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -350,16 +351,30 @@ class SstiAgent(VulnAgent):
             return None
 
         body = resp.text[:_PROBE_WINDOW]
+        sink_urls = second_order_sink_urls(target, param_name, resp)
 
         # Check if the raw payload is echoed (stored, not evaluated)
         if payload in body:
+            if sink_urls:
+                return await self._probe_second_order(
+                    target, client, param, payload, expected, engines, resp, sink_urls
+                )
             return None
 
         # Only the result of THIS payload counts. Any other canary product on
         # the page (e.g. left behind by an earlier stored injection) proves
         # nothing about this request.
         if not _contains_result(body, expected):
-            return await self._engine_error_finding(target, param, payload, resp, body, get_baseline)
+            err_finding = await self._engine_error_finding(
+                target, param, payload, resp, body, get_baseline
+            )
+            if err_finding is not None:
+                return err_finding
+            if sink_urls:
+                return await self._probe_second_order(
+                    target, client, param, payload, expected, engines, resp, sink_urls
+                )
+            return None
 
         # Differential 1: the result must be NEW. A page that already carries
         # the product (a counter, an ID, a price) did not evaluate anything.
@@ -582,6 +597,125 @@ class SstiAgent(VulnAgent):
             raw_request=raw_req,
             raw_response=raw_resp[:2000],
         )
+
+    async def _probe_second_order(
+        self,
+        target: "CheckTarget",
+        client: "httpx.AsyncClient",
+        param: dict,
+        payload: str,
+        expected: str,
+        engines: List[str],
+        inject_resp: "httpx.Response",
+        sink_urls: List[str],
+    ) -> Optional[AgentFinding]:
+        """Confirm stored/second-order SSTI across ``target.url -> sink_url``.
+
+        Requires two distinct arithmetic/concatenation expressions injected at
+        ``target.url`` to evaluate into their respective products on ``sink_url``
+        without echoing the raw expressions.
+        """
+        param_name = param.get("name", "")
+        derived = _derive_confirmation(payload, expected)
+        if derived is None:
+            return None
+        confirm_payload, confirm_expected = derived
+        read_headers = {
+            k: v for k, v in (target.headers or {}).items()
+            if k.lower() not in ("content-type", "content-length")
+        }
+
+        for sink_url in sink_urls:
+            try:
+                sink_resp = await _send(client, "GET", sink_url, read_headers, None)
+            except Exception as exc:
+                logger.debug("ssti: second-order GET failed", url=sink_url, error=str(exc))
+                continue
+            if sink_resp is None:
+                continue
+            sink_body = (sink_resp.text or "")[:_PROBE_WINDOW]
+            if payload in sink_body or not _contains_result(sink_body, expected):
+                continue
+            # Ensure the confirmation result is not already statically present on sink_url.
+            if _contains_result(sink_body, confirm_expected):
+                continue
+
+            try:
+                confirm_inject = await probe_common.send_probe(
+                    target, client, param, confirm_payload, send=_send, forward_payload=True
+                )
+            except Exception as exc:
+                logger.debug("ssti: second-order confirm inject failed", error=str(exc))
+                continue
+            if confirm_inject is None:
+                continue
+
+            try:
+                sink_confirm_resp = await _send(client, "GET", sink_url, read_headers, None)
+            except Exception as exc:
+                logger.debug("ssti: second-order confirm GET failed", url=sink_url, error=str(exc))
+                continue
+            if sink_confirm_resp is None:
+                continue
+            sink_confirm_body = (sink_confirm_resp.text or "")[:_PROBE_WINDOW]
+            if confirm_payload in sink_confirm_body:
+                continue
+            if not _contains_result(sink_confirm_body, confirm_expected):
+                continue
+
+            # Restore original value best-effort so stored views are cleaned up.
+            try:
+                await probe_common.send_probe(
+                    target, client, param, str(param.get("value", "")), send=_send
+                )
+            except Exception:
+                pass
+
+            inject_req, _ = _fmt_http_pair(inject_resp)
+            _, sink_raw_resp = _fmt_http_pair(sink_confirm_resp)
+            engine_label = "/".join(engines) if engines else "unknown"
+            log_event(
+                "agent",
+                "finding",
+                f"Second-Order SSTI confirmed: {param_name} on {target.url} -> {sink_url}",
+                url=target.url,
+                finding="Second-Order SSTI",
+                source="agent",
+            )
+            logger.info(
+                "ssti: second-order confirmed",
+                url=target.url,
+                sink_url=sink_url,
+                param=param_name,
+                payload=payload,
+                confirm_payload=confirm_payload,
+            )
+            return AgentFinding(
+                title="Second-Order Server-Side Template Injection (SSTI)",
+                severity="critical",
+                cwe="CWE-1336",
+                attack_type="ssti",
+                evidence=(
+                    f"Parameter '{param_name}' on {target.method} {target.url} evaluated "
+                    f"stored expression '{payload}' to '{expected}' when rendered at "
+                    f"GET {sink_url}, and a second independent expression "
+                    f"'{confirm_payload}' evaluated to '{confirm_expected}' on the same sink. "
+                    f"Engine(s): {engine_label}.\n\n"
+                    f"Injection request:\n{inject_req}\n\n"
+                    f"Rendered sink response:\n{sink_raw_resp[:2000]}"
+                ),
+                confirmed=True,
+                payload=payload,
+                parameter=param_name,
+                url=target.url,
+                request_method=target.method,
+                bypass_validation=True,
+                raw_request=inject_req,
+                raw_response=sink_raw_resp[:2000],
+                probe_request=inject_req,
+                probe_response=sink_raw_resp[:2000],
+            )
+        return None
 
 
 Coordinator.register(SstiAgent)

@@ -174,8 +174,12 @@ class DiscoveryEngine:
         if ctx is None:
             return None
 
-        # Attach current call edges for this URL
-        edges = self._traffic_graph.edges_for_url(url)
+        # Attach incoming AND outbound call edges for this URL so multi-step
+        # agents know both upstream ID sources and downstream reader sinks.
+        edges = [
+            *self._traffic_graph.edges_for_url(url),
+            *self._traffic_graph.edges_from_url(url),
+        ]
         if edges:
             with self._lock:
                 existing_keys = {

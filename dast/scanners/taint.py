@@ -31,8 +31,8 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urljoin, urlparse
 
 from dast.utils.logger import get_logger
 
@@ -94,6 +94,10 @@ class TaintStore:
         self._max_markers = max_markers
         # Recorded correlations, de-duplicated by (token, observed endpoint key).
         self._correlations: Dict[str, TaintHit] = {}
+        # Active second-order probe claims, de-duplicated by
+        # (source_endpoint_key, source_param, observed_endpoint_key) so re-seeding
+        # during a follow-up scan never causes a re-scan loop.
+        self._claimed_followups: Set[Tuple[str, str, str]] = set()
 
     def mint(
         self,
@@ -212,3 +216,88 @@ class TaintStore:
                 continue
             result.append(hit)
         return result
+
+    def cross_endpoint_sinks_for(
+        self,
+        source_url: str,
+        source_param: Optional[str] = None,
+    ) -> List[str]:
+        """Distinct cross-location sink URLs observed for ``source_url`` (and optional ``source_param``)."""
+        seen: Set[str] = set()
+        urls: List[str] = []
+        for hit in self.correlations_for_source(source_url=source_url, source_param=source_param):
+            if not hit.is_cross_location:
+                continue
+            if hit.observed_url not in seen:
+                seen.add(hit.observed_url)
+                urls.append(hit.observed_url)
+        return urls
+
+    def claim_second_order_probe(
+        self,
+        source_url: str,
+        source_param: str,
+        observed_url: str,
+    ) -> bool:
+        """Claim a one-time active second-order follow-up scan for ``(source, param -> sink)``."""
+        key = (_endpoint_key(source_url), str(source_param or ""), _endpoint_key(observed_url))
+        with self._lock:
+            if key in self._claimed_followups:
+                return False
+            self._claimed_followups.add(key)
+            return True
+
+
+def second_order_sink_urls(
+    target: Any,
+    param_name: Optional[str] = None,
+    inject_resp: Optional[Any] = None,
+    max_urls: int = 3,
+) -> List[str]:
+    """Return verified same-host downstream sink/render URLs for ``target``.
+
+    Combines (in priority order):
+      1. Cross-endpoint taint correlations recorded in ``target.taint_store``
+      2. Same-host ``Location`` header from ``inject_resp`` (201 / 3xx redirects)
+      3. Outbound ``TrafficGraph`` ``CallEdge`` targets in ``target.discovery_context``
+    """
+    target_url = getattr(target, "url", "") or ""
+    if not target_url:
+        return []
+    target_host = urlparse(target_url).netloc.lower()
+    target_ep = _endpoint_key(target_url)
+    candidates: List[str] = []
+
+    def _add(raw_url: str) -> None:
+        u = (raw_url or "").strip()
+        if not u:
+            return
+        resolved = urljoin(target_url, u)
+        parsed = urlparse(resolved)
+        if parsed.scheme not in ("http", "https"):
+            return
+        if parsed.netloc.lower() != target_host:
+            return
+        if resolved not in candidates:
+            candidates.append(resolved)
+
+    taint_store = getattr(target, "taint_store", None)
+    if taint_store is not None and hasattr(taint_store, "cross_endpoint_sinks_for"):
+        for u in taint_store.cross_endpoint_sinks_for(target_url, param_name):
+            _add(u)
+
+    resp_headers = getattr(inject_resp, "headers", None)
+    if resp_headers is not None and hasattr(resp_headers, "get"):
+        try:
+            loc = resp_headers.get("location") or resp_headers.get("Location")
+            if isinstance(loc, str) and loc.strip():
+                _add(loc)
+        except Exception:
+            pass
+
+    disc = getattr(target, "discovery_context", None)
+    for edge in (getattr(disc, "call_edges", None) or []):
+        if _endpoint_key(getattr(edge, "source_url", "")) == target_ep:
+            _add(getattr(edge, "target_url", ""))
+
+    return candidates[:max_urls]

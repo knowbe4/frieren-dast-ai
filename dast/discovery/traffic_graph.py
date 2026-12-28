@@ -23,6 +23,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from dast.discovery.models import CallEdge
 from dast.utils.logger import get_logger
@@ -37,6 +38,12 @@ _MAX_VALUES_PER_HOST = 2000
 _MIN_VALUE_LEN = 3
 # Max value length to index (skip huge blobs)
 _MAX_VALUE_LEN = 256
+
+
+def _norm_url(url: str) -> str:
+    """Normalise URL to scheme://netloc/path (drop query/fragment) for edge lookup."""
+    p = urlparse(url or "")
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{p.path or '/'}"
 
 
 class _ValueIndex:
@@ -170,9 +177,22 @@ class TrafficGraph:
                         )
 
     def edges_for_url(self, url: str) -> List[CallEdge]:
-        """Return all edges where target_url == url."""
+        """Return all incoming edges where target_url matches url (exact or same host+path)."""
+        norm = _norm_url(url)
         with self._lock:
-            return [e for e in self._edges.values() if e.target_url == url]
+            return [
+                e for e in self._edges.values()
+                if e.target_url == url or _norm_url(e.target_url) == norm
+            ]
+
+    def edges_from_url(self, url: str) -> List[CallEdge]:
+        """Return all outbound edges where source_url matches url (exact or same host+path)."""
+        norm = _norm_url(url)
+        with self._lock:
+            return [
+                e for e in self._edges.values()
+                if e.source_url == url or _norm_url(e.source_url) == norm
+            ]
 
     # ── internals ──────────────────────────────────────────────────────
 

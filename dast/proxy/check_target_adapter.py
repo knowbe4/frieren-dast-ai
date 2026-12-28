@@ -522,6 +522,12 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         except Exception as exc:
             logger.debug("Bearer refresh for scan target failed", url=entry.url, error=str(exc))
 
+    known_read_urls: list[str] = []
+    if store is not None and entry.method.upper() in ("POST", "PUT", "PATCH"):
+        base_no_query = (entry.url or "").split("?", 1)[0]
+        if hasattr(store, "has_captured_request") and store.has_captured_request(base_no_query, "GET"):
+            known_read_urls.append(base_no_query)
+
     return CheckTarget(
         method=entry.method,
         url=entry.url,
@@ -541,4 +547,6 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         cookie_samesite=cookie_samesite or None,
         proxy_port=int(proxy_port) if proxy_port else 8080,
         csrf_form=_csrf_form_spec(entry, params),
+        taint_store=getattr(store, "taint_store", None) if store is not None else None,
+        known_read_urls=known_read_urls or None,
     )

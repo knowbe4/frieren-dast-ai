@@ -23,6 +23,7 @@ from dast.agents.payload_filter import get_filtered_payloads
 from dast.browser.launch import launch_chromium
 from dast.payloads.loader import get_payloads
 from dast.scanners.active_checks import _fmt_http_pair, _send, prepend_import_payloads
+from dast.scanners.taint import second_order_sink_urls
 from dast.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -283,6 +284,7 @@ class XssAgent(VulnAgent):
 
             # JSON/204 responses: payload was stored, not reflected.
             # Check for stored XSS by fetching a page that renders the value.
+            known_sinks = second_order_sink_urls(target, param["name"], resp)
             if "application/json" in content_type or resp.status_code == 204:
                 stored_finding = await self._check_stored_xss(
                     target, client, param, tagged, resp
@@ -292,6 +294,25 @@ class XssAgent(VulnAgent):
                     await self._restore_value(target, client, param)
                     return stored_finding
                 continue
+
+            # Non-JSON mutating endpoints (HTML confirmation page or 3xx redirect)
+            # that have a proven taint/redirect/call-edge sink and did not reflect
+            # the payload in-band: check the downstream render page (bounded to the
+            # first 3 seeds so non-vulnerable forms do not multiply requests).
+            is_write = (target.method or "").upper() in ("POST", "PUT", "PATCH")
+            is_redirect_or_created = resp.status_code in (201, 301, 302, 303, 307, 308)
+            if (
+                is_write
+                and (known_sinks or is_redirect_or_created)
+                and iteration < 3
+                and not (tagged in body_text and _REFLECTED_RE.search(body_text))
+            ):
+                stored_finding = await self._check_stored_xss(
+                    target, client, param, tagged, resp
+                )
+                if stored_finding:
+                    await self._restore_value(target, client, param)
+                    return stored_finding
 
             # Check for unencoded reflection — must appear in an HTML context
             if tagged in body_text and _REFLECTED_RE.search(body_text):
@@ -478,8 +499,12 @@ class XssAgent(VulnAgent):
             # _check_stored_xss uses) so a locally-renderable sink fires now.
             cookie_header = target.headers.get("cookie", "") or target.headers.get("Cookie", "")
             referer = target.headers.get("referer", "") or target.headers.get("Referer", "")
-            render_urls = [u for u in (referer, target.url.split("?")[0]) if u.startswith("http")]
-            for render_url in render_urls[:2]:
+            taint_sinks = second_order_sink_urls(target, param["name"])
+            render_urls = [
+                u for u in (*taint_sinks, referer, target.url.split("?")[0])
+                if u and u.startswith("http")
+            ]
+            for render_url in list(dict.fromkeys(render_urls))[:3]:
                 await _browser_confirm(render_url, self._proxy_port, cookie_header)
 
         # Target-side renderers (email preview, admin queues) may also fire —
@@ -558,19 +583,20 @@ class XssAgent(VulnAgent):
           3. GET on same URL — REST resources sometimes return the full object
         """
         import asyncio
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.05)
 
-        # Build list of URLs to check for rendered payload
-        urls_to_check: list = []
+        # Build list of URLs to check for rendered payload:
+        # 0. Proven cross-endpoint taint sinks, redirect Location, and TrafficGraph edges
+        urls_to_check: list = list(second_order_sink_urls(target, param["name"], inject_resp))
 
-        # 1. Referer — most reliable for stored XSS (page that triggered the PUT)
+        # 1. Referer — page that triggered the write
         referer = target.headers.get("referer", "") or target.headers.get("Referer", "")
-        if referer and referer.startswith("http"):
+        if referer and referer.startswith("http") and referer not in urls_to_check:
             urls_to_check.append(referer)
 
         # 2. Origin path — SPA root that renders data from this API
         origin = target.headers.get("origin", "") or target.headers.get("Origin", "")
-        if origin and origin.startswith("http") and origin != referer:
+        if origin and origin.startswith("http") and (origin + "/") not in urls_to_check and origin != referer:
             urls_to_check.append(origin + "/")
 
         # 3. GET on same URL
@@ -579,11 +605,16 @@ class XssAgent(VulnAgent):
             urls_to_check.append(get_url)
 
         logger.debug("stored_xss: checking %d render URLs", len(urls_to_check),
-                     param=param["name"], urls=urls_to_check[:3])
+                     param=param["name"], urls=urls_to_check[:4])
+
+        read_headers = {
+            k: v for k, v in (target.headers or {}).items()
+            if k.lower() not in ("content-type", "content-length")
+        }
 
         for check_url in urls_to_check:
             try:
-                get_resp = await _send(client, "GET", check_url, target.headers, None)
+                get_resp = await _send(client, "GET", check_url, read_headers, None)
             except Exception as exc:
                 logger.debug("stored_xss: GET failed", url=check_url, error=str(exc))
                 continue
@@ -594,10 +625,17 @@ class XssAgent(VulnAgent):
             body_text = get_resp.text
             content_type = get_resp.headers.get("content-type", "").lower()
 
-            # Check HTML responses for unencoded payload (look for marker OR full payload)
+            # Check HTML responses for unencoded payload: require either the exact
+            # HTML tag payload unescaped OR an unescaped executable tag carrying our
+            # marker (so an HTML-escaped '&lt;img ... dxss_...&gt;' on a page that has
+            # its own '<script src=...>' never false-positives).
             marker = _param_marker(param["name"])
             if "html" in content_type:
-                if (payload in body_text or marker in body_text) and _REFLECTED_RE.search(body_text):
+                unencoded_hit = (
+                    (payload in body_text and bool(_REFLECTED_RE.search(payload)))
+                    or any(marker in m.group(0) for m in _REFLECTED_RE.finditer(body_text))
+                )
+                if unencoded_hit:
                     return self._build_stored_finding(
                         target, param, payload, inject_resp, get_resp, check_url
                     )

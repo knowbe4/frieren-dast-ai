@@ -141,6 +141,40 @@ async def _extract(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": f"extract failed: {str(exc)[:200]}", "selector": selector}
 
 
+async def _upload_file(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any]:
+    from dast.triage import payload_safety
+
+    browser = _browser(ctx)
+    if browser is None:
+        return _unavailable()
+    selector = str(args.get("selector", "")).strip()
+    if not selector:
+        return {"ok": False, "error": "selector is required"}
+    filename = str(args.get("filename", "")).strip() or None
+    content = args.get("content")
+    content_str = str(content) if content is not None else None
+    mime_type = str(args.get("mime_type", "")).strip() or None
+
+    for label, candidate in (("filename", filename), ("content", content_str)):
+        if candidate:
+            verdict = payload_safety.make_safe(candidate)
+            if verdict.is_destructive:
+                out: Dict[str, Any] = {
+                    "ok": False,
+                    "error": f"destructive {label} refused: {verdict.reason}",
+                }
+                if verdict.safe_variant:
+                    out["safe_variant"] = verdict.safe_variant
+                return out
+
+    try:
+        return await browser.upload_file(
+            selector, filename=filename, content=content_str, mime_type=mime_type
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"upload_file failed: {str(exc)[:200]}", "selector": selector}
+
+
 _NAV_SCHEMA = {"type": "object", "properties": {
     "url": {"type": "string", "description": "In-scope URL to navigate the browser to."},
     "wait_for": {"type": "string", "description": "Optional CSS selector to wait for after load before returning — "
@@ -168,10 +202,22 @@ register(Tool(name="browser_navigate", input_schema=_NAV_SCHEMA, handler=_naviga
                 "Use before snapshot/fill/click to load a page (e.g. a form you must submit with a fresh CSRF token). "
                 "For a client-rendered SPA, pass wait_for=<selector> so it returns only once the real UI has mounted."))
 register(Tool(name="browser_snapshot", input_schema=_EMPTY_SCHEMA, handler=_snapshot, tags=["browser", "read"],
-    description="Read the current page: its url, title, forms (with field name/type/hidden), visible buttons, and links. "
-                "Use this to discover what selectors to fill/click — do not guess the DOM."))
+    description="Read the current page: its url, title, forms (with field name/type/hidden/invalid), visible buttons, "
+                "links, active_modal (when an in-page dialog/drawer is open), alerts (toasts/validation errors), "
+                "page_digest (headings, tables, text excerpt), and recent_requests captured by the proxy."))
 register(Tool(name="browser_fill", input_schema=_SEL_SCHEMA, handler=_fill, tags=["browser", "active"],
     description="Fill a form field in the agent browser (selector + value). Use for inputs/textareas before submitting a form."))
+register(Tool(name="browser_upload_file", input_schema={
+    "type": "object",
+    "properties": {
+        "selector": {"type": "string", "description": "CSS selector of the <input type='file'> element."},
+        "filename": {"type": "string", "description": "Filename to attach (optional; defaults to a type-appropriate canary file)."},
+        "content": {"type": "string", "description": "Optional text content for the uploaded file."},
+        "mime_type": {"type": "string", "description": "Optional MIME type (e.g. text/plain, image/png, application/pdf)."},
+    },
+    "required": ["selector"],
+}, handler=_upload_file, tags=["browser", "active"],
+    description="Attach an in-memory file to an <input type='file'> in the agent browser before submitting an upload form."))
 register(Tool(name="browser_click", input_schema=_SEL_SCHEMA, handler=_click, tags=["browser", "active"],
     description="Click an element in the agent browser (e.g. a submit button). Set expect_navigation=true when the click loads a new page."))
 register(Tool(name="browser_wait_for", input_schema=_WAIT_SCHEMA, handler=_wait_for, tags=["browser", "read"],

@@ -64,6 +64,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **match & replace dry run (`POST /api/settings/match-replace/validate`, "Test rule" button)** — says
   whether a rule is valid and, against a sample request (pasted inline or a history entry id), whether it
   would match and which bytes it would change, before the rule is saved.
+- **form replay (`dast/chains/form_replay.py`, tool `form_replay`)** — replays a captured form submission with
+  changed fields: it opens the form page for a fresh CSRF token, repeats the file upload the form depends on, and
+  writes the body in its original encoding (form, double URL-encoded, multipart or JSON, arrays included). Only a
+  request that is an upload is repeated, a body that cannot carry the change is refused instead of replaced, and
+  every input is checked for destructive payloads before anything is sent. With `session_name` every step uses only
+  that session's cookies and auth headers, and the call is refused when the session cannot authenticate.
 
 ### Changed
 - **dashboard redesign (`dast/proxy/ui/`)** — a sidebar with seven areas replaces thirteen tabs; no function was

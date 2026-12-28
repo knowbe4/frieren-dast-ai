@@ -49,6 +49,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   class when it needs it: what to try beyond the agent, what is proof, and what only looks like it.
 - **benchmark (`tests/live/`)** — images pinned by digest, fixed twins of the targets to measure false
   positives, a local lab target, provenance in every result, `--same-as` and `--max-false-positives`.
+- **benchmark request volume and workflow routes (`tests/live/`)** — results count the probe requests under
+  `telemetry`, `--max-probe-requests` fails a run above a limit, and `ground_truth/lab_workflows.yaml` measures
+  multi-step forms, stored values and an application filter, each with a fixed twin.
 - **encoding-aware match & replace (`dast/proxy/proxy_settings.py`)** — a body or URL rule can match the
   URL-decoded view of a percent-encoded request (`url-decoded` or `double-url-decoded`), so the operator
   writes `name=value` instead of `name%3Dvalue`. The engine decodes, replaces and re-encodes the same

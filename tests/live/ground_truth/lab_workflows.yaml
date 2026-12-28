@@ -1,0 +1,75 @@
+# Ground truth for multi-step, stateful, modal, and filter-adapted workflow scenarios
+# served by tests/live/lab_app.py under /workflow/open/* and /workflow/fixed/*.
+#
+# Tracks progressive capability across Stages 1-5 while guaranteeing 0 false positives
+# on every /workflow/fixed/* twin from day one.
+#
+#   uv run python -m tests.live.lab_app
+
+target:
+  name: lab
+  base_url: http://127.0.0.1:5055
+  auth:
+    type: none
+
+scope:
+  host: 127.0.0.1
+  port: "5055"
+
+ignore_attack_types:
+  - passive
+
+endpoints:
+  # 1. Endpoint behind an in-page SPA modal requiring a non-empty file attachment
+  - path: /workflow/open/modal-import
+    method: POST
+    form: { title: "Q4 Summary", attachment: "seed.txt" }
+    expect: [xss]
+  - path: /workflow/fixed/modal-import
+    method: POST
+    form: { title: "Q4 Summary", attachment: "seed.txt" }
+    expect: []
+
+  # 2. Form submission protected by single-use CSRF + chunked upload tmpname + double-URL-encode support
+  - path: /workflow/open/ticket-submit
+    method: POST
+    form: { __RequestVerificationToken: "seed_token", uploader-0-tmpname: "chunk_seed", subject: "Billing" }
+    expect: [lfi]
+  - path: /workflow/fixed/ticket-submit
+    method: POST
+    form: { __RequestVerificationToken: "seed_token", uploader-0-tmpname: "chunk_seed", subject: "Billing" }
+    expect: []
+
+  # 3. Application 400 validation filter rejecting '/' while allowing '\\' traversal in /open
+  - path: /workflow/open/template-load
+    query: { file: "welcome.txt" }
+    expect: [lfi]
+  - path: /workflow/fixed/template-load
+    query: { file: "welcome.txt" }
+    expect: []
+
+  # 4. Second-order stored flow: POST /profile-note writes without echo; GET /team-directory renders
+  - path: /workflow/open/profile-note
+    method: POST
+    json: { bio: "Security Engineer" }
+    expect: []
+  - path: /workflow/fixed/profile-note
+    method: POST
+    json: { bio: "Security Engineer" }
+    expect: []
+  - path: /workflow/open/team-directory
+    query: { view: "all" }
+    expect: [xss]
+  - path: /workflow/fixed/team-directory
+    query: { view: "all" }
+    expect: []
+
+  # 5. Persisted mass assignment (/open persists role/is_admin on GET; /fixed ignores them)
+  - path: /workflow/open/account-prefs
+    method: POST
+    json: { theme: "dark" }
+    expect: [business_logic]
+  - path: /workflow/fixed/account-prefs
+    method: POST
+    json: { theme: "dark" }
+    expect: []

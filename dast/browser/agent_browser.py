@@ -15,6 +15,7 @@ and reused so multi-step form state persists between tool calls.
 from __future__ import annotations
 
 import asyncio
+import re
 import time as _time
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,10 @@ from dast.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Playwright's error when fill() targets a file input. The same sentence names other
+# input types ("checkbox", "radio"), so the type has to be part of the match.
+_FILE_INPUT_FILL_ERROR = re.compile(r"""input of type ["']file["'] cannot be filled""", re.I)
+
 # Proxy-history source tag. The agent-browser is the copilot's own in-process browser, so
 # every request it makes (the login cascade's navigations, the SPA login POST, session
 # probes, browser_navigate) is labeled "copilot" in proxy history — NOT "proxy", which
@@ -36,11 +41,20 @@ logger = get_logger(__name__)
 _SOURCE_HEADER = "x-dast-source"
 _SOURCE_LABEL = "copilot"
 
-# Compact page view for the model: forms (with fields), buttons, and links.
+# Compact page view for the model: forms (with fields), buttons, links, active
+# modal/dialog context, visible alerts/validation errors, and a structured text
+# digest (headings, table headers/sample rows, excerpt).
 _SNAPSHOT_JS = r"""
 () => {
-  const vis = el => { const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };
+  const DIALOG_SEL = 'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.modal.show,.drawer.open';
+  const ALERT_SEL = '[role="alert"],[role="status"],[aria-live="assertive"],[aria-live="polite"],.alert,.toast,.toast-error,.error,.invalid-feedback,.notification';
+  const vis = el => {
+    try {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+    } catch (e) { return false; }
+  };
   // Traverse OPEN shadow roots too: modern SPAs (SvelteKit, web components, the target's
   // login) render the form inside shadow DOM, which document.querySelectorAll does NOT
   // pierce — so a plain snapshot reported 0 inputs/buttons on a form that is clearly
@@ -48,20 +62,38 @@ _SNAPSHOT_JS = r"""
   // since Playwright CSS selectors pierce open shadow DOM) the real fields.
   const deepQA = (root, sel, out) => {
     try { out.push(...root.querySelectorAll(sel)); } catch (e) {}
-    root.querySelectorAll('*').forEach(el => { if (el.shadowRoot) deepQA(el.shadowRoot, sel, out); });
+    try {
+      root.querySelectorAll('*').forEach(el => { if (el.shadowRoot) deepQA(el.shadowRoot, sel, out); });
+    } catch (e) {}
     return out;
   };
-  const field = i => ({
-    tag: i.tagName.toLowerCase(), type: (i.getAttribute('type') || '').toLowerCase(),
-    name: i.getAttribute('name') || '', id: i.id || '',
-    placeholder: i.getAttribute('placeholder') || '',
-    label: i.getAttribute('aria-label') || '',
-    autocomplete: i.getAttribute('autocomplete') || '',
-    hidden: (i.getAttribute('type') || '').toLowerCase() === 'hidden' || !vis(i),
+  const field = i => {
+    const type = (i.getAttribute('type') || '').toLowerCase();
+    const isFile = type === 'file';
+    return {
+      tag: i.tagName.toLowerCase(),
+      type,
+      name: i.getAttribute('name') || '',
+      id: i.id || '',
+      placeholder: i.getAttribute('placeholder') || '',
+      label: i.getAttribute('aria-label') || '',
+      autocomplete: i.getAttribute('autocomplete') || '',
+      accept: isFile ? (i.getAttribute('accept') || '') : '',
+      invalid: i.getAttribute('aria-invalid') === 'true'
+        || (typeof i.checkValidity === 'function' && !!i.value && !i.checkValidity()),
+      hidden: type === 'hidden' || (!isFile && !vis(i)),
+    };
+  };
+  const btnInfo = b => ({
+    text: (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().slice(0, 40),
+    id: b.id || '',
+    name: b.getAttribute('name') || '',
+    type: (b.getAttribute('type') || '').toLowerCase(),
   });
   const forms = deepQA(document, 'form', []).slice(0, 10).map(f => ({
     id: f.id || '', name: f.getAttribute('name') || '',
     action: f.getAttribute('action') || '', method: (f.getAttribute('method') || 'get').toUpperCase(),
+    in_modal: !!(f.closest && f.closest(DIALOG_SEL)),
     fields: deepQA(f, 'input,select,textarea', []).slice(0, 40).map(field),
   }));
   // All interactive fields across the page (incl. shadow DOM), even when they are NOT
@@ -69,15 +101,55 @@ _SNAPSHOT_JS = r"""
   const fields = deepQA(document, 'input,select,textarea', []).slice(0, 40).map(field);
   const buttons = deepQA(document,
       'button,input[type=submit],input[type=button],[role=button]', [])
-    .filter(vis).slice(0, 25).map(b => ({
-      text: (b.innerText || b.value || '').trim().slice(0, 40), id: b.id || '',
-      name: b.getAttribute('name') || '',
-      type: (b.getAttribute('type') || '').toLowerCase(),
-    }));
+    .filter(vis).slice(0, 25).map(btnInfo);
   const links = deepQA(document, 'a[href]', []).filter(vis).slice(0, 25).map(a => ({
     text: (a.innerText || '').trim().slice(0, 40), href: a.getAttribute('href') || '', id: a.id || '',
   }));
-  return { forms, fields, buttons, links };
+
+  // Active modal / drawer currently rendered on top of the page.
+  const openDialogs = deepQA(document, DIALOG_SEL, []).filter(vis);
+  let active_modal = null;
+  if (openDialogs.length) {
+    const dlg = openDialogs[openDialogs.length - 1];
+    const h = dlg.querySelector('h1,h2,h3,h4,[class*="title"]');
+    active_modal = {
+      id: dlg.id || '',
+      title: ((h && (h.innerText || h.textContent)) || dlg.getAttribute('aria-label') || '').trim().slice(0, 80),
+      text: ((dlg.innerText || dlg.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 240),
+      fields: deepQA(dlg, 'input,select,textarea', []).slice(0, 20).map(field),
+      buttons: deepQA(dlg, 'button,input[type=submit],input[type=button],[role=button]', [])
+        .filter(vis).slice(0, 12).map(btnInfo),
+    };
+  }
+
+  // Visible error / validation / toast / alert messages.
+  const alerts = [];
+  deepQA(document, ALERT_SEL, []).filter(vis).forEach(el => {
+    if (alerts.length >= 8) return;
+    const t = ((el.innerText || el.textContent || el.getAttribute('aria-label') || '')
+      .replace(/\s+/g, ' ').trim()).slice(0, 140);
+    if (t && !alerts.includes(t)) alerts.push(t);
+  });
+
+  // Compact visible-data digest: headings, tables (headers + sample row), and body excerpt.
+  const headings = deepQA(document, 'h1,h2,h3', []).filter(vis).slice(0, 8)
+    .map(h => (h.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60))
+    .filter(Boolean);
+  const tables = deepQA(document, 'table', []).filter(vis).slice(0, 3).map(tbl => {
+    const headers = [...tbl.querySelectorAll('th')].slice(0, 8)
+      .map(th => (th.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 30)).filter(Boolean);
+    const bodyRows = [...tbl.querySelectorAll('tbody tr, tr')].filter(r => r.querySelector('td'));
+    const sample = bodyRows.length
+      ? [...bodyRows[0].querySelectorAll('td')].slice(0, 8)
+          .map(td => (td.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40))
+      : [];
+    return { headers, rows: bodyRows.length, sample };
+  });
+  const rawBodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+  const text_excerpt = rawBodyText.replace(/\s+/g, ' ').trim().slice(0, 360);
+  const page_digest = { headings, tables, text_excerpt };
+
+  return { forms, fields, buttons, links, active_modal, alerts, page_digest };
 }
 """
 
@@ -179,6 +251,7 @@ class AgentBrowser:
         self._page: Any = None
         self._lock = asyncio.Lock()
         self._last_cookie_sync: float = 0.0
+        self._last_action_ts: float = 0.0
         # Most recent JS dialog (alert/confirm/prompt) the live page raised, e.g. the
         # alert() a reflected-XSS payload fires. {"type", "message"} or None. Browser
         # tools surface this as proof the injected script executed. See _ensure_page.
@@ -605,8 +678,43 @@ class AgentBrowser:
                     pass
         return False
 
+    _STATIC_ASSET_EXTS = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+                          ".ico", ".woff", ".woff2", ".ttf", ".map", ".webp", ".avif")
+
+    def _recent_proxy_requests(self, since_ts: float, limit: int = 8) -> List[Dict[str, Any]]:
+        """Return recent non-static in-scope HTTP entries captured by the proxy since ``since_ts``."""
+        store = getattr(self, "_store", None)
+        if store is None:
+            return []
+        try:
+            entries = store.in_scope_entries() if hasattr(store, "in_scope_entries") else store.all_entries()
+        except Exception:
+            return []
+        matched: List[Dict[str, Any]] = []
+        for entry in reversed(list(entries or [])):
+            if len(matched) >= limit:
+                break
+            ts = float(getattr(entry, "ts", 0.0) or 0.0)
+            if ts < since_ts:
+                continue
+            src = str(getattr(entry, "source", "") or "")
+            if src in ("agent", "imported", "out-of-scope"):
+                continue
+            path_l = str(getattr(entry, "path", "") or "").lower()
+            if any(path_l.endswith(ext) for ext in self._STATIC_ASSET_EXTS):
+                continue
+            matched.append({
+                "entry_id": getattr(entry, "id", ""),
+                "method": getattr(entry, "method", "GET"),
+                "url": getattr(entry, "url", ""),
+                "status": getattr(entry, "response_status", None),
+            })
+        matched.reverse()
+        return matched
+
     async def navigate(self, url: str, timeout_ms: int = 20000,
                        wait_selector: Optional[str] = None) -> Dict[str, Any]:
+        self._last_action_ts = _time.time()
         page = await self._ensure_page()
         await self.ensure_fresh_cookies()
         if any(kw in url.lower() for kw in ("/login", "/sign_in", "/signin", "/auth/sign")):
@@ -672,6 +780,7 @@ class AgentBrowser:
 
         Internal re-mint mechanism for the Bearer refresh ladder — not an agent-chosen
         primitive, so it is not registered as an MCP tool."""
+        self._last_action_ts = _time.time()
         page = await self._ensure_page()
         resp = None
         try:
@@ -691,9 +800,59 @@ class AgentBrowser:
                               f"{dialog.get('message')!r}) — script executed")
         return result
 
-    async def fill(self, selector: str, value: str, timeout_ms: int = 10000) -> Dict[str, Any]:
+    async def upload_file(
+        self,
+        selector: str,
+        filename: Optional[str] = None,
+        content: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        timeout_ms: int = 10000,
+    ) -> Dict[str, Any]:
+        """Attach an in-memory file payload to an ``<input type="file">`` element."""
+        from dast.ai import canaries
+
+        self._last_action_ts = _time.time()
         page = await self._ensure_page()
-        await page.fill(selector, value, timeout=timeout_ms)
+        default_payload = canaries.form_file_payload(filename or "", selector)
+        final_name = (filename or "").strip() or default_payload["name"]
+        final_mime = (mime_type or "").strip() or default_payload["mimeType"]
+        final_buf = content.encode("utf-8") if content is not None else default_payload["buffer"]
+        await page.set_input_files(
+            selector,
+            {"name": final_name, "mimeType": final_mime, "buffer": final_buf},
+            timeout=timeout_ms,
+        )
+        result: Dict[str, Any] = {
+            "ok": True,
+            "selector": selector,
+            "filename": final_name,
+            "mime_type": final_mime,
+            "bytes": len(final_buf),
+        }
+        dialog = self.pop_last_dialog()
+        if dialog is not None:
+            result["dialog"] = dialog
+            result["note"] = (f"JS dialog fired ({dialog.get('type')}: "
+                              f"{dialog.get('message')!r}) — script executed")
+        return result
+
+    async def fill(self, selector: str, value: str, timeout_ms: int = 10000) -> Dict[str, Any]:
+        self._last_action_ts = _time.time()
+        page = await self._ensure_page()
+        try:
+            await page.fill(selector, value, timeout=timeout_ms)
+        except Exception as exc:
+            if _FILE_INPUT_FILL_ERROR.search(str(exc)):
+                uploaded = await self.upload_file(
+                    selector, filename=value or None, timeout_ms=timeout_ms
+                )
+                uploaded.setdefault(
+                    "note",
+                    "target is <input type='file'>; attached benign in-memory file "
+                    "(use browser_upload_file for custom filename/content)",
+                )
+                return uploaded
+            raise
         result: Dict[str, Any] = {"ok": True, "selector": selector}
         # Surface a JS dialog raised by filling (e.g. an onfocus/oninput XSS alert()) as
         # execution evidence. Only ADDS a key when a dialog fired — existing keys untouched.
@@ -706,6 +865,8 @@ class AgentBrowser:
 
     async def click(self, selector: str, timeout_ms: int = 10000,
                     expect_nav: bool = False) -> Dict[str, Any]:
+        click_ts = _time.time()
+        self._last_action_ts = click_ts
         page = await self._ensure_page()
         if expect_nav:
             try:
@@ -716,6 +877,11 @@ class AgentBrowser:
         else:
             await page.click(selector, timeout=timeout_ms)
         result: Dict[str, Any] = {"ok": True, "selector": selector, "url": page.url}
+        if getattr(self, "_store", None) is not None:
+            await asyncio.sleep(0.15)
+            triggered = self._recent_proxy_requests(click_ts, limit=6)
+            if triggered:
+                result["triggered_requests"] = triggered
         # Surface a JS dialog raised by the click (e.g. an onclick XSS alert()) as execution
         # evidence. Only ADDS a key when a dialog fired — existing keys untouched.
         dialog = self.pop_last_dialog()
@@ -759,7 +925,11 @@ class AgentBrowser:
         # still snapshots promptly once both attempts time out).
         await self._wait_for_hydration(page, timeout_ms=8000)
         view = await page.evaluate(_SNAPSHOT_JS)
-        result: Dict[str, Any] = {"ok": True, "url": page.url, "title": await page.title(), **view}
+        result: Dict[str, Any] = {"ok": True, "url": page.url, "title": await page.title(), **(view or {})}
+        since_ts = float(getattr(self, "_last_action_ts", 0.0) or 0.0) or (_time.time() - 30.0)
+        recent = self._recent_proxy_requests(since_ts, limit=8)
+        if recent:
+            result["recent_requests"] = recent
         # Peek (do NOT pop) any JS dialog the page has raised, so a snapshot after an XSS
         # delivery still shows the execution evidence without consuming it. Only ADDS a key.
         dialog = self.last_dialog

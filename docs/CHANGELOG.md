@@ -6,6 +6,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **pop-up windows and file uploads in the explorer (`dast/proxy/spa_explorer.py`)** — the explorer follows
+  dialogs and drawers that open without a change of URL, collects their links and, with form submission on,
+  fills and sends their forms, including file inputs. It acts only inside the open dialog: the form behind it
+  is not filled or sent, and a dialog is dismissed only by a control that does nothing but close it, or by
+  loading the page again.
+- **tool `browser_upload_file`, richer `browser_snapshot`** — the copilot attaches an in-memory file to a file
+  input, and a snapshot reports the open dialog, alerts, tables and the requests the page just sent.
 - **SSRF through a backend the caller names** — values such as `/r/<id>@<host>` or a `keyServer` parameter are
   recognised (`dast/discovery/backend_selector.py`), and the ssrf agent answers in place of that backend
   (`dast/scanners/mock_upstream.py`, JSON and SOAP) to prove whether the application fetches the URL it is given.

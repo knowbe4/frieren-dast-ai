@@ -76,12 +76,12 @@ it on under Plugins.
 
 ## MCP tools
 
-`dast-ai mcp` serves 77 tools, each with its own JSON schema.
+`dast-ai mcp` serves 78 tools, each with its own JSON schema.
 
 | Group | Tools |
 |---|---|
 | Requests | `send_request`, `test_unauth`, `diff_responses`, `extract_response`, `verify_reflection`, `validate_chain`, `match_replace`, `upload_to_presigned_url`, `race_condition_probe` |
-| Browser | `browser_navigate`, `browser_snapshot`, `browser_fill`, `browser_click`, `browser_extract`, `browser_wait_for`, `browser_fetch`, `browser_login`, `browser_login_adaptive`, `crawl`, `explore` |
+| Browser | `browser_navigate`, `browser_snapshot`, `browser_fill`, `browser_upload_file`, `browser_click`, `browser_extract`, `browser_wait_for`, `browser_fetch`, `browser_login`, `browser_login_adaptive`, `crawl`, `explore` |
 | Auth and sessions | `activate_login_profile`, `list_login_profiles`, `list_login_sessions`, `save_login_session`, `get_bearer_token`, `get_app_token`, `prime_session`, `token_inventory`, `get_transport_capability`, `record_transport_capability` |
 | Recon | `get_history`, `find_backend_selectors`, `content_discovery`, `param_mining`, `import_scan_output` |
 | Probes | `sqli_probe`, `xss_probe`, `idor_probe`, `authz_differential_probe`, `run_multiuser_idor`, `prototype_pollution_probe`, `web_cache_deception_probe` |

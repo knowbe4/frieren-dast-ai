@@ -770,7 +770,8 @@ _TOOL_PHASES: Dict[str, set] = {
     "escalate": {"send_request", "form_replay", "test_unauth", "diff_responses", "extract_response",
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
                  "find_backend_selectors", "responder_set", "responder_poll", "responder_stop",
-                 "match_replace", "browser_fill", "browser_click", "browser_fetch",
+                 "match_replace", "browser_fill", "browser_upload_file",
+                 "browser_click", "browser_fetch",
                  "browser_wait_for", "attack_finding", "invent_chain", "validate_chain",
                  "get_findings", "get_playbook", "url_encode", "url_decode", "base64_encode",
                  "base64_decode", "html_encode", "html_decode"},
@@ -2295,7 +2296,8 @@ class CopilotSession:
                         (tool_name == "send_request" and str(
                             tool_args.get("method", "")
                         ).strip().upper() in ("POST", "PUT", "PATCH", "DELETE"))
-                        or tool_name in ("browser_fill", "browser_click",
+                        or tool_name in ("browser_fill", "browser_upload_file",
+                                         "browser_click",
                                          "browser_navigate", "browser_wait_for")
                     ):
                         self._seen_calls.clear()

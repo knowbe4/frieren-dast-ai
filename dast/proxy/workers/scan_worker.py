@@ -210,8 +210,14 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
             # what lets a session_safe autonomous run — which keeps ambient ai_mode OFF to avoid
             # flooding a strict single-session target — still run the full VulnAgent arsenal on
             # the endpoints it deliberately scans (ambient crawl-queued entries stay deterministic).
-            run_agents = bool(is_imported or runner._store.ai_mode
-                              or getattr(entry, "ai_queued", False))
+            ai_enabled = bool(runner._store.ai_mode)
+            agentless_active = bool(runner._engine_config.get("agentless_active", False))
+            run_agents = bool(
+                is_imported
+                or ai_enabled
+                or agentless_active
+                or getattr(entry, "ai_queued", False)
+            )
 
             # Scope is a hard safety boundary — never bypassed by a queue click.
             # Only an explicit import (a deliberate, specific target list) may
@@ -371,6 +377,15 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 budget_ceiling = float(
                     runner._engine_config.get("scan_budget_seconds", 300) or 300
                 )
+                # Hard "AI Disabled By Default" invariant: when ai_mode is off
+                # (Agentless Active scan, explicit Scan click with AI off, or imported
+                # targets with AI off), run deterministic VulnAgents with ZERO LLM calls.
+                effective_llm_planner = bool(
+                    ai_enabled and runner._engine_config.get("llm_planner", True)
+                )
+                effective_llm_validator = bool(
+                    ai_enabled and runner._engine_config.get("llm_validator", True)
+                )
                 outcome = await run_active_checks(
                     target, proxy_url=proxy_url, model_id=model_id,
                     confidence_threshold=confidence_threshold,
@@ -381,8 +396,14 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     taint_store=runner._store.taint_store,
                     budget_ceiling=budget_ceiling,
                     return_outcome=True,
-                    use_llm_planner=bool(runner._engine_config.get("llm_planner", True)),
-                    use_llm_validator=bool(runner._engine_config.get("llm_validator", True)),
+                    use_llm_planner=effective_llm_planner,
+                    use_llm_validator=effective_llm_validator,
+                    agentless_funnel=bool(
+                        runner._engine_config.get("agentless_funnel_enabled", True)
+                    ),
+                    host_scoped_header_fuzz=bool(
+                        runner._engine_config.get("host_scoped_header_fuzz", True)
+                    ),
                 )
                 findings = outcome.findings
             except asyncio.CancelledError:

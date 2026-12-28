@@ -154,6 +154,13 @@ class ProxyRunner:
             "llm_planner": True,
             "llm_validator": True,
             "probe_diff": False,
+            # Agentless 2.0 switches:
+            # - agentless_active: run deterministic VulnAgents even when AI mode is off (zero LLM calls).
+            # - agentless_funnel_enabled: Stage 0 break/repair syntactic funnel in no-LLM scans.
+            # - host_scoped_header_fuzz: sweep common headers/cookies once per host instead of every route.
+            "agentless_active": False,
+            "agentless_funnel_enabled": True,
+            "host_scoped_header_fuzz": True,
             # After an oracle proves a finding, scan sibling endpoints for the same
             # class (see dast/triage/variants.py).
             "variant_hunt": False,

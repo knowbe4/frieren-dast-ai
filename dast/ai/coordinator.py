@@ -89,6 +89,7 @@ class SelectionNotes:
 
     not_tested: Dict[str, str] = field(default_factory=dict)          # left out: attack_type -> why
     behind: Set[str] = field(default_factory=set)                     # kept, with a later and shorter run
+    untested_secondary: Set[str] = field(default_factory=set)         # classes needed for an unswept header/cookie on this host
 
 
 # ── Activity log ───────────────────────────────────────────────────────────
@@ -411,18 +412,36 @@ _FLAG_NAME_RE = _re.compile(
     r"confirm|agree|accept|remember|submit|preview|draft|force|dry_?run|async|bool)")
 
 
-def _classify_param(name: str, value: str) -> str:
+_HEADER_META_NAMES = frozenset({
+    "user-agent", "accept-language", "x-api-version", "forwarded", "x-forwarded-proto",
+})
+_HEADER_IP_NAMES = frozenset({
+    "x-forwarded-for", "x-real-ip", "x-client-ip", "x-originating-ip", "true-client-ip",
+})
+_HEADER_URL_NAMES = frozenset({
+    "referer", "origin", "x-forwarded-host", "x-forwarded-url",
+})
+
+
+def _classify_param(name: str, value: str, location: str = "query") -> str:
     """
-    Classify a parameter by its name and value into a semantic type.
+    Classify a parameter by its name, value, and location into a semantic type.
 
     Returns one of: "numeric_id", "uuid", "path", "search", "token", "boolean",
-                    "json", "empty", "string"
+                    "json", "empty", "string", "header_meta", "header_ip", "header_url"
     """
     name_l = name.lower()
     val = (value or "").strip()
 
     if not val:
         return "empty"
+    if location == "header":
+        if name_l in _HEADER_META_NAMES:
+            return "header_meta"
+        if name_l in _HEADER_IP_NAMES:
+            return "header_ip"
+        if name_l in _HEADER_URL_NAMES:
+            return "header_url"
     if val in ("true", "false") or (val in ("1", "0") and _FLAG_NAME_RE.search(name)):
         return "boolean"
     if _NUMERIC_RE.match(val):
@@ -476,6 +495,9 @@ _PARAM_ATTACK_MAP: Dict[str, List[str]] = {
                         # injection classes genuinely don't apply, but flipping a
                         # boolean while polluting Object.prototype is a real pattern
     "empty":      ["sqli", "xss", "ldap", "xpath"],  # try basic canaries on empty params
+    "header_meta": ["sqli", "xss", "ssti", "cmdi", "ldap"],
+    "header_ip":   ["sqli", "xss", "cmdi"],
+    "header_url":  ["sqli", "xss", "ssrf", "open_redirect"],
 }
 
 # Canary payloads for the pre-probe pass — 1 fast payload per attack type.
@@ -1034,6 +1056,7 @@ def _select_attack_types_for_params(
     target: "CheckTarget",
     host_intel: Optional[object],
     notes: Optional[SelectionNotes] = None,
+    host_scoped_header_fuzz: bool = False,
 ) -> List[str]:
     """
     Deterministically select which attack types to attempt based on parameter
@@ -1071,18 +1094,31 @@ def _select_attack_types_for_params(
     if is_graphql:
         candidate_types.update(["sqli", "nosql"])
 
+    tested_secondary_map = (
+        (getattr(host_intel, "tested_secondary_params", None) or {})
+        if (host_scoped_header_fuzz and host_intel is not None)
+        else {}
+    )
     for param in (target.params or []):
         pname = param.get("name", "")
         pval = param.get("value", "")
+        ploc = param.get("location", "query")
         if pname.lower() in _AUTH_TOKEN_PARAMS:
             continue
-        ptype = _classify_param(pname, pval)
-        called_for = common_types if param.get("location") in ("header", "cookie") else candidate_types
-        called_for.update(_PARAM_ATTACK_MAP.get(ptype, []))
-        # A name such as "uid" reads as a numeric id, but with text in it, it is how a
-        # directory is searched.
+        ptype = _classify_param(pname, pval, ploc)
+        mapped = list(_PARAM_ATTACK_MAP.get(ptype, []))
         if ptype == "numeric_id" and pval and not str(pval).isdigit():
-            called_for.add("ldap")
+            mapped.append("ldap")
+        if ploc in ("header", "cookie"):
+            pname_l = pname.lower()
+            for at in mapped:
+                if host_scoped_header_fuzz and pname_l in tested_secondary_map.get(at, ()):
+                    continue
+                common_types.add(at)
+                if host_scoped_header_fuzz:
+                    notes.untested_secondary.add(at)
+        else:
+            candidate_types.update(mapped)
 
     # JSON-body parameters are NoSQL sinks regardless of the scalar's shape.
     # A body param named `id` holding an opaque seed string classifies as
@@ -1321,13 +1357,30 @@ def _select_attack_types_for_params(
     return result
 
 
-def _shorter_target(target: "CheckTarget", host_intel: object, attack_type: str) -> "CheckTarget":
+def _shorter_target(
+    target: "CheckTarget",
+    host_intel: object,
+    attack_type: str,
+    *,
+    host_scoped_header_fuzz: bool = False,
+    secondary_only: bool = False,
+) -> "CheckTarget":
     """``target`` without the headers and cookies that ``attack_type`` already tried on this
-    host. They are the same on every endpoint and take most of an injection agent's requests."""
-    tried = (getattr(host_intel, "ineffective_params", None) or {}).get(attack_type, ())
-    return replace(target, params=[
-        p for p in target.params or []
-        if p.get("location") not in ("header", "cookie") or str(p.get("name", "")).lower() not in tried])
+    host. When ``secondary_only`` is True (primary params were ruled out by Stage 0 funnel,
+    but a new header/cookie on this host still needs its one-time sweep), keep only the
+    untested secondary params."""
+    tried = set((getattr(host_intel, "ineffective_params", None) or {}).get(attack_type, ()))
+    if host_scoped_header_fuzz:
+        tried |= set((getattr(host_intel, "tested_secondary_params", None) or {}).get(attack_type, ()))
+    kept_params = []
+    for p in (target.params or []):
+        is_sec = p.get("location") in ("header", "cookie")
+        if is_sec:
+            if str(p.get("name", "")).lower() not in tried:
+                kept_params.append(p)
+        elif not secondary_only:
+            kept_params.append(p)
+    return replace(target, params=kept_params)
 
 
 class Coordinator:
@@ -1471,6 +1524,8 @@ class Coordinator:
         replan: bool = False,
         return_outcome: bool = False,
         use_llm_validator: bool = True,
+        agentless_funnel: bool = False,
+        host_scoped_header_fuzz: bool = False,
     ) -> "Union[List[AgentFinding], ScanOutcome]":
         # return_outcome=False keeps the historical List[AgentFinding] contract (every existing
         # caller + test); True returns a structured ScanOutcome for the copilot-as-coordinator.
@@ -1498,6 +1553,11 @@ class Coordinator:
         # genuinely-vulnerable endpoint "safe").
         collected: List[AgentFinding] = []
         sink = _OutcomeSink()
+        extra_inner_kw = {}
+        if agentless_funnel:
+            extra_inner_kw["agentless_funnel"] = True
+        if host_scoped_header_fuzz:
+            extra_inner_kw["host_scoped_header_fuzz"] = True
         try:
             findings = await asyncio.wait_for(
                 cls._run_inner(
@@ -1505,6 +1565,7 @@ class Coordinator:
                     model_id, confidence_threshold, session_intelligence,
                     probe_diff, collected, replan, sink,
                     use_llm_validator=use_llm_validator,
+                    **extra_inner_kw,
                 ),
                 timeout=effective_budget,
             )
@@ -1595,6 +1656,8 @@ class Coordinator:
         replan: bool = False,
         outcome_sink: Optional["_OutcomeSink"] = None,
         use_llm_validator: bool = True,
+        agentless_funnel: bool = False,
+        host_scoped_header_fuzz: bool = False,
     ) -> List[AgentFinding]:
         from urllib.parse import urlparse as _urlparse
         _parsed_url = _urlparse(target.url)
@@ -1633,7 +1696,8 @@ class Coordinator:
                 _found += await cls._run_inner(
                     _part, client, collaborator, use_llm_planner=use_llm_planner, model_id=model_id,
                     confidence_threshold=confidence_threshold, session_intelligence=session_intelligence,
-                    collected=collected, outcome_sink=outcome_sink, use_llm_validator=use_llm_validator)
+                    collected=collected, outcome_sink=outcome_sink, use_llm_validator=use_llm_validator,
+                    agentless_funnel=agentless_funnel, host_scoped_header_fuzz=host_scoped_header_fuzz)
             if _parts:
                 return _found
         if _sign_in:
@@ -1690,7 +1754,9 @@ class Coordinator:
 
         # Deterministic candidate selection — never calls LLM
         selection = SelectionNotes()
-        candidate_types = _select_attack_types_for_params(target, host_intel, selection)
+        candidate_types = _select_attack_types_for_params(
+            target, host_intel, selection, host_scoped_header_fuzz=host_scoped_header_fuzz
+        )
 
         # Escalate WAF-disabled attack types to the Exploration Copilot instead of
         # silently dropping them. If the dashboard has wired an escalation sink,
@@ -1911,7 +1977,7 @@ class Coordinator:
         if _run_baseline:
             from dast.ai.bedrock_client import get_fast_model as _get_fast
             baseline_abort, baseline_response_summary = await cls._baseline_check(
-                target, client, model_id=model_id or _get_fast()
+                target, client, model_id=model_id or _get_fast(), use_llm=use_llm_planner
             )
             if (target.sign_in_part and baseline_abort
                     and baseline_abort.startswith(_AUTH_WALL_REASON_PREFIX)):
@@ -1988,6 +2054,37 @@ class Coordinator:
         except Exception as exc:  # pragma: no cover - bookkeeping must not gate planning
             logger.warning("Coverage summary build failed", url=target.url, error=str(exc))
             coverage_summary = ""
+        # Stage 0 deterministic syntactic probe-diff funnel for Agentless / no-LLM scans.
+        # Prunes ONLY inert syntactic classes on primary params while preserving a one-time
+        # host-scoped sweep of any untested header/cookie surface.
+        funnel_pruned: Set[str] = set()
+        secondary_only_types: Set[str] = set()
+        if agentless_funnel and not use_llm_planner and not restrict and not auth_wall and candidate_types:
+            from dast.agents.probe_diff import run_agentless_funnel
+
+            async def _blind_time_check(p: dict, at: str) -> bool:
+                return await _run_blind_canary_probe(client, target, p, at, collaborator)
+
+            funnel_res = await run_agentless_funnel(
+                client, target, candidate_types, blind_time_checker=_blind_time_check
+            )
+            canary_probed_types.update(funnel_res.probed_types)
+            for at, pnames in funnel_res.signalled_params.items():
+                for pn in pnames:
+                    if pn not in signal_map.setdefault(at, []):
+                        signal_map[at].append(pn)
+            kept_set = set(funnel_res.kept_types)
+            for at, reason in funnel_res.pruned_reasons.items():
+                if host_scoped_header_fuzz and at in selection.untested_secondary:
+                    # Primary param was inert, but an unswept header/cookie on this host
+                    # still needs its one-time host sweep -> run against secondary params only.
+                    secondary_only_types.add(at)
+                    kept_set.add(at)
+                else:
+                    funnel_pruned.add(at)
+                    selection.not_tested[at] = reason
+            candidate_types = [at for at in candidate_types if at in kept_set]
+
         # `restrict` (targeted dispatch) was computed before the canary pass.
         _restricted = False
         if auth_wall:
@@ -2031,7 +2128,8 @@ class Coordinator:
         if not _restricted:
             selected_types = [*selected_types, *(
                 t for t in _CANARY_CANNOT_RULE_OUT
-                if t in candidate_types and t in cls._registry and t not in selected_types)]
+                if t in candidate_types and t not in funnel_pruned
+                and t in cls._registry and t not in selected_types)]
 
         # Caller-requested attack focus (e.g. run_scan recommended by the evidence
         # router for an LLM endpoint -> guarantee llm_injection runs). Additive, so
@@ -2149,9 +2247,25 @@ class Coordinator:
             waited_for = [t for a, t in zip(agents, agent_tasks) if a.attack_type in first]
             if waited_for:
                 await asyncio.wait(waited_for)
-            tested = (_shorter_target(target, host_intel, agent.attack_type)
-                      if behind and not _restricted else target)
+            sec_only = agent.attack_type in secondary_only_types
+            should_shorten = (behind or host_scoped_header_fuzz or sec_only) and not _restricted
+            tested = (
+                _shorter_target(
+                    target,
+                    host_intel,
+                    agent.attack_type,
+                    host_scoped_header_fuzz=host_scoped_header_fuzz,
+                    secondary_only=sec_only,
+                )
+                if should_shorten else target
+            )
+            tested_secondary_names = [
+                str(p.get("name", "")).lower()
+                for p in (tested.params or [])
+                if p.get("location") in ("header", "cookie") and p.get("name")
+            ]
             result = await agent.run_safe(tested, client, collaborator)
+            setattr(agent, "_tested_secondary_names", tested_secondary_names)
             findings_out = result if isinstance(result, list) else []
             logger.info("Agent finished", url=target.url, agent=agent.attack_type,
                         elapsed_s=round(time.monotonic() - dispatch_started, 1),
@@ -2290,6 +2404,17 @@ class Coordinator:
                                 auth_headers=target.headers,
                                 params=[p.get("name", "") for p in (target.params or [])],
                             )
+                    if host_scoped_header_fuzz and hasattr(session_intelligence, "record_secondary_tested"):
+                        sec_names = list(getattr(agent, "_tested_secondary_names", None) or [])
+                        if sec_names and (_should_record_miss(agent) or found):
+                            confirmed_params_lower = {
+                                str(cf.parameter or "").lower() for cf in confirmed_by_agent
+                            }
+                            clean_sec = [n for n in sec_names if n not in confirmed_params_lower]
+                            if clean_sec:
+                                session_intelligence.record_secondary_tested(
+                                    _host, agent.attack_type, clean_sec
+                                )
 
                     # Collect observations the agent recorded during its run
                     for obs in getattr(agent, "observations", []):
@@ -2519,10 +2644,10 @@ class Coordinator:
 
     @classmethod
     async def _fetch_canary_baseline(cls, client: "httpx.AsyncClient", target: "CheckTarget") -> str:
-        """Send the unmodified request once so canary signals can be diffed against it."""
-        from dast.scanners.active_checks import _send
+        """Send the unmodified request once so canary signals and _baseline_check share it."""
+        from dast.scanners.active_checks import get_baseline_response
         try:
-            resp = await _send(client, target.method, target.url, target.headers, target.body)
+            resp = await get_baseline_response(client, target)
         except Exception as exc:
             logger.debug("Canary baseline request failed", url=target.url, error=str(exc))
             return ""
@@ -2534,25 +2659,23 @@ class Coordinator:
         target: "CheckTarget",
         client: "httpx.AsyncClient",
         model_id: Optional[str] = None,
+        use_llm: bool = True,
     ) -> tuple[Optional[str], str]:
         """
-        Send the original request and use the LLM to analyse the response.
+        Send (or reuse cached) original request and analyse the response.
 
         Returns (abort_reason_or_None, response_summary).
         - abort_reason: non-None means stop scanning this endpoint.
         - response_summary: human-readable summary of the baseline response for the planner.
 
-        The LLM classifies the response as ok / abort / adapt.
+        The LLM classifies the response as ok / abort / adapt when ``use_llm`` is True.
         Fast deterministic checks run first to avoid an LLM call on clear-cut cases.
         """
         import json as _json
-        from dast.scanners.active_checks import _send as _do_send
+        from dast.scanners.active_checks import get_baseline_response
 
         try:
-            resp = await _do_send(
-                client, target.method, target.url,
-                target.headers, target.body,
-            )
+            resp = await get_baseline_response(client, target)
         except Exception:
             return None, ""
 
@@ -2625,7 +2748,7 @@ class Coordinator:
             and any(w in resp.text.lower() for w in ("error", "invalid", "not found", "undefined"))
         )
 
-        if not should_ask_llm:
+        if not should_ask_llm or not use_llm:
             return None, response_summary
 
         try:

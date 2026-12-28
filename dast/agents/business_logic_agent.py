@@ -1200,9 +1200,11 @@ class BusinessLogicAgent(VulnAgent):
             return []
 
         # ── Step 1: Baseline ──────────────────────────────────────────────
-        baseline_resp = await _send(
-            client, target.method, target.url, target.headers, target.body
-        )
+        baseline_resp = getattr(target, "baseline_response", None)
+        if baseline_resp is None:
+            baseline_resp = await _send(
+                client, target.method, target.url, target.headers, target.body
+            )
         if baseline_resp is None:
             return []
 

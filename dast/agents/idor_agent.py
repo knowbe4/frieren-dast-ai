@@ -117,9 +117,11 @@ class IdorAgent(VulnAgent):
     ) -> List[AgentFinding]:
         findings: List[AgentFinding] = []
 
-        # Baseline — needed for semantic comparison
+        # Baseline — reuse shared Coordinator baseline when present
         from dast.scanners.active_checks import _send
-        baseline_resp = await _send(client, target.method, target.url, target.headers, target.body)
+        baseline_resp = getattr(target, "baseline_response", None)
+        if baseline_resp is None:
+            baseline_resp = await _send(client, target.method, target.url, target.headers, target.body)
         if baseline_resp is None:
             return []
         baseline_status = baseline_resp.status_code

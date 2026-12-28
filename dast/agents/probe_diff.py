@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional, Set
 from urllib.parse import urlparse
 
 from dast.scanners.active_checks import (
@@ -408,3 +408,278 @@ async def _probe_all_pairs(
         divergent=sig.divergent_labels,
     )
     return sig
+
+
+# ── Stage 0 Agentless Syntactic Funnel ───────────────────────────────────────
+# Purely syntactic interpreter-injection classes that can be pruned ONLY when an
+# endpoint's primary parameters show zero break/repair divergence and zero error/
+# reflection/timing signal. Semantic, protocol, DOM, OOB, and business-logic
+# classes (idor, csrf, auth_bypass, jwt, type_juggling, ssrf, open_redirect,
+# dom_clobbering, discovery/crlf, business_logic, race_condition, xxe, ...) are
+# NEVER in this set and are NEVER pruned by the syntactic funnel.
+SYNTACTIC_FUNNEL_CLASSES = frozenset({
+    "sqli", "nosql", "ldap", "xpath", "ssti", "cmdi", "xss", "lfi",
+})
+
+_PATH_PARAM_HINT_RE = re.compile(
+    r"(?:file|path|dir|folder|include|load|template|doc|page|view|read|download|src)",
+    re.IGNORECASE,
+)
+_TEMPLATE_ERR_RE = re.compile(
+    r"template.*(syntax|error)|jinja2|twig|freemarker|velocity|thymeleaf|mako|pebble",
+    re.IGNORECASE,
+)
+_SHELL_ERR_RE = re.compile(
+    r"sh:\s*\d*:|syntax error near unexpected token|unterminated quoted string|command not found",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class AgentlessFunnelResult:
+    """Decision of the Stage 0 deterministic syntactic probe-diff funnel."""
+
+    kept_types: List[str]
+    probed_types: Set[str] = field(default_factory=set)
+    signalled_params: Dict[str, List[str]] = field(default_factory=dict)
+    pruned_reasons: Dict[str, str] = field(default_factory=dict)
+
+
+def _non_reflection_diffs(a: ResponseAttrs, b: ResponseAttrs) -> List[str]:
+    return [d for d in a.differs_from(b) if d != "reflection"]
+
+
+def _has_break_anomaly(break_attrs: Optional[ResponseAttrs], ref_attrs: ResponseAttrs) -> bool:
+    if break_attrs is None:
+        return False
+    if break_attrs.status >= 500 and ref_attrs.status < 500:
+        return True
+    if break_attrs.error_signature and break_attrs.error_signature != ref_attrs.error_signature:
+        return True
+    return False
+
+
+async def run_agentless_funnel(
+    client,
+    target,
+    candidate_types: List[str],
+    blind_time_checker=None,
+) -> AgentlessFunnelResult:
+    """Filter ``SYNTACTIC_FUNNEL_CLASSES`` in no-LLM mode using anchored break/repair probes.
+
+    Anti-false-negative invariants:
+      - Non-syntactic classes (IDOR, CSRF, SSRF, Open Redirect, Type Juggling, DOM
+        Clobbering, CRLF/Discovery, Business Logic, Auth/JWT, XXE, ...) are NEVER pruned.
+      - Endpoints with rotating ``csrf_form``, ``path``-segment params, or ``multipart_*``
+        parts bypass pruning completely so full agents handle stateful/path encoding.
+      - ``xss`` and ``ssti`` are NEVER pruned on state-changing methods (POST/PUT/PATCH)
+        where payloads may be stored for rendering on another endpoint.
+      - ``nosql`` is NEVER pruned on JSON bodies / ``body_graphql`` (operator-object sinks).
+      - ``lfi`` is NEVER pruned on path-like parameter names or values.
+      - Opaque parameters (where baseline(orig) == benign(orig+suffix), so in-band boolean
+        differentials cannot see query output) run one fast 2-second blind time check via
+        ``blind_time_checker`` before pruning ``sqli`` or ``cmdi``.
+    """
+    from typing import Set as _Set
+    from dast.scanners.active_checks import get_baseline_response
+
+    candidates = list(candidate_types or [])
+    active_syntactic = set(candidates) & SYNTACTIC_FUNNEL_CLASSES
+    if not active_syntactic:
+        return AgentlessFunnelResult(kept_types=candidates)
+
+    params = list(getattr(target, "params", None) or [])
+    if getattr(target, "csrf_form", None):
+        return AgentlessFunnelResult(kept_types=candidates)
+    if any(
+        p.get("location") == "path" or str(p.get("location", "")).startswith("multipart_")
+        for p in params
+    ):
+        return AgentlessFunnelResult(kept_types=candidates)
+
+    primary_params = [
+        p for p in params
+        if p.get("location", "query") in ("query", "body", "body_graphql")
+    ]
+    if not primary_params:
+        return AgentlessFunnelResult(kept_types=candidates)
+
+    url = getattr(target, "url", "")
+    method = (getattr(target, "method", "GET") or "GET").upper()
+    headers = getattr(target, "headers", {}) or {}
+    body = getattr(target, "body", None)
+    content_type = ""
+    for k, v in headers.items():
+        if k.lower() == "content-type":
+            content_type = v
+            break
+    is_write = method in ("POST", "PUT", "PATCH", "DELETE")
+    is_json_body = "json" in content_type.lower() or any(
+        p.get("location") in ("body", "body_graphql") and (body or "").lstrip().startswith("{")
+        for p in primary_params
+    )
+
+    # Protected syntactic classes due to structural/stored semantics on this endpoint.
+    protected: _Set[str] = set()
+    if is_write:
+        protected.update({"xss", "ssti"} & active_syntactic)
+    if is_json_body and "nosql" in active_syntactic:
+        protected.add("nosql")
+    for p in primary_params:
+        pname = str(p.get("name", ""))
+        pval = str(p.get("value", ""))
+        if _PATH_PARAM_HINT_RE.search(pname) or re.search(r"[./\\]", pval):
+            if "lfi" in active_syntactic:
+                protected.add("lfi")
+
+    baseline_resp = await get_baseline_response(client, target)
+    if baseline_resp is None:
+        return AgentlessFunnelResult(kept_types=candidates)
+    baseline_attrs = _extract_attrs(baseline_resp, "dast_orig_baseline")
+
+    signalled: Dict[str, List[str]] = {}
+    probed_types: _Set[str] = set()
+
+    def _mark_signal(types_hit, pname: str) -> None:
+        for at in types_hit:
+            if at in active_syntactic:
+                lst = signalled.setdefault(at, [])
+                if pname not in lst:
+                    lst.append(pname)
+
+    async def _probe_val(p: dict, val: str):
+        p_url, p_body = _build_probe(url, method, body, content_type, p, val)
+        return await _send(client, method, p_url, headers, p_body, source="probe-diff")
+
+    for param in primary_params:
+        pname = str(param.get("name", ""))
+        orig = str(param.get("value", "") or "test")
+        is_num = orig.isdigit()
+
+        benign_val = f"{orig}7" if is_num else f"{orig}dast77"
+        benign_resp = await _probe_val(param, benign_val)
+        if benign_resp is None:
+            # Fail-open on transport hiccup: never prune when a probe went unanswered.
+            return AgentlessFunnelResult(kept_types=candidates, probed_types=set(probed_types))
+        benign_attrs = _extract_attrs(benign_resp, benign_val)
+        benign_text = benign_resp.text or ""
+        data_responsive = bool(_non_reflection_diffs(baseline_attrs, benign_attrs))
+
+        # 1. Quote / boolean / XPath / SQL / query-NoSQL pair
+        quote_targets = {"sqli", "xpath", "nosql"} & (active_syntactic - protected)
+        if quote_targets:
+            probed_types.update(quote_targets)
+            q_break_val = f"{orig}'"
+            q_repair_val = f"{orig} AND 1=1" if is_num else f"{orig}' AND '1'='1"
+            qb_resp = await _probe_val(param, q_break_val)
+            qr_resp = await _probe_val(param, q_repair_val)
+            if qb_resp is None or qr_resp is None:
+                _mark_signal(quote_targets, pname)
+            else:
+                qb_attrs = _extract_attrs(qb_resp, q_break_val)
+                qr_attrs = _extract_attrs(qr_resp, q_repair_val)
+                hit = bool(_non_reflection_diffs(qb_attrs, qr_attrs)) or _has_break_anomaly(qb_attrs, benign_attrs)
+                if not hit and not is_num:
+                    # LIKE '%...%' / ANSI SQL doubled-quote repair check (1 extra probe)
+                    qe_val = f"{orig}''"
+                    qe_resp = await _probe_val(param, qe_val)
+                    if qe_resp is None:
+                        hit = True
+                    else:
+                        qe_attrs = _extract_attrs(qe_resp, qe_val)
+                        hit = bool(_non_reflection_diffs(qb_attrs, qe_attrs))
+                if hit:
+                    _mark_signal(quote_targets | ({"lfi"} & active_syntactic), pname)
+
+        # 2. LDAP filter parenthesis / wildcard pair
+        if "ldap" in (active_syntactic - protected):
+            probed_types.add("ldap")
+            lb_val = f"{orig})("
+            lr_val = f"{orig}*"
+            lb_resp = await _probe_val(param, lb_val)
+            lr_resp = await _probe_val(param, lr_val)
+            if lb_resp is None or lr_resp is None:
+                _mark_signal({"ldap"}, pname)
+            else:
+                lb_attrs = _extract_attrs(lb_resp, lb_val)
+                lr_attrs = _extract_attrs(lr_resp, lr_val)
+                if _non_reflection_diffs(lb_attrs, lr_attrs) or _has_break_anomaly(lb_attrs, benign_attrs):
+                    _mark_signal({"ldap"}, pname)
+
+        # 3. Combined XSS tag reflection + SSTI template arithmetic probe
+        xs_targets = {"xss", "ssti"} & (active_syntactic - protected)
+        if xs_targets:
+            probed_types.update(xs_targets)
+            xs_val = f"{orig}<dast>{{{{7*7}}}}${{7*7}}"
+            xs_resp = await _probe_val(param, xs_val)
+            if xs_resp is None:
+                _mark_signal(xs_targets, pname)
+            else:
+                xs_text = xs_resp.text or ""
+                xs_attrs = _extract_attrs(xs_resp, "<dast>")
+                if "xss" in xs_targets and "<dast>" in xs_text:
+                    _mark_signal({"xss"}, pname)
+                if "ssti" in xs_targets:
+                    eval_hit = "49" in xs_text and "49" not in benign_text and "7*7" not in xs_text
+                    if eval_hit or _TEMPLATE_ERR_RE.search(xs_text) or _has_break_anomaly(xs_attrs, benign_attrs):
+                        _mark_signal({"ssti"}, pname)
+
+        # 4. Shell quote / metacharacter pair for command injection
+        if "cmdi" in (active_syntactic - protected):
+            probed_types.add("cmdi")
+            cb_val = f'{orig}"\\;$'
+            cr_val = f'{orig}""'
+            cb_resp = await _probe_val(param, cb_val)
+            cr_resp = await _probe_val(param, cr_val)
+            if cb_resp is None or cr_resp is None:
+                _mark_signal({"cmdi"}, pname)
+            else:
+                cb_attrs = _extract_attrs(cb_resp, cb_val)
+                cr_attrs = _extract_attrs(cr_resp, cr_val)
+                cb_text = cb_resp.text or ""
+                if (
+                    _non_reflection_diffs(cb_attrs, cr_attrs)
+                    or _has_break_anomaly(cb_attrs, benign_attrs)
+                    or (_SHELL_ERR_RE.search(cb_text) and not _SHELL_ERR_RE.search(benign_text))
+                ):
+                    _mark_signal({"cmdi"}, pname)
+
+        if "lfi" in (active_syntactic - protected):
+            probed_types.add("lfi")
+
+        # 5. Opaque-endpoint blind time guard (only when baseline == benign, so query
+        # results are not visible in-band; costs ~4ms on non-sleeping endpoints).
+        if not data_responsive and blind_time_checker is not None:
+            for blind_at in ("sqli", "cmdi"):
+                if (
+                    blind_at in (active_syntactic - protected)
+                    and blind_at not in signalled
+                ):
+                    probed_types.add(blind_at)
+                    try:
+                        if await blind_time_checker(param, blind_at):
+                            _mark_signal({blind_at}, pname)
+                    except Exception:
+                        _mark_signal({blind_at}, pname)
+
+    kept: List[str] = []
+    pruned_reasons: Dict[str, str] = {}
+    for at in candidates:
+        if at not in active_syntactic or at in protected or at in signalled:
+            kept.append(at)
+        else:
+            pruned_reasons[at] = "no syntactic differential or reflection in Stage 0 probe-diff funnel"
+
+    if pruned_reasons:
+        logger.info(
+            "Agentless Stage 0 funnel pruned inert syntactic classes",
+            url=url,
+            kept=kept,
+            pruned=sorted(pruned_reasons.keys()),
+        )
+    return AgentlessFunnelResult(
+        kept_types=kept,
+        probed_types=set(probed_types),
+        signalled_params=signalled,
+        pruned_reasons=pruned_reasons,
+    )

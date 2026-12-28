@@ -204,7 +204,10 @@ async def test_snapshot_js_extracts_modal_alerts_and_tables_in_real_chromium() -
       </div>
     </body></html>"""
     async with pw_mod.async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        try:
+            browser = await pw.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Chromium binary unavailable: {exc}")
         try:
             page = await browser.new_page()
             await page.set_content(html)

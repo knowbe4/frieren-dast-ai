@@ -77,6 +77,9 @@ class BenchReport:
     # Routes the passive pipeline must have discovered (spec
     # ``expect_discovered_routes``) that never showed up in the history.
     missing_routes: List[str] = field(default_factory=list)
+    # Request-volume and agent-dispatch telemetry (excluded from outcome() equality so
+    # noise-reduction stages preserve --same-as detection checks while measuring probe cuts).
+    telemetry: Dict[str, object] = field(default_factory=dict)
 
     @property
     def total_tp(self) -> int:
@@ -491,6 +494,52 @@ class ProxyBench:
         report.missing_routes = self._missing_discovered_routes()
         return report
 
+    def _collect_telemetry(
+        self,
+        pre_existing_ids: Set[str],
+        scanned_ids: List[str],
+    ) -> Dict[str, object]:
+        """Count proxy-captured probe traffic and per-endpoint agent activity for this run."""
+        entries = self._scoped_entries()
+        by_id = {str(e.get("id")): e for e in entries if e.get("id")}
+        new_entries = [e for e in entries if str(e.get("id", "")) not in pre_existing_ids]
+        probe_entries = [e for e in new_entries if e.get("source") == "agent"]
+        driven_entries = [e for e in new_entries if e.get("source") != "agent"]
+
+        probes_by_path: Dict[str, int] = {}
+        for probe in probe_entries:
+            p = str(probe.get("path", ""))
+            probes_by_path[p] = probes_by_path.get(p, 0) + 1
+
+        scanned_paths: Set[str] = set()
+        by_endpoint: List[Dict[str, object]] = []
+        for entry_id in scanned_ids:
+            entry = by_id.get(str(entry_id)) or {}
+            path = str(entry.get("path", ""))
+            method = str(entry.get("method", "GET"))
+            scanned_paths.add(path)
+            scan_outcome = entry.get("scan_outcome") if isinstance(entry.get("scan_outcome"), dict) else {}
+            agents_ran = list(scan_outcome.get("agents_ran") or entry.get("scanned_attack_types") or [])
+            ledger = entry.get("coverage_ledger") if isinstance(entry.get("coverage_ledger"), list) else []
+            by_endpoint.append({
+                "method": method,
+                "path": path,
+                "wire_probes": probes_by_path.get(path, 0),
+                "ledger_entries": len(ledger),
+                "agents_ran_count": len(agents_ran),
+                "agents_ran": sorted(str(a) for a in agents_ran),
+            })
+
+        path_mutated_probes = sum(
+            count for path, count in probes_by_path.items() if path not in scanned_paths
+        )
+        return {
+            "probe_requests_total": len(probe_entries),
+            "driven_requests_total": len(driven_entries),
+            "path_mutated_probes": path_mutated_probes,
+            "by_endpoint": by_endpoint,
+        }
+
     # ── orchestration ─────────────────────────────────────────────────────────
 
     def run(self) -> BenchReport:
@@ -510,7 +559,9 @@ class ProxyBench:
             raise RuntimeError(
                 "scan drain timed out with probes still in flight — raise --scan-timeout"
             )
-        return self.score()
+        report = self.score()
+        report.telemetry = self._collect_telemetry(pre_existing_ids, scanned_ids)
+        return report
 
 
 def _output_of(*command: str) -> str:
@@ -557,6 +608,21 @@ def differences(before: dict, after: dict) -> List[str]:
     return lines
 
 
+def telemetry_delta(before: dict, after: dict) -> Optional[str]:
+    """Human-readable probe-request delta between two benchmark JSON results."""
+    old_t = before.get("telemetry") if isinstance(before, dict) else None
+    new_t = after.get("telemetry") if isinstance(after, dict) else None
+    if not isinstance(old_t, dict) or not isinstance(new_t, dict):
+        return None
+    old_p = old_t.get("probe_requests_total")
+    new_p = new_t.get("probe_requests_total")
+    if not isinstance(old_p, int) or not isinstance(new_p, int):
+        return None
+    diff = new_p - old_p
+    pct = (diff / old_p * 100.0) if old_p > 0 else 0.0
+    return f"probe_requests_total: {old_p} -> {new_p} ({diff:+d}, {pct:+.1f}%)"
+
+
 def _print_report(report: BenchReport) -> None:
     print("\n" + "=" * 68)
     print(f"  VULN BENCHMARK — {report.target}")
@@ -582,6 +648,10 @@ def _print_report(report: BenchReport) -> None:
         f"  REV={report.total_held_for_review}  PoE_SHORT={report.total_poe_shortfall}"
     )
     print(f"  recall={report.recall:.0%}  precision={report.precision:.0%}")
+    if report.telemetry:
+        probes = report.telemetry.get("probe_requests_total", 0)
+        mutated = report.telemetry.get("path_mutated_probes", 0)
+        print(f"  probes={probes} (path_mutated={mutated})")
     print("=" * 68 + "\n")
 
 
@@ -598,6 +668,7 @@ def _report_to_dict(report: BenchReport, *, duration_s: float, deterministic: bo
         "missing_routes": list(report.missing_routes),
         "recall": round(report.recall, 4),
         "precision": round(report.precision, 4),
+        "telemetry": dict(report.telemetry),
         "endpoints": [
             {
                 "path": ep.path,
@@ -640,6 +711,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="JSON result of an earlier run: exit non-zero if this run differs from it.")
     parser.add_argument("--max-false-positives", type=int, default=None,
                         help="Exit non-zero if more false positives are confirmed than this.")
+    parser.add_argument("--max-probe-requests", type=int, default=None,
+                        help="Optional ceiling on proxy-captured agent probe requests (regression gate for noise).")
     args = parser.parse_args(argv)
 
     spec_path = Path(args.spec)
@@ -692,6 +765,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"FAIL: {report.total_fp} false positive(s), at most {args.max_false_positives} allowed",
               file=sys.stderr)
         return 1
+    probe_total = int(report.telemetry.get("probe_requests_total", 0) or 0) if report.telemetry else 0
+    if args.max_probe_requests is not None and probe_total > args.max_probe_requests:
+        print(f"FAIL: {probe_total} probe request(s) sent, at most {args.max_probe_requests} allowed",
+              file=sys.stderr)
+        return 1
+    if before is not None:
+        delta_line = telemetry_delta(before, result)
+        if delta_line:
+            print(f"  Telemetry delta vs {args.same_as}: {delta_line}")
     changed = differences(before, result) if before else []
     if changed:
         print("FAIL: differs from " + str(args.same_as) + "\n  " + "\n  ".join(changed), file=sys.stderr)

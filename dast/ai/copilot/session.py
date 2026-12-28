@@ -70,6 +70,7 @@ _MAX_HEADER_STRIPS = 2
 _DETERMINISTIC_PROBE_TOOLS = frozenset({
     "sqli_probe", "xss_probe", "idor_probe", "authz_differential_probe", "oob_generate",
     "oob_poll", "web_cache_deception_probe", "prototype_pollution_probe", "responder_poll",
+    "form_replay",
 })
 
 # Read-only observation tools exempt from the no-progress watchdog: they return the
@@ -499,13 +500,14 @@ Operational notes:
   non-persona cases but is discouraged — prefer source_entry_id. This chain is also how you
   test asset size/type limits and byte-level tampering (upload a crafted/oversized/mismatched
   blob).
-- CSRF-protected / token-bearing forms: when a form carries a single-use token
-  (ComposeToken, __VIEWSTATE, draftId), raw send_request replay fails. Drive the real
-  browser instead: browser_navigate to the page, browser_snapshot to see the form
-  fields, browser_fill the inputs, browser_extract any fresh hidden token if you
-  need it in a follow-up request, then browser_click the submit button
-  (expect_navigation=true). Use verify_reflection to check whether an injected
-  payload survived in the rendered output.
+- CSRF-protected / token-bearing / upload-linked forms: when a form carries a single-use
+  token (__RequestVerificationToken, ComposeToken, __VIEWSTATE, _csrf), double-URL-encoded
+  bodies (%3D/%26), or a preceding file-upload step (tmpname/fileId), raw send_request
+  replay fails with 400/403. Prefer form_replay(entry_id=..., mutations={...}) to automate
+  fresh CSRF extraction, upload pre-step binding, and lossless re-encoding over HTTP; or
+  drive the live browser (browser_navigate -> browser_snapshot -> browser_fill ->
+  browser_click) when client-side JS/CAPTCHA execution is required. Use verify_reflection
+  to check whether an injected payload survived in the rendered output.
 - Interactive exploration and business-logic testing: do not limit browser tools to
   CSRF-protected forms. Use them as your PRIMARY exploration workflow for SPAs:
   browser_navigate to each discovered route, browser_snapshot to read the page structure
@@ -765,7 +767,7 @@ _TOOL_PHASES: Dict[str, set] = {
              "prototype_pollution_probe", "web_cache_deception_probe", "race_condition_probe",
              "graphql_introspect", "graphql_type_info", "graphql_find_sensitive",
              "graphql_fuzz", "graphql_sweep", "graphql_scope_probe", "graphql_mutation_probe"},
-    "escalate": {"send_request", "test_unauth", "diff_responses", "extract_response",
+    "escalate": {"send_request", "form_replay", "test_unauth", "diff_responses", "extract_response",
                  "verify_reflection", "oob_generate", "oob_poll", "upload_to_presigned_url",
                  "find_backend_selectors", "responder_set", "responder_poll", "responder_stop",
                  "match_replace", "browser_fill", "browser_click", "browser_fetch",

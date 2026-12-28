@@ -34,6 +34,7 @@ BLOCKED_TOOLS = frozenset({
     "match_replace",
     "param_mining",
     "content_discovery",
+    "form_replay",
     "validate_chain",
     "graphql_fuzz",
     "graphql_mutation_probe",

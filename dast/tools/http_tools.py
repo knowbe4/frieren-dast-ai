@@ -137,9 +137,143 @@ _SEND_REQUEST_SCHEMA: Dict[str, Any] = {
             ),
             "default": True,
         },
+        "poll_until": {
+            "type": "object",
+            "description": (
+                "Optional async-workflow polling condition (GET/HEAD/OPTIONS only). Re-issues "
+                "the request every interval_ms until ALL specified conditions match or "
+                "max_attempts / timeout_s elapses — use for async job/import/export status APIs "
+                "instead of manual polling loops."
+            ),
+            "properties": {
+                "status": {
+                    "type": "integer",
+                    "description": "Stop when HTTP status equals this code (e.g. 200).",
+                },
+                "status_in": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Stop when HTTP status is one of these codes (e.g. [200, 201]).",
+                },
+                "body_contains": {
+                    "type": "string",
+                    "description": "Stop when response body contains this substring.",
+                },
+                "body_not_contains": {
+                    "type": "string",
+                    "description": "Stop when response body does NOT contain this substring (e.g. 'pending').",
+                },
+                "json_path": {
+                    "type": "string",
+                    "description": "Dotted JSON path to inspect (e.g. 'data.job.state' or 'status').",
+                },
+                "json_equals": {
+                    "type": "string",
+                    "description": "Stop when the value at json_path equals this stringified value.",
+                },
+                "interval_ms": {
+                    "type": "integer",
+                    "description": "Milliseconds between poll attempts (50–5000, default 1000).",
+                    "default": 1000,
+                },
+                "max_attempts": {
+                    "type": "integer",
+                    "description": "Maximum poll requests (1–20, default 6).",
+                    "default": 6,
+                },
+                "timeout_s": {
+                    "type": "number",
+                    "description": "Total wall-clock timeout in seconds (0.5–30, default 15).",
+                    "default": 15,
+                },
+            },
+        },
     },
     "required": ["url"],
 }
+
+
+_POLL_CONDITION_KEYS = (
+    "status", "status_in", "body_contains", "body_not_contains", "json_path", "json_equals",
+)
+
+
+def _validate_poll_spec(method: str, raw_spec: Any) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate and clamp ``poll_until`` spec; returns ``(normalised_spec, error_msg)``."""
+    if raw_spec is None:
+        return None, None
+    if not isinstance(raw_spec, dict):
+        return None, "poll_until must be an object"
+    if not read_only.is_safe_method(method):
+        return None, (
+            f"poll_until is restricted to GET/HEAD/OPTIONS (got {method}) so state-changing "
+            "requests are never repeated in a polling loop"
+        )
+    has_cond = any(
+        raw_spec.get(k) is not None and raw_spec.get(k) != ""
+        for k in _POLL_CONDITION_KEYS
+    )
+    if not has_cond:
+        return None, (
+            "poll_until requires at least one stop condition "
+            "(status, status_in, body_contains, body_not_contains, or json_path + json_equals)"
+        )
+    if (raw_spec.get("json_equals") is not None) and not str(raw_spec.get("json_path") or "").strip():
+        return None, "poll_until.json_equals requires poll_until.json_path"
+    try:
+        interval_ms = max(50, min(5000, int(raw_spec.get("interval_ms", 1000))))
+        max_attempts = max(1, min(20, int(raw_spec.get("max_attempts", 6))))
+        timeout_s = max(0.5, min(30.0, float(raw_spec.get("timeout_s", 15.0))))
+    except (TypeError, ValueError) as exc:
+        return None, f"invalid poll_until timing parameter: {exc}"
+    spec = dict(raw_spec)
+    spec["interval_ms"] = interval_ms
+    spec["max_attempts"] = max_attempts
+    spec["timeout_s"] = timeout_s
+    return spec, None
+
+
+def _matches_poll_condition(status_code: int, body_text: str, spec: Dict[str, Any]) -> bool:
+    """Return True iff ``(status_code, body_text)`` satisfies every condition in ``spec``."""
+    import json
+    from dast.chains.engine import _json_path
+
+    if spec.get("status") is not None:
+        try:
+            if status_code != int(spec["status"]):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if spec.get("status_in"):
+        try:
+            wanted = {int(v) for v in spec["status_in"]}
+            if status_code not in wanted:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if spec.get("body_contains") is not None and str(spec["body_contains"]) != "":
+        if str(spec["body_contains"]) not in body_text:
+            return False
+    if spec.get("body_not_contains") is not None and str(spec["body_not_contains"]) != "":
+        if str(spec["body_not_contains"]) in body_text:
+            return False
+    jpath = str(spec.get("json_path") or "").strip()
+    if jpath:
+        try:
+            doc = json.loads(body_text)
+        except Exception:
+            return False
+        matches = _json_path(doc, jpath)
+        if not matches:
+            return False
+        if spec.get("json_equals") is not None:
+            got = matches[0]
+            got_str = got if isinstance(got, str) else json.dumps(got)
+            # Accept plain str(bool/int) comparison as well (e.g. True -> "true" or "True").
+            want_str = str(spec["json_equals"])
+            if got_str != want_str and str(got) != want_str:
+                return False
+    return True
 
 
 def _destructive_reason(text: str) -> Dict[str, str] | None:
@@ -172,6 +306,9 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
     method = str(args.get("method", "GET")).upper()
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
         return {"ok": False, "error": f"unsupported method: {method}"}
+    poll_spec, poll_err = _validate_poll_spec(method, args.get("poll_until"))
+    if poll_err:
+        return {"ok": False, "error": poll_err}
     if getattr(ctx, "read_only", False) and not read_only.is_safe_method(method):
         # Carve-out: GraphQL (incl. introspection) must POST, but a read-only
         # query/introspection changes nothing — allow it; still block mutations.
@@ -349,26 +486,68 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
     try:
         import httpx
 
+        import asyncio
+        import time as _time
+        from dast.scanners import noise_governor  # noqa: PLC0415 — local import
         from dast.scanners.redirect_guard import redirect_guard
 
         follow = bool(args.get("follow_redirects", True))
         request_body = body if method in ("POST", "PUT", "PATCH", "DELETE") else ""
-        # Noise governor (3-G): copilot send_request is scanner-side traffic —
-        # paced when a profile is active, free (None) when off.
-        from dast.scanners import noise_governor  # noqa: PLC0415 — local import
-        pace_token = await noise_governor.acquire(urlparse(url).hostname or url)
-        try:
-            async with httpx.AsyncClient(
-                proxy=with_proxy_auth(ctx.proxy_url), verify=False, follow_redirects=follow, timeout=15,
-                event_hooks=redirect_guard(),
-            ) as client:
-                resp = await client.request(
-                    method, url, headers=headers or None,
-                    content=request_body.encode("utf-8") if request_body else None,
-                )
-        finally:
-            if pace_token is not None:
-                pace_token.release()
+        host_for_pace = urlparse(url).hostname or url
+
+        async def _issue_once():
+            before_ids: Optional[set] = None
+            if getattr(ctx, "store", None) is not None:
+                try:
+                    before_ids = {e.id for e in ctx.store.entries_newest_first()}
+                except Exception:
+                    before_ids = None
+            pace_token = await noise_governor.acquire(host_for_pace)
+            try:
+                async with httpx.AsyncClient(
+                    proxy=with_proxy_auth(ctx.proxy_url),
+                    verify=False,
+                    follow_redirects=follow,
+                    timeout=15,
+                    event_hooks=redirect_guard(),
+                ) as client:
+                    response = await client.request(
+                        method,
+                        url,
+                        headers=headers or None,
+                        content=request_body.encode("utf-8") if request_body else None,
+                    )
+            finally:
+                if pace_token is not None:
+                    pace_token.release()
+            return response, before_ids
+
+        poll_started = _time.monotonic()
+        poll_attempts = 0
+        poll_matched: Optional[bool] = None
+        if poll_spec is None:
+            resp, step_known_ids = await _issue_once()
+            if step_known_ids is not None:
+                known_entry_ids = step_known_ids
+        else:
+            deadline = poll_started + float(poll_spec["timeout_s"])
+            max_att = int(poll_spec["max_attempts"])
+            interval_s = float(poll_spec["interval_ms"]) / 1000.0
+            poll_matched = False
+            resp = None
+            while poll_attempts < max_att:
+                poll_attempts += 1
+                resp, step_known_ids = await _issue_once()
+                if step_known_ids is not None:
+                    known_entry_ids = step_known_ids
+                if _matches_poll_condition(resp.status_code, resp.text, poll_spec):
+                    poll_matched = True
+                    break
+                if poll_attempts >= max_att or _time.monotonic() >= deadline:
+                    break
+                remaining_s = deadline - _time.monotonic()
+                await asyncio.sleep(min(interval_s, max(0.01, remaining_s)))
+        poll_elapsed_ms = int(round((_time.monotonic() - poll_started) * 1000))
         full_text = resp.text
         # dict(resp.headers) collapses repeated headers to a single value, which
         # hides multi-cookie issuance (e.g. CloudFront signed cookies set as three
@@ -386,6 +565,10 @@ async def _send_request(ctx: ToolContext, args: Dict[str, Any]) -> Dict[str, Any
             "length": len(full_text),
             "final_url": str(resp.url),
         }
+        if poll_spec is not None:
+            result["poll_matched"] = bool(poll_matched)
+            result["poll_attempts"] = poll_attempts
+            result["poll_elapsed_ms"] = poll_elapsed_ms
         if known_entry_ids is not None:
             try:
                 eid = ctx.store.resolve_sent_entry_id(url, method, known_entry_ids)

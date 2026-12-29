@@ -189,7 +189,8 @@ _KEY_HEADER_NAMES = frozenset({
 # Order in which a tool result's fields are serialized into an observation: the
 # small, decisive signals lead so truncation only ever eats the trailing body.
 _OBSERVATION_PRIORITY_FIELDS = (
-    "ok", "status", "length", "final_url", "reflections",
+    "ok", "status", "poll_matched", "poll_attempts", "poll_elapsed_ms",
+    "length", "final_url", "reflections",
     "error", "safe_variant", "body_truncated", "hint",
 )
 
@@ -479,6 +480,10 @@ Operational notes:
 - Confirming a state change: after a mutating request (POST/PUT/PATCH/DELETE),
   always issue a FRESH send_request to observe the new state. Do NOT infer the
   result from get_history — its entries predate your mutation and will mislead you.
+  When a submission triggers asynchronous processing (e.g. a job/import/export status
+  endpoint returning 'pending'), pass poll_until={'json_path': 'status', 'json_equals':
+  'completed', 'interval_ms': 1000, 'max_attempts': 6} (or body_not_contains='pending')
+  to send_request on the GET status URL instead of polling across separate turns.
 - Presigned-upload / asset chains: some APIs mint an asset in three steps — a mutation
   returns a presigned upload URL (e.g. createPersonaAsset returns uploadUrl pointing at a
   storage host like *.s3.amazonaws.com), you PUT the bytes to that URL, then a second

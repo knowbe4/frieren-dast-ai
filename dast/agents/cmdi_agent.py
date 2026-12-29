@@ -18,6 +18,10 @@ from typing import TYPE_CHECKING, Callable, List, Optional
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.coordinator import Coordinator
+from dast.agents.block_detector import (
+    detect_validation_filter,
+    synthesize_validation_evasions,
+)
 from dast.payloads.loader import get_payloads
 from dast.proxy.plugin_manager import log_event
 from dast.scanners.active_checks import _fmt_http_pair, _send, scaled_delay_variant, serialize_time_probe, zero_delay_variant
@@ -233,12 +237,26 @@ class CmdiAgent(VulnAgent):
         """Phase 1: inject `id`/`whoami` variants and look for command output or a
         shell-error disclosure directly in the response (no delay involved)."""
         param_name = param["name"]
-        for payload in payloads:
-            payload = str(payload)
+        queue = [str(p) for p in payloads]
+        seen: set = set()
+        adapted = False
+        for payload in queue:
+            if payload in seen:
+                continue
+            seen.add(payload)
             resp = await self._send_probe(target, client, param, payload)
             if not resp:
                 continue
             body = resp.text[:4000]
+
+            if not adapted:
+                vfilter = detect_validation_filter(resp.status_code, body)
+                if vfilter.is_filter:
+                    adapted = True
+                    self.observe("validation_filter", payload=payload, signal=vfilter.signal)
+                    for ev in synthesize_validation_evasions("cmdi", payload, vfilter):
+                        if ev not in seen and ev not in queue:
+                            queue.append(ev)
 
             # Skip if payload is just echoed back
             if payload in body and not _CMDI_OUTPUT_RE.search(body):
@@ -312,12 +330,26 @@ class CmdiAgent(VulnAgent):
         that still execute `id`, detected via the same output signature. Runs after
         the direct output probes so it only matters when a naive payload was filtered."""
         param_name = param["name"]
-        for payload in payloads:
-            payload = str(payload)
+        queue = [str(p) for p in payloads]
+        seen: set = set()
+        adapted = False
+        for payload in queue:
+            if payload in seen:
+                continue
+            seen.add(payload)
             resp = await self._send_probe(target, client, param, payload)
             if not resp:
                 continue
             body = resp.text[:4000]
+
+            if not adapted:
+                vfilter = detect_validation_filter(resp.status_code, body)
+                if vfilter.is_filter:
+                    adapted = True
+                    self.observe("validation_filter", payload=payload, signal=vfilter.signal)
+                    for ev in synthesize_validation_evasions("cmdi", payload, vfilter):
+                        if ev not in seen and ev not in queue:
+                            queue.append(ev)
 
             # Skip if payload is just echoed back without executing
             if payload in body and not _CMDI_OUTPUT_RE.search(body):

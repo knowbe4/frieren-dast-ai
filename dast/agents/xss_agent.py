@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, List, Optional
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.mutator import build_mutator_context, next_payload
-from dast.agents.block_detector import detect_block
+from dast.agents.block_detector import (
+    detect_block,
+    detect_validation_filter,
+    synthesize_validation_evasions,
+)
 from dast.agents.payload_filter import get_filtered_payloads
 from dast.browser.launch import launch_chromium
 from dast.payloads.loader import get_payloads
@@ -412,6 +416,15 @@ class XssAgent(VulnAgent):
             if verdict.is_block:
                 block_seen = True
                 self.observe("waf_block", payload=payload, signal=verdict.signal)
+            else:
+                vfilter = detect_validation_filter(resp.status_code, body_text)
+                if vfilter.is_filter:
+                    self.observe("validation_filter", payload=payload, signal=vfilter.signal)
+                    for ev in synthesize_validation_evasions("xss", payload, vfilter):
+                        if ev not in tried and ev not in payloads_to_try[iteration + 1:]:
+                            payloads_to_try.append(ev)
+                    if iteration < len(payloads_to_try) - 1:
+                        continue
 
             mutation = await next_payload(
                 attack_type="xss",

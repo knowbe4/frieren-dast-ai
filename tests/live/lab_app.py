@@ -294,7 +294,7 @@ def ticket_submit(fields: Fields, fixed: bool) -> Answer:
         return _page(f"<p>Ticket submitted. Preview: {html.escape(content)}</p>")
 
     normalized = unquote(tmpname).replace("\\", "/")
-    if "etc/passwd" in normalized:
+    if "etc/passwd" in normalized and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", normalized):
         return _page("<pre>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin</pre>")
     content = _UPLOAD_CHUNKS[mode].get(tmpname, "missing")
     return _page(f"<p>Ticket submitted. Preview: {html.escape(content)}</p>")

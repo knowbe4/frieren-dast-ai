@@ -14,7 +14,11 @@ from typing import TYPE_CHECKING, List, Optional
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.mutator import build_mutator_context, next_payload
-from dast.agents.block_detector import detect_block
+from dast.agents.block_detector import (
+    detect_block,
+    detect_validation_filter,
+    synthesize_validation_evasions,
+)
 from dast.agents.payload_filter import get_filtered_payloads
 from dast.agents.sqli_exploit import ExploitProof, extract_db_facts
 from dast.payloads.loader import get_payloads, get_signatures, get_value
@@ -575,7 +579,10 @@ class SqliAgent(VulnAgent):
         payloads_to_try = prepend_import_payloads(list(seed), param["name"], "sqli", target)
         tried: set = set()
         mutation_iteration = 0
-        block_seen = False  # did an earlier probe on this param get blocked?
+        block_seen = False   # did an earlier probe on this param get blocked?
+        filter_seen = False  # did an earlier probe hit an HTTP 400/422 validation filter?
+        filter_adapted = False
+        last_defense: Optional[tuple[str, int, str]] = None
 
         # Capture a baseline (clean) request/response pair before sending any payload.
         # The baseline body length feeds detect_block's size-collapse heuristic so a
@@ -584,12 +591,14 @@ class SqliAgent(VulnAgent):
         baseline_raw_response = ""
         baseline_body_len: Optional[int] = None
         baseline_text: Optional[str] = None
+        baseline_status: Optional[int] = None
         try:
             baseline_resp = await self._send_probe(target, client, param, param.get("value", "1"))
             if baseline_resp is not None:
                 baseline_raw_request, baseline_raw_response = _fmt_http_pair(baseline_resp)
                 baseline_body_len = len(baseline_resp.text)
                 baseline_text = baseline_resp.text
+                baseline_status = baseline_resp.status_code
         except Exception as exc:
             logger.debug("failed to capture SQLi baseline request/response", error=str(exc))
 
@@ -685,13 +694,29 @@ class SqliAgent(VulnAgent):
             # baseline body length so the size-collapse heuristic activates (a 200
             # stub returned over a rich baseline is a silent block).
             verdict = detect_block(resp.status_code, resp.text, baseline_len=baseline_body_len)
-            if verdict.is_block and not block_seen:
-                block_seen = True
-                self.observe("waf_block", payload=payload, signal=verdict.signal)
+            if verdict.is_block:
+                if not block_seen:
+                    block_seen = True
+                    self.observe("waf_block", payload=payload, signal=verdict.signal)
+                last_defense = (payload, resp.status_code, resp.text[:600])
+            else:
+                vfilter = detect_validation_filter(
+                    resp.status_code, resp.text, baseline_status=baseline_status
+                )
+                if vfilter.is_filter:
+                    if not filter_seen:
+                        filter_seen = True
+                        self.observe("validation_filter", payload=payload, signal=vfilter.signal)
+                    last_defense = (payload, resp.status_code, resp.text[:600])
+                    if not filter_adapted:
+                        filter_adapted = True
+                        for ev in synthesize_validation_evasions("sqli", payload, vfilter):
+                            if ev not in tried and ev not in payloads_to_try[iteration + 1:]:
+                                payloads_to_try.append(ev)
             if verdict.is_rate_limit:
                 self.observe("rate_limit", signal="429 Too Many Requests")
 
-            if iteration < len(seed) - 1:
+            if iteration < len(payloads_to_try) - 1:
                 continue
 
             # The LLM mutator is a WAF-BYPASS tool: it only helps when a defence
@@ -702,16 +727,22 @@ class SqliAgent(VulnAgent):
             # the error-based mutator grind on 'id' consumed the whole budget and
             # the SLEEP probes that detect blind injection never ran, so the
             # endpoint was forfeited to timeout despite being injectable). So only
-            # mutate after a block; otherwise stop and let time-based blind run.
-            if not block_seen:
+            # mutate after a block or 400/422 validation filter; otherwise stop and
+            # let time-based blind run.
+            if not (block_seen or filter_seen):
                 break
 
+            mut_payload, mut_status, mut_snippet = (
+                last_defense
+                if last_defense is not None
+                else (payload, resp.status_code, resp.text[:600])
+            )
             mutation = await next_payload(
                 attack_type="sqli",
-                original_payload=payload,
+                original_payload=mut_payload,
                 parameter=param["name"],
-                response_status=resp.status_code,
-                response_snippet=resp.text[:600],
+                response_status=mut_status,
+                response_snippet=mut_snippet,
                 iteration=mutation_iteration,
                 tried_payloads=list(tried),
                 tech_context=tech_context,

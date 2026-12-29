@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from dast.utils.logger import get_logger
@@ -29,6 +29,83 @@ if TYPE_CHECKING:
     from dast.scanners.active_checks import CheckTarget
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class TargetDirective:
+    """Per-agent targeting directive produced by Coordinator signals or LLM Planner."""
+    agent: str
+    focus_params: List[str] = field(default_factory=list)
+    encoding_hint: str = ""
+    hypothesis: str = ""
+
+
+def get_target_directive(target: object, attack_type: str) -> Optional[TargetDirective]:
+    """Return normalized ``TargetDirective`` for ``attack_type`` on ``target``, if any."""
+    raw_map = getattr(target, "target_directives", None)
+    if not isinstance(raw_map, dict) or not attack_type:
+        return None
+    entry = raw_map.get(attack_type)
+    if isinstance(entry, TargetDirective):
+        return entry
+    if isinstance(entry, dict):
+        focus = [str(p) for p in (entry.get("focus_params") or []) if str(p).strip()]
+        return TargetDirective(
+            agent=str(entry.get("agent") or attack_type),
+            focus_params=focus,
+            encoding_hint=str(entry.get("encoding_hint") or ""),
+            hypothesis=str(entry.get("hypothesis") or ""),
+        )
+    return None
+
+
+def prioritize_target_params(target: "CheckTarget", attack_type: str) -> "CheckTarget":
+    """Return ``target`` with ``directive.focus_params`` moved to the front of ``params``.
+
+    Returns ``target`` unchanged when no ``focus_params`` apply or the order is already
+    optimal, preserving object identity for callers and unit tests.
+    """
+    params = getattr(target, "params", None)
+    if not isinstance(params, list) or len(params) <= 1:
+        return target
+    directive = get_target_directive(target, attack_type)
+    if directive is None or not directive.focus_params:
+        return target
+
+    focus_order = [p.strip().lower() for p in directive.focus_params if p.strip()]
+    if not focus_order:
+        return target
+
+    focused: List[dict] = []
+    used_indices: set = set()
+    for fname in focus_order:
+        for idx, p in enumerate(params):
+            if idx in used_indices:
+                continue
+            if str(p.get("name", "")).lower() == fname:
+                focused.append(p)
+                used_indices.add(idx)
+
+    if not focused:
+        return target
+
+    rest_primary: List[dict] = []
+    rest_secondary: List[dict] = []
+    for idx, p in enumerate(params):
+        if idx in used_indices:
+            continue
+        if p.get("location") in ("header", "cookie"):
+            rest_secondary.append(p)
+        else:
+            rest_primary.append(p)
+
+    reordered = focused + rest_primary + rest_secondary
+    if reordered == params:
+        return target
+    try:
+        return replace(target, params=reordered)
+    except Exception:
+        return target
 
 
 @dataclass
@@ -151,6 +228,10 @@ class VulnAgent(ABC):
             signal=signal[:200],
         ))
 
+    def directive_for(self, target: object) -> Optional[TargetDirective]:
+        """Return any Coordinator/Planner ``TargetDirective`` for this agent."""
+        return get_target_directive(target, self.attack_type)
+
     @abstractmethod
     async def run(
         self,
@@ -177,7 +258,8 @@ class VulnAgent(ABC):
         self.error = ""
         token = _CURRENT_AGENT.set(self)
         try:
-            findings = await self.run(target, client, collaborator)
+            effective_target = prioritize_target_params(target, self.attack_type)
+            findings = await self.run(effective_target, client, collaborator)
             if not findings:
                 if self.unsent_count:
                     self.error = self.unsent_summary

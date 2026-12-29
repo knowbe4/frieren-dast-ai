@@ -160,11 +160,59 @@ def graphql_sweep_block(store: Any) -> str:
         return ""
 
 
+def hypothesis_block(store: Any, hosts: Sequence[str]) -> str:
+    """Human-pentester business, stateful-form, and multi-session authz hypotheses
+    derived deterministically from captured traffic. Returns '' when none exist so
+    quiet/minimal stores pay zero prompt bytes."""
+    if store is None:
+        return ""
+    try:
+        from dast.ai.copilot.todolist import derive_business_hypotheses
+        from dast.app_knowledge.store import builtin_playbook_for_patterns
+
+        hyps = derive_business_hypotheses(store, hosts)
+        untested = [h for h in hyps if h.status == "untested"]
+        if not untested:
+            return ""
+        lines: List[str] = []
+        has_double = False
+        has_upload = False
+        has_csrf = False
+        for h in untested[:6]:
+            eid_part = f" (entry_id={h.entry_id})" if h.entry_id else ""
+            lines.append(
+                f"- [{h.category}] {h.endpoint}{eid_part}: {h.hypothesis} "
+                f"-> use `{h.recommended_tool}`"
+            )
+            if h.category == "form_workflow":
+                low = h.hypothesis.lower()
+                has_double = has_double or ("double-url-encoded" in low)
+                has_upload = has_upload or ("file-upload" in low)
+                has_csrf = has_csrf or ("csrf" in low)
+        out = (
+            "Human-pentester business & workflow hypotheses (test these directly rather "
+            "than relying on generic payload fuzzing):\n"
+            + wrap_untrusted("\n".join(lines), "business_hypotheses")
+        )
+        playbook = builtin_playbook_for_patterns(
+            has_double_encoded=has_double,
+            has_chunked_upload=has_upload,
+            has_csrf_form=has_csrf,
+        )
+        if playbook:
+            out += "\n" + playbook
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("hypothesis block unavailable", error=str(exc))
+        return ""
+
+
 def guidance_blocks(store: Any, hosts: Sequence[str]) -> str:
     """All guidance blocks joined — the one call the interactive turn makes.
     "" when no block has anything to say (prompt stays byte-identical)."""
     parts = [b for b in (
         leads_block(store, hosts),
+        hypothesis_block(store, hosts),
         router_block(store, hosts),
         coverage_block(store, hosts),
         graphql_sweep_block(store),

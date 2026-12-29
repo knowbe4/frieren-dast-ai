@@ -406,15 +406,20 @@ _AUTONOMOUS_COVERAGE_GATE = (
     "You set 'complete', but you have NOT tested the whole attack surface — that is premature. "
     "Do not stop yet.\n\n"
     "{coverage}\n\n"
-    "Close these gaps now: run scan_surface until it reports remaining=0, and graphql_sweep on "
-    "each introspected GraphQL endpoint until operations_remaining=0 (crawl / graphql_introspect "
-    "first if the surface is not yet mapped). Then go deep on anything they flag.\n\n"
-    "After closing automated scan gaps, go DEEP on the high-value leads: examine state-changing "
-    "endpoints for business-logic bugs (identity parameter manipulation, mass assignment, "
-    "privilege boundaries) using browser_navigate + browser_snapshot to understand the UI, then "
-    "send_request with parameter-level reasoning. The automated agents cover injection vulns; "
-    "your job in this phase is the auth/logic bugs they miss. Budget "
-    "remaining: {budget}. Only set 'complete' once every endpoint and operation has been tested."
+    "Close automated breadth gaps in ONE batch pass: call scan_surface once (do NOT manually "
+    "spray injection payloads parameter-by-parameter — the deterministic/active agents own "
+    "injection breadth) and graphql_sweep on any introspected GraphQL endpoint with "
+    "operations_remaining > 0.\n\n"
+    "Then spend your reasoning turns LIKE A HUMAN PENTESTER on business-logic, workflow, and "
+    "authorization hypotheses:\n"
+    "- Multi-session A-vs-B: compare saved sessions with authz_differential_probe / "
+    "run_multiuser_idor on object and admin endpoints (BOLA vs BFLA).\n"
+    "- Stateful forms & uploads: use form_replay(entry_id=..., mutations={{...}}) on CSRF, "
+    "double-encoded, or file-upload workflows instead of raw static replays.\n"
+    "- State transitions & async jobs: after POST/PUT/PATCH mutations, verify Read-After-Write "
+    "persistence with a fresh GET (use send_request poll_until={{...}} for async status endpoints).\n"
+    "Budget remaining: {budget}. Only set 'complete' once automated scan gaps AND high-value "
+    "business/authorization hypotheses have been tested."
 )
 
 _READ_ONLY_DIRECTIVE = (
@@ -2975,9 +2980,11 @@ class CopilotService:
                     # over the unconfirmed candidates the scans produced, and
                     # keep the mission todolist honest about what already ran.
                     todo = auto.get("todo")
-                    if todo is not None and todo.get("map") is not None \
-                            and todo.get("map").status == "pending":
-                        todo.mark("map", "in_progress")
+                    if todo is not None:
+                        if todo.get("map") is not None and todo.get("map").status == "pending":
+                            todo.mark("map", "in_progress")
+                        if hasattr(todo, "sync_hypotheses"):
+                            todo.sync_hypotheses(self._ctx.store, effective_hosts)
                     await self._escalate_candidates(sid, session, turn_ctx,
                                                     set(effective_hosts))
                     await self._verify_reported(sid, session, turn_ctx,

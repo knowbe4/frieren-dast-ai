@@ -103,3 +103,33 @@ def append_note(host_or_url: str, note: str) -> Optional[str]:
     except OSError as exc:
         logger.warning("could not append app-knowledge note", host=key, error=str(exc))
         return None
+
+
+def builtin_playbook_for_patterns(
+    *,
+    has_double_encoded: bool = False,
+    has_chunked_upload: bool = False,
+    has_csrf_form: bool = False,
+) -> str:
+    """Return compact built-in pentest workflow notes for detected form-upload traits."""
+    if not (has_double_encoded or has_chunked_upload or has_csrf_form):
+        return ""
+    tips = ["Form-workflow playbook (auto-detected from traffic):"]
+    if has_double_encoded:
+        tips.append(
+            "  * Double-URL-encoded body (%3D/%26): pass plain decoded parameter names and "
+            "payloads to `form_replay(entry_id=..., mutations={...})` — it auto-detects and "
+            "re-applies double percent-encoding without manual Match & Replace rules."
+        )
+    if has_chunked_upload:
+        tips.append(
+            "  * Multi-step / chunked upload (`tmpname` / `fileId`): test path traversal "
+            "(`../../../etc/passwd`) on the upload reference parameter via `form_replay`, "
+            "and test malicious file content via `upload_file={...}`."
+        )
+    if has_csrf_form:
+        tips.append(
+            "  * Single-use CSRF / anti-forgery token: `form_replay` refreshes hidden/meta "
+            "tokens and rotated cookies automatically before each mutated submission."
+        )
+    return "\n".join(tips)

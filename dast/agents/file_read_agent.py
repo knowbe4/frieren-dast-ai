@@ -12,7 +12,12 @@ from urllib.parse import unquote
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
 from dast.ai.mutator import build_mutator_context, next_payload
-from dast.agents.block_detector import detect_block
+from dast.agents.block_detector import (
+    ValidationFilterVerdict,
+    detect_block,
+    detect_validation_filter,
+    synthesize_validation_evasions,
+)
 from dast.agents.payload_filter import get_filtered_payloads
 from dast.payloads.loader import get_payloads, get_signatures
 from dast.scanners.active_checks import _fmt_http_pair, _send
@@ -119,9 +124,24 @@ class FileReadAgent(VulnAgent):
             + get_payloads("lfi", "canaries")
         )
         payloads_to_try = list(seed)
+        directive = self.directive_for(target)
+        encoding_hint = directive.encoding_hint if directive else ""
+        if encoding_hint in ("backslash-path", "double-url-encoded"):
+            hint_variants = synthesize_validation_evasions(
+                "lfi",
+                payloads_to_try[0] if payloads_to_try else "../../../../etc/passwd",
+                ValidationFilterVerdict(is_filter=False),
+                encoding_hint=encoding_hint,
+            )
+            payloads_to_try = hint_variants + [p for p in payloads_to_try if p not in hint_variants]
+
         tried: set = set()
         mutation_iteration = 0
-        block_seen = False  # did an earlier probe on this param get blocked?
+        block_seen = False   # did an earlier probe hit a WAF / edge block?
+        filter_seen = False  # did an earlier probe hit an HTTP 400/422 validation filter?
+        filter_adapted_keys: set = set()
+        confirmed_blocked_literals: set = set()
+        last_defense: Optional[tuple[str, int, str]] = None
         tech_context = build_mutator_context(target, "lfi")
         original_value = str(param.get("value", ""))
 
@@ -147,6 +167,9 @@ class FileReadAgent(VulnAgent):
         for iteration, payload in enumerate(payloads_to_try):
             if payload in tried:
                 continue
+            if confirmed_blocked_literals and any(tok in payload for tok in confirmed_blocked_literals):
+                tried.add(payload)
+                continue
             tried.add(payload)
 
             resp = await _send_value(payload)
@@ -165,6 +188,12 @@ class FileReadAgent(VulnAgent):
                 if attributable is not None:
                     if block_seen:
                         self.observe("waf_bypass", payload=payload, signal="payload succeeded after prior block")
+                    elif filter_seen:
+                        self.observe(
+                            "validation_filter_bypass",
+                            payload=payload,
+                            signal="payload bypassed HTTP 400/422 validation filter",
+                        )
                     snippet = resp.text[
                         max(0, attributable.start() - 30):attributable.end() + 80
                     ].strip()
@@ -221,17 +250,51 @@ class FileReadAgent(VulnAgent):
                         raw_response=raw_response,
                     )
 
-            if resp is not None and iteration >= len(seed) - 1:
+            if resp is not None:
                 verdict = detect_block(resp.status_code, resp.text)
                 if verdict.is_block:
+                    if not block_seen:
+                        self.observe("waf_block", payload=payload, signal=verdict.signal)
                     block_seen = True
-                    self.observe("waf_block", payload=payload, signal=verdict.signal)
+                    last_defense = (payload, resp.status_code, resp.text[:400])
+                else:
+                    base_status = baseline_resp.status_code if baseline_resp is not None else None
+                    vfilter = detect_validation_filter(
+                        resp.status_code, resp.text, baseline_status=base_status
+                    )
+                    if vfilter.is_filter:
+                        if not filter_seen:
+                            self.observe("validation_filter", payload=payload, signal=vfilter.signal)
+                        filter_seen = True
+                        last_defense = (payload, resp.status_code, resp.text[:400])
+                        for tok in vfilter.blocked_tokens:
+                            if tok and tok in payload:
+                                confirmed_blocked_literals.add(tok)
+                        fkey = vfilter.blocked_tokens or (vfilter.signal[:60],)
+                        if fkey not in filter_adapted_keys:
+                            filter_adapted_keys.add(fkey)
+                            evasions = [
+                                ev
+                                for ev in synthesize_validation_evasions(
+                                    "lfi", payload, vfilter, encoding_hint=encoding_hint
+                                )
+                                if ev not in tried and ev not in payloads_to_try[iteration + 1:]
+                            ]
+                            if evasions:
+                                payloads_to_try[iteration + 1:iteration + 1] = evasions
+
+            if resp is not None and iteration >= len(payloads_to_try) - 1:
+                mut_payload, mut_status, mut_snippet = (
+                    last_defense
+                    if last_defense is not None
+                    else (payload, resp.status_code, resp.text[:400])
+                )
                 mutation = await next_payload(
                     attack_type="lfi",
-                    original_payload=payload,
+                    original_payload=mut_payload,
                     parameter=param["name"],
-                    response_status=resp.status_code,
-                    response_snippet=resp.text[:400],
+                    response_status=mut_status,
+                    response_snippet=mut_snippet,
                     iteration=mutation_iteration,
                     tried_payloads=list(tried),
                     tech_context=tech_context,

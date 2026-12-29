@@ -115,6 +115,19 @@ def build_mutator_context(target: object, attack_type: str) -> Optional[str]:
     if mining_hint:
         sections.append(mining_hint)
 
+    from dast.ai.agent_base import get_target_directive
+    directive = get_target_directive(target, attack_type)
+    if directive is not None:
+        d_parts: List[str] = []
+        if directive.focus_params:
+            d_parts.append(f"focus_params={', '.join(directive.focus_params)}")
+        if directive.encoding_hint:
+            d_parts.append(f"encoding_hint={directive.encoding_hint}")
+        if directive.hypothesis:
+            d_parts.append(f"hypothesis={directive.hypothesis}")
+        if d_parts:
+            sections.append("Coordinator directive: " + "; ".join(d_parts))
+
     return "\n".join(sections) if sections else None
 
 

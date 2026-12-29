@@ -21,7 +21,13 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Type, Union
 
 from dast.ai import bedrock_client
-from dast.ai.agent_base import AgentFinding, AgentObservation, VulnAgent
+from dast.ai.agent_base import (
+    AgentFinding,
+    AgentObservation,
+    TargetDirective,
+    VulnAgent,
+    get_target_directive,
+)
 from dast.ai.prompt_safety import UNTRUSTED_CONTENT_DIRECTIVE, wrap_untrusted
 from dast.ai.schemas import BASELINE_SCHEMA, PLANNER_SCHEMA
 from dast.ai.session_intelligence import ENDPOINT_LOCAL_CLASSES
@@ -165,7 +171,8 @@ Selection rules:
   X-Forwarded-Host and proves impact via OOB callback or link reflection. SKIP for
   static assets and APIs that never build absolute URLs.
 
-Respond ONLY with JSON: {"agents": ["<agent_attack_type>", ...], "reason": "<one concrete sentence explaining what the endpoint does and why these agents follow from that understanding>"}
+Respond ONLY with JSON: {"agents": ["<agent_attack_type>", ...], "reason": "<one concrete sentence explaining what the endpoint does and why these agents follow from that understanding>", "skip_agents": ["<affirmatively_ruled_out_type>", ...], "directives": [{"agent": "<type>", "focus_params": ["<param>"], "encoding_hint": "<raw|url-encoded|double-url-encoded|backslash-path|json|multipart>", "hypothesis": "<why>"}]}
+(`skip_agents` and `directives` are optional: populate `skip_agents` ONLY when endpoint semantics or baseline/probe-diff affirmatively rule a class out — never from a single silent echo canary; populate `directives` when specific parameters or encodings deserve priority.)
 
 The reason must describe the endpoint's behaviour, not a URL pattern. Bad: "POST endpoint with id param". Good: "Checkout endpoint that accepts a price field and returns order total — price manipulation and quantity overflow are the primary risks."
 """
@@ -2008,6 +2015,19 @@ class Coordinator:
                 baseline_response=baseline_response_summary,
                 coverage_summary=coverage_summary,
             )
+            explicitly_pruned = {
+                t for t in (getattr(target, "planner_skip_agents", None) or [])
+                if t not in signal_map
+                and t not in (getattr(target, "focus_attack_types", None) or [])
+            }
+            if explicitly_pruned:
+                for t in explicitly_pruned:
+                    if t in candidate_types and t not in selected_types:
+                        selection.not_tested.setdefault(
+                            t, "ruled out by planner structural analysis"
+                        )
+                candidate_types = [t for t in candidate_types if t not in explicitly_pruned]
+                selected_types = [t for t in selected_types if t not in explicitly_pruned]
         else:
             selected_types = _no_llm_fallback_types(signal_map.keys(), candidate_types)
             plan_reason = "No-LLM mode: full candidate dispatch (canary signals first)"
@@ -2054,6 +2074,8 @@ class Coordinator:
                 await cls._run_param_mining_pass(target, client)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("Param-mining pass failed", url=target.url, error=str(exc))
+
+        cls._populate_target_directives(target, signal_map)
 
         agents = [
             cls._instantiate_agent(t, target)
@@ -2983,6 +3005,17 @@ class Coordinator:
             selected = result.get("agents", [])
             reason = str(result.get("reason", ""))
             mine_params = bool(result.get("mine_params", False))
+            raw_skip = result.get("skip_agents")
+            if isinstance(raw_skip, list):
+                cleaned_skip = [str(s).strip() for s in raw_skip if str(s).strip()]
+                if cleaned_skip:
+                    try:
+                        target.planner_skip_agents = cleaned_skip
+                    except Exception:
+                        pass
+            raw_directives = result.get("directives")
+            if isinstance(raw_directives, list) and raw_directives:
+                cls._merge_raw_directives(target, raw_directives)
             if isinstance(selected, list):
                 return [str(t) for t in selected], reason, mine_params
         except Exception as e:
@@ -3003,6 +3036,116 @@ class Coordinator:
         # Fall back to the full candidate set rather than a narrow signal subset.
         fallback = _no_llm_fallback_types(signal_attack_types, candidate_types)
         return fallback or list(cls._registry.keys()), "LLM returned no agent list — full candidate fallback", False
+
+    @classmethod
+    def _merge_raw_directives(cls, target: "CheckTarget", raw_directives: List[object]) -> None:
+        """Normalize and merge planner-emitted ``directives`` onto ``target.target_directives``."""
+        try:
+            store: Dict[str, TargetDirective] = dict(getattr(target, "target_directives", None) or {})
+            for item in raw_directives:
+                if not isinstance(item, dict):
+                    continue
+                agent_name = str(item.get("agent") or "").strip()
+                if not agent_name:
+                    continue
+                existing = get_target_directive(target, agent_name)
+                focus: List[str] = list(existing.focus_params) if existing else []
+                for p in (item.get("focus_params") or []):
+                    ps = str(p).strip()
+                    if ps and ps not in focus:
+                        focus.append(ps)
+                enc = str(item.get("encoding_hint") or "").strip() or (
+                    existing.encoding_hint if existing else ""
+                )
+                hyp = str(item.get("hypothesis") or "").strip() or (
+                    existing.hypothesis if existing else ""
+                )
+                store[agent_name] = TargetDirective(
+                    agent=agent_name,
+                    focus_params=focus,
+                    encoding_hint=enc,
+                    hypothesis=hyp,
+                )
+            if store:
+                target.target_directives = store
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("failed to merge planner directives", error=str(exc))
+
+    @classmethod
+    def _populate_target_directives(
+        cls,
+        target: "CheckTarget",
+        signal_map: Dict[str, List[str]],
+    ) -> None:
+        """Populate deterministic ``TargetDirective`` entries from canary/probe-diff signals,
+        wire encoding clues (e.g. double-URL-encoded ``%3D``/``%26`` forms), and path-classified
+        parameters without overwriting planner-supplied hypotheses."""
+        try:
+            store: Dict[str, TargetDirective] = {
+                k: (v if isinstance(v, TargetDirective) else get_target_directive(target, k))
+                for k, v in (getattr(target, "target_directives", None) or {}).items()
+            }
+            store = {k: v for k, v in store.items() if v is not None}
+
+            raw_body = str(getattr(target, "body", "") or "")
+            ctype = str((getattr(target, "headers", None) or {}).get("content-type", "")).lower()
+            wire_encoding = ""
+            if raw_body and ("%3D" in raw_body or "%3d" in raw_body or "%26" in raw_body) and "json" not in ctype:
+                wire_encoding = "double-url-encoded"
+            elif "multipart/form-data" in ctype:
+                wire_encoding = "multipart"
+            elif "json" in ctype:
+                wire_encoding = "json"
+
+            # 1. Canary / probe-diff signalled parameters go to the very front.
+            for at, pnames in (signal_map or {}).items():
+                real_params = [p for p in pnames if p and not p.startswith("(")]
+                if not real_params and not wire_encoding:
+                    continue
+                cur = store.get(at)
+                merged_focus = list(real_params)
+                if cur is not None:
+                    for p in cur.focus_params:
+                        if p not in merged_focus:
+                            merged_focus.append(p)
+                store[at] = TargetDirective(
+                    agent=at,
+                    focus_params=merged_focus,
+                    encoding_hint=(cur.encoding_hint if cur and cur.encoding_hint else wire_encoding),
+                    hypothesis=(
+                        cur.hypothesis
+                        if cur and cur.hypothesis
+                        else (f"Signal observed on {', '.join(real_params)}" if real_params else "")
+                    ),
+                )
+
+            # 2. Path-classified primary parameters should always lead LFI/SSRF/OpenRedirect
+            #    ahead of generic text fields, headers, or cookies.
+            path_params = [
+                str(p.get("name", ""))
+                for p in (getattr(target, "params", None) or [])
+                if p.get("name")
+                and p.get("location") not in ("header", "cookie")
+                and _classify_param(str(p.get("name", "")), str(p.get("value", ""))) == "path"
+            ]
+            if path_params:
+                for at in ("lfi", "ssrf", "open_redirect"):
+                    cur = store.get(at)
+                    merged_focus = list(cur.focus_params) if cur else []
+                    for pp in path_params:
+                        if pp not in merged_focus:
+                            merged_focus.append(pp)
+                    store[at] = TargetDirective(
+                        agent=at,
+                        focus_params=merged_focus,
+                        encoding_hint=(cur.encoding_hint if cur and cur.encoding_hint else wire_encoding),
+                        hypothesis=(cur.hypothesis if cur else ""),
+                    )
+
+            if store:
+                target.target_directives = store
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("failed to populate deterministic directives", error=str(exc))
 
     @classmethod
     async def _validate(

@@ -101,6 +101,8 @@ class CheckTarget:
     host_intel: Optional[object] = None  # HostIntel from SessionIntelligence — read-only for agents
     probe_diff_hint: str = ""    # per-param injection-context hypotheses from the probe-diff pass
     param_mining_hint: str = ""  # hidden parameters discovered by the automatic param-mining pass
+    target_directives: Optional[Dict[str, object]] = None  # attack_type -> TargetDirective
+    planner_skip_agents: Optional[List[str]] = None  # attack types affirmatively pruned by planner
     focus_attack_types: List[str] = None  # caller-requested attack types to guarantee (additive)
     only_attack_types: List[str] = None   # caller RESTRICTS to exactly these agents (bypasses the
                                           # LLM planner); None/empty = normal planner selection

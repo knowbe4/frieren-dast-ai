@@ -39,6 +39,54 @@ PLANNER_SCHEMA: Dict[str, Any] = {
                 "well-formed JSON APIs with an obvious complete schema)."
             ),
         },
+        "skip_agents": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Optional attack-type identifiers affirmatively ruled out by concrete "
+                "structural or syntactic evidence (e.g. non-XML endpoint -> xxe/xpath, "
+                "non-directory endpoint -> ldap, relational/static schema -> nosql). "
+                "Never list a class here merely because a single echo canary showed no signal."
+            ),
+        },
+        "directives": {
+            "type": "array",
+            "description": (
+                "Optional per-agent targeting directives ordering focus parameters, "
+                "encoding hints, and concrete hypotheses for selected agents."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "description": "Attack-type identifier of the selected agent.",
+                    },
+                    "focus_params": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Parameter names this agent should test first.",
+                    },
+                    "encoding_hint": {
+                        "type": "string",
+                        "enum": [
+                            "raw",
+                            "url-encoded",
+                            "double-url-encoded",
+                            "backslash-path",
+                            "json",
+                            "multipart",
+                        ],
+                        "description": "Wire or filter-bypass encoding observed on this endpoint.",
+                    },
+                    "hypothesis": {
+                        "type": "string",
+                        "description": "One-sentence attack hypothesis for this agent.",
+                    },
+                },
+                "required": ["agent"],
+            },
+        },
     },
     "required": ["agents", "reason"],
 }

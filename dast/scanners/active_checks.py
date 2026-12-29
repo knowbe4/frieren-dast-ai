@@ -127,6 +127,8 @@ class CheckTarget:
     taint_store: Optional[object] = None
     # Observed same-host GET URLs in proxy history for Read-After-Write persistence checks.
     known_read_urls: Optional[List[str]] = None
+    # Cached unmodified baseline response shared between Coordinator and VulnAgents.
+    baseline_response: Optional[object] = None
     # Test the application's own sign-in form (see dast/ai/sign_in.py); part = one of its scans.
     test_sign_in: bool = False
     sign_in_part: bool = False
@@ -2032,10 +2034,25 @@ async def _inject_and_send(
     return None
 
 
+async def get_baseline_response(
+    client: httpx.AsyncClient,
+    target: CheckTarget,
+) -> Optional[httpx.Response]:
+    """Return cached unmodified baseline response for ``target``, or fetch & cache it once."""
+    cached = getattr(target, "baseline_response", None)
+    if cached is not None:
+        return cached
+    resp = await _send(client, target.method, target.url, target.headers, target.body)
+    if resp is not None:
+        target.baseline_response = resp
+    return resp
+
+
 async def seed_taint_markers(
     target: CheckTarget,
     client: httpx.AsyncClient,
     taint_store: Optional[object],
+    skip_secondary_names: Optional[set] = None,
 ) -> int:
     """
     Inject one unique benign marker per entry point of this endpoint.
@@ -2055,6 +2072,13 @@ async def seed_taint_markers(
     seeded = 0
     for param in target.params:
         location = param.get("location", "query")
+        pname_lower = str(param.get("name", "")).lower()
+        if (
+            skip_secondary_names is not None
+            and location in ("header", "cookie")
+            and pname_lower in skip_secondary_names
+        ):
+            continue
         token = taint_store.mint(target.url, param["name"], location, target.method)
         try:
             response = await _inject_and_send(target, client, param, token)
@@ -2088,6 +2112,8 @@ async def run_active_checks(
     return_outcome: bool = False,
     use_llm_planner: bool = True,
     use_llm_validator: bool = True,
+    agentless_funnel: bool = False,
+    host_scoped_header_fuzz: bool = False,
 ):
     """
     Run all active checks against a single endpoint via the Coordinator.
@@ -2129,12 +2155,29 @@ async def run_active_checks(
             if target.taint_store is None:
                 target.taint_store = taint_store
             try:
-                await seed_taint_markers(target, client, taint_store)
+                skip_sec: Optional[set] = None
+                if host_scoped_header_fuzz and session_intelligence is not None:
+                    host_key = urlparse(target.url).netloc
+                    h_intel = session_intelligence.get(host_key)
+                    already_seeded = getattr(h_intel, "seeded_taint_secondary", None)
+                    if isinstance(already_seeded, set):
+                        skip_sec = set(already_seeded)
+                        for p in (target.params or []):
+                            if p.get("location") in ("header", "cookie") and p.get("name"):
+                                already_seeded.add(str(p["name"]).lower())
+                await seed_taint_markers(
+                    target, client, taint_store, skip_secondary_names=skip_sec
+                )
             except Exception as exc:
                 logger.warning("Taint seeding failed", url=target.url, error=str(exc))
         # Local listener by default; the opt-in interactsh backend (5c) when the
         # operator selected it in scan config (see dast/scanners/oob_backend.py).
         async with open_collaborator() as collaborator:
+            extra_kw = {}
+            if agentless_funnel:
+                extra_kw["agentless_funnel"] = True
+            if host_scoped_header_fuzz:
+                extra_kw["host_scoped_header_fuzz"] = True
             return await Coordinator.run(
                 target, client, collaborator,
                 model_id=model_id,
@@ -2147,4 +2190,5 @@ async def run_active_checks(
                 return_outcome=return_outcome,
                 use_llm_planner=use_llm_planner,
                 use_llm_validator=use_llm_validator,
+                **extra_kw,
             )

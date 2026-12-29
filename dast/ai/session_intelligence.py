@@ -194,6 +194,17 @@ class HostIntel:
         default_factory=lambda: defaultdict(set)
     )
 
+    # Secondary (header/cookie) param names (lowercased) already swept cleanly on
+    # this host per attack_type. Unlike ineffective_params, this is NOT cleared when
+    # a primary query/body parameter confirms a vulnerability on one route — finding
+    # SQLi on ?id=1 does not require re-fuzzing User-Agent on the next 20 routes.
+    tested_secondary_params: Dict[str, Set[str]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+
+    # Secondary (header/cookie) param names already taint-seeded on this host.
+    seeded_taint_secondary: Set[str] = field(default_factory=set)
+
     # The owning SessionIntelligence lock (set by SessionIntelligence.get) —
     # readers that run outside it (planner/mutator hints) acquire it.
     _shared_lock: Optional[threading.Lock] = field(default=None, repr=False, compare=False)
@@ -362,6 +373,15 @@ class HostIntel:
             for name in params or ():
                 if name:
                     self.ineffective_params[attack_type].add(str(name).lower())
+        self.ts = time.time()
+
+    def record_secondary_params_tested(
+        self, attack_type: str, param_names: Iterable[str]
+    ) -> None:
+        """Record header/cookie names swept cleanly by ``attack_type`` on this host."""
+        for name in param_names or ():
+            if name:
+                self.tested_secondary_params[attack_type].add(str(name).lower())
         self.ts = time.time()
 
     def has_untested_params(self, attack_type: str, param_names: Iterable[str]) -> bool:
@@ -704,6 +724,19 @@ class SessionIntelligence:
                 intel.record_rate_limit()
             if bypass_payload:
                 intel.record_bypass(attack_type, bypass_payload)
+
+    def record_secondary_tested(
+        self,
+        host: str,
+        attack_type: str,
+        param_names: Iterable[str],
+    ) -> None:
+        """Thread-safe host-scoped record of cleanly-swept header/cookie parameters."""
+        if not host:
+            return
+        intel = self.get(host)
+        with self._lock:
+            intel.record_secondary_params_tested(attack_type, param_names)
 
     def all_hosts(self) -> List[str]:
         with self._lock:

@@ -523,6 +523,10 @@ async def run_agentless_funnel(
     protected: _Set[str] = set()
     if is_write:
         protected.update({"xss", "ssti"} & active_syntactic)
+    taint_store = getattr(target, "taint_store", None)
+    if taint_store is not None and hasattr(taint_store, "cross_endpoint_sinks_for"):
+        if taint_store.cross_endpoint_sinks_for(url):
+            protected.update({"xss", "ssti", "sqli"} & active_syntactic)
     if is_json_body and "nosql" in active_syntactic:
         protected.add("nosql")
     for p in primary_params:

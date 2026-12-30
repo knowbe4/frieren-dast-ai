@@ -12,8 +12,9 @@ Detection strategy:
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import re
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 from dast.agents import probe_common
 from dast.ai.agent_base import AgentFinding, VulnAgent
@@ -46,6 +47,32 @@ _CONFIRM_MARKER = "DAST_XSS_CONFIRM"
 # Settle window before checking collaborator tokens for blind-XSS callbacks —
 # target-side renderers (email previews, admin queues) fire asynchronously.
 _OOB_SETTLE_SECONDS = 2.0
+
+# Carries the real server HTTP response for non-GET (POST/PUT/PATCH/multipart)
+# reflected-XSS confirmation probes into ``_browser_confirm_once`` without altering
+# ``_browser_confirm(url, proxy_port, cookie_header="")``'s call signature.
+_CONFIRM_HTTP_RESPONSE: ContextVar[Optional["httpx.Response"]] = ContextVar(
+    "_dast_xss_confirm_resp", default=None
+)
+_PRESERVED_BROWSER_HEADERS = frozenset({
+    "content-type",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "x-xss-protection",
+    "x-content-type-options",
+})
+
+
+def _extract_fulfill_headers(resp: object) -> Dict[str, str]:
+    headers_out: Dict[str, str] = {}
+    raw_headers = getattr(resp, "headers", None)
+    if raw_headers is not None and hasattr(raw_headers, "items"):
+        for k, v in raw_headers.items():
+            kl = str(k).lower()
+            if kl in _PRESERVED_BROWSER_HEADERS:
+                headers_out[kl] = str(v)
+    headers_out.setdefault("content-type", "text/html; charset=utf-8")
+    return headers_out
 
 
 def _param_marker(param_name: str) -> str:
@@ -108,6 +135,29 @@ async def _browser_confirm_once(url: str, proxy_port: int, cookie_header: str = 
                                    error=str(exc))
             page = await ctx.new_page()
 
+            seeded_resp = _CONFIRM_HTTP_RESPONSE.get(None)
+            has_csp = False
+            if seeded_resp is not None:
+                fulfill_headers = _extract_fulfill_headers(seeded_resp)
+                has_csp = "content-security-policy" in fulfill_headers
+                fulfill_status = int(getattr(seeded_resp, "status_code", 200) or 200)
+                fulfill_body = str(getattr(seeded_resp, "text", "") or "")
+                main_fulfilled = False
+
+                async def _fulfill_seeded_document(route):
+                    nonlocal main_fulfilled
+                    if not main_fulfilled and route.request.resource_type == "document":
+                        main_fulfilled = True
+                        await route.fulfill(
+                            status=fulfill_status,
+                            headers=fulfill_headers,
+                            body=fulfill_body,
+                        )
+                        return
+                    await route.continue_()
+
+                await page.route("**/*", _fulfill_seeded_document)
+
             confirmed = False
 
             def handle_dialog(dialog):
@@ -119,14 +169,17 @@ async def _browser_confirm_once(url: str, proxy_port: int, cookie_header: str = 
             page.on("dialog", handle_dialog)
 
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                resp_nav = await page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                if resp_nav is not None and not has_csp:
+                    nav_hdrs = getattr(resp_nav, "headers", None) or {}
+                    has_csp = any(str(k).lower() == "content-security-policy" for k in nav_hdrs)
             except PwTimeout:
                 await browser.close()
                 return False, "timeout"
 
             await page.wait_for_timeout(1500)
 
-            if not confirmed:
+            if not confirmed and not has_csp:
                 content = await page.content()
                 if _CONFIRM_MARKER in content and _REFLECTED_RE.search(content):
                     confirmed = True
@@ -325,11 +378,22 @@ class XssAgent(VulnAgent):
                 confirm_payload = f'<img src=x onerror=alert("{_CONFIRM_MARKER}")>'
                 confirm_resp, confirm_url = await self._send_probe(target, client, param, confirm_payload)
                 # Carry the session the agent authenticated with into the browser
-                # so it loads the reflected page, not the login redirect.
+                # so it loads the reflected page, not the login redirect. For non-GET
+                # methods (POST/PUT/PATCH/multipart), bind confirm_resp via ContextVar
+                # so Chromium renders the exact POST response under the server's real
+                # Content-Type and Content-Security-Policy headers instead of issuing
+                # an empty GET.
                 cookie_header = target.headers.get("cookie", "") or target.headers.get("Cookie", "")
-                browser_confirmed, browser_reason = await _browser_confirm(
-                    confirm_url or target.url, self._proxy_port, cookie_header
-                )
+                _resp_tok = None
+                if (target.method or "GET").upper() not in ("GET", "HEAD") and confirm_resp is not None:
+                    _resp_tok = _CONFIRM_HTTP_RESPONSE.set(confirm_resp)
+                try:
+                    browser_confirmed, browser_reason = await _browser_confirm(
+                        confirm_url or target.url, self._proxy_port, cookie_header
+                    )
+                finally:
+                    if _resp_tok is not None:
+                        _CONFIRM_HTTP_RESPONSE.reset(_resp_tok)
 
                 # Extract the response snippet around the ACTUAL reflection
                 # point. Anchor on where the tagged payload landed — a generic
@@ -703,8 +767,15 @@ class XssAgent(VulnAgent):
         logger.info("Stored XSS confirmed", param=param["name"],
                     inject_url=target.url, render_url=render_url)
 
+        cross_sink = (
+            render_url
+            if render_url and render_url.split("?", 1)[0] != (target.url or "").split("?", 1)[0]
+            else ""
+        )
         return AgentFinding(
             title="Stored Cross-Site Scripting (XSS)",
+            proof_level=3,
+            proof_step="stored_render",
             severity="high",
             cwe="CWE-79",
             attack_type="xss",
@@ -719,6 +790,7 @@ class XssAgent(VulnAgent):
             payload=payload,
             parameter=param["name"],
             url=target.url,
+            sink_url=cross_sink,
             request_method=target.method,
             bypass_validation=True,
             raw_request=inject_req,

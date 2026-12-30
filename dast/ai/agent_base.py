@@ -158,6 +158,9 @@ class AgentFinding:
     # generic field-based inference (a URLDNS callback is PoE 2, not 3).
     proof_level: Optional[int] = None
     proof_step: str = ""
+    # Downstream render/execution URL for cross-endpoint second-order findings
+    # (Stored XSS, Second-Order SSTI, Second-Order SQLi) when sink != source url.
+    sink_url: str = ""
 
 
 class VulnAgent(ABC):

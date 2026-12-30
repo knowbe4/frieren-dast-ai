@@ -53,3 +53,10 @@ CLAUDE.md
 
 # Assistant session state (same policy as .claude/)
 .zcode/
+
+# Local planning and scratch design documents — never publish to GitHub
+PLAN_*.md
+docs/PLAN_*.md
+docs/HANDOFF_*.md
+docs/GOAL_*.md
+docs/PROMPT_*.md

@@ -129,6 +129,8 @@ class CheckTarget:
     taint_store: Optional[object] = None
     # Observed same-host GET URLs in proxy history for Read-After-Write persistence checks.
     known_read_urls: Optional[List[str]] = None
+    # Bounded same-host captured GET HTML/JSON view URLs for post-seed second-order taint sweeps.
+    host_read_urls: Optional[List[str]] = None
     # Cached unmodified baseline response shared between Coordinator and VulnAgents.
     baseline_response: Optional[object] = None
     # Test the application's own sign-in form (see dast/ai/sign_in.py); part = one of its scans.
@@ -2094,6 +2096,38 @@ async def seed_taint_markers(
             seeded += 1
     if seeded:
         logger.info("Taint markers seeded", url=target.url, count=seeded)
+        # Post-seed read sweep: on state-changing requests (POST/PUT/PATCH), a human
+        # pentester refreshes the application's listing/detail GET views to see where
+        # stored inputs surface. Re-fetching a bounded set of same-host GET views
+        # right after seeding lights up TaintStore correlations BEFORE Coordinator.run()
+        # dispatches XssAgent/SstiAgent/SqliAgent, even when the write response itself
+        # returned a bare {"ok": true} with no Location header or body link.
+        if (
+            (target.method or "").upper() in ("POST", "PUT", "PATCH")
+            and hasattr(taint_store, "find_hits")
+            and hasattr(taint_store, "record_correlation")
+        ):
+            sweep_urls = list(
+                dict.fromkeys([
+                    *(getattr(target, "known_read_urls", None) or []),
+                    *(getattr(target, "host_read_urls", None) or []),
+                ])
+            )[:6]
+            if sweep_urls:
+                read_headers = {
+                    k: v
+                    for k, v in (target.headers or {}).items()
+                    if k.lower() not in ("content-type", "content-length")
+                }
+                for read_url in sweep_urls:
+                    try:
+                        sweep_resp = await _send(client, "GET", read_url, read_headers, None)
+                    except Exception as exc:
+                        logger.debug("Post-seed taint read sweep failed", url=read_url, error=str(exc))
+                        continue
+                    if sweep_resp is not None and sweep_resp.text:
+                        for hit in taint_store.find_hits(read_url, sweep_resp.text):
+                            taint_store.record_correlation(hit)
     return seeded
 
 

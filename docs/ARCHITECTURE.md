@@ -780,6 +780,33 @@ dast/
 - Wiring: `Coordinator.run(.., probe_diff=False)` → `_run_probe_diff_pass()` folds
   `recommended_agents` into signal_map + sets `target.probe_diff_hint`. Opt-in default OFF:
   `sc-probe-diff` checkbox → `POST /api/scan-config` → `runner._engine_config["probe_diff"]`.
+- **Stage 0 Syntactic Funnel & Host-Scoped Header Sweep:** `dast/agents/probe_diff.py::run_agentless_funnel()`
+  pre-screens `SYNTACTIC_FUNNEL_CLASSES` (`sqli`, `nosql`, `ldap`, `xpath`, `ssti`, `cmdi`, `xss`,
+  `lfi`) using anchored break/repair pairs on a single shared baseline (`get_baseline_response()`),
+  never pruning protocol/semantic/OOB classes or endpoints with rotating CSRF, path/multipart
+  params, write-stored XSS/SSTI, or active cross-endpoint taint sinks. `HostIntel.tested_secondary_params`
+  deduplicates secondary `header`/`cookie` fuzzing across endpoints on the same host.
+- **Coordinator Directives & HTTP 400/422 Filter Evasion:** `Coordinator._plan()` supports optional
+  affirmative `skip_agents` and per-agent `TargetDirective`s (`focus_params`, `encoding_hint`,
+  `hypothesis`); `VulnAgent.run_safe()` moves `focus_params` to index 0 ahead of secondary params.
+  `dast/agents/block_detector.py::detect_validation_filter()` and `synthesize_validation_evasions()`
+  handle endpoint-local HTTP `400/422` character/pattern validation filters deterministically and
+  feed observed rejection snippets to `mutator.next_payload()` without poisoning host-wide WAF memory.
+- **Post-Seed Read Sweep, Second-Order Attribution & POST Browser XSS Confirmation:**
+  `seed_taint_markers()` performs a bounded GET sweep across same-host `known_read_urls` and
+  `host_read_urls` right after seeding mutating (`POST`/`PUT`/`PATCH`) endpoints so `TaintStore`
+  discovers stored/second-order flows (`XssAgent`, `SstiAgent`, `SqliAgent`) even when the write
+  response returns bare JSON without links, attributing cross-endpoint `sink_url` findings directly
+  to the vulnerable sink `ProxyEntry`. For non-GET reflected XSS (`POST`/`PUT`/`PATCH`/multipart),
+  `XssAgent` fulfills the initial browser document navigation with the real POST probe response
+  while preserving `Content-Type` and `Content-Security-Policy` headers so Chromium verifies real
+  JS execution without issuing an empty GET.
+- **Stateful Form Replay & Copilot Hypothesis Ledger:** `dast/chains/form_replay.py::FormWorkflowReplayer`
+  (`form_replay` tool) refreshes single-use CSRF tokens, binds pre-submission chunked file upload
+  handles (`tmpname`), and reconstructs `url-encoded`, `double-url-encoded` (`%3D`/`%26`),
+  `multipart`, and `json` bodies. `dast/ai/copilot/todolist.py::derive_business_hypotheses()` derives
+  structured `multi_session_authz`, `form_workflow`, and `mass_assignment` hypotheses from live
+  proxy traffic, paired with bounded safe-method `poll_until` polling in `send_request`.
 
 ### Cache Poisoning (unkeyed-input detection)
 - `dast/agents/cache_poisoning_agent.py::CachePoisoningAgent` (`cache_poisoning`). Detects

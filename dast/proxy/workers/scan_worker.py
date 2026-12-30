@@ -490,6 +490,7 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                 log_event("scan-worker", "info", left_out, url=entry.url, source="agent")
 
             if findings:
+                attached_to_self = False
                 for f in findings:
                     # A finding held for review (AI validator offline/errored,
                     # pattern confidence plausible) is NOT confirmed — it is
@@ -548,15 +549,30 @@ async def run_scan_worker(runner: "ProxyRunner", config: "ScanConfig", session_m
                     if isinstance(proof_level, int):
                         finding_dict["proof_level"] = max(0, min(4, proof_level))
                         finding_dict["proof_step"] = str(getattr(f, "proof_step", "") or "")[:40]
-                    runner._store.add_finding(entry_id, finding_dict, "vulnerable")
+                    target_entry_id = entry_id
+                    sink_url = str(getattr(f, "sink_url", "") or "").strip()
+                    if sink_url and hasattr(runner._store, "_best_entry_for_url"):
+                        matched_sink_id = (
+                            runner._store._best_entry_for_url(sink_url, "GET")
+                            or runner._store._best_entry_for_url(sink_url)
+                        )
+                        if matched_sink_id and matched_sink_id != entry_id:
+                            target_entry_id = matched_sink_id
+                            finding_dict["source_url"] = entry.url
+                            finding_dict["sink_url"] = sink_url
+                    if target_entry_id == entry_id:
+                        attached_to_self = True
+                    runner._store.add_finding(target_entry_id, finding_dict, "vulnerable")
                     log_event(
                         getattr(f, "attack_type", "agent"),
                         "finding",
                         f"{getattr(f, 'title', '')} — param: {getattr(f, 'parameter', '')}",
-                        url=entry.url,
+                        url=sink_url or entry.url,
                         finding=getattr(f, "title", ""),
                         source="agent",
                     )
+                if not attached_to_self:
+                    runner._store.add_finding(entry_id, {}, "safe")
                 n_held = sum(1 for f in findings if getattr(f, "needs_review", False))
                 n_confirmed = len(findings) - n_held
                 if n_held:

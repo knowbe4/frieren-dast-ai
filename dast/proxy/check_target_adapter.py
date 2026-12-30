@@ -523,10 +523,12 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
             logger.debug("Bearer refresh for scan target failed", url=entry.url, error=str(exc))
 
     known_read_urls: list[str] = []
+    host_read_urls: list[str] = []
     if store is not None and entry.method.upper() in ("POST", "PUT", "PATCH"):
         base_no_query = (entry.url or "").split("?", 1)[0]
         if hasattr(store, "has_captured_request") and store.has_captured_request(base_no_query, "GET"):
             known_read_urls.append(base_no_query)
+        host_read_urls = _collect_host_read_urls(store, entry, exclude=set(known_read_urls))
 
     return CheckTarget(
         method=entry.method,
@@ -549,4 +551,84 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         csrf_form=_csrf_form_spec(entry, params),
         taint_store=getattr(store, "taint_store", None) if store is not None else None,
         known_read_urls=known_read_urls or None,
+        host_read_urls=host_read_urls or None,
     )
+
+
+_STATIC_READ_EXT_RE = re.compile(
+    r"\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|pdf|zip)(?:$|\?)",
+    re.IGNORECASE,
+)
+
+
+def _shared_path_segments(path_a: str, path_b: str) -> int:
+    segs_a = [s for s in (path_a or "").strip("/").split("/") if s]
+    segs_b = [s for s in (path_b or "").strip("/").split("/") if s]
+    shared = 0
+    for a, b in zip(segs_a, segs_b):
+        if a == b:
+            shared += 1
+        else:
+            break
+    return shared
+
+
+def _collect_host_read_urls(
+    store: object,
+    entry: object,
+    exclude: Optional[set] = None,
+    max_urls: int = 6,
+) -> list[str]:
+    """Return up to ``max_urls`` captured same-host GET HTML/JSON view URLs for post-seed taint sweeps.
+
+    Prioritizes views sharing the longest path prefix with ``entry.path`` (so sibling
+    routes under the same app module/tenant rank ahead of unrelated sections), and most
+    recently captured entries within ties.
+    """
+    if not hasattr(store, "in_scope_entries"):
+        return []
+    host = getattr(entry, "host", "") or ""
+    src_path = getattr(entry, "path", "") or "/"
+    if not host:
+        return []
+    excluded = set(exclude or ())
+    is_cap = getattr(store, "is_captured_entry", None)
+    scored: list[tuple[int, int, str]] = []
+    seen_base: set[str] = set()
+    try:
+        entries = list(store.in_scope_entries())
+    except Exception:
+        return []
+    for idx, cand in enumerate(entries):
+        if getattr(cand, "host", "") != host:
+            continue
+        if (getattr(cand, "method", "") or "").upper() != "GET":
+            continue
+        if callable(is_cap) and not is_cap(cand):
+            continue
+        status = getattr(cand, "response_status", None)
+        if status is None or not (200 <= int(status) < 400):
+            continue
+        cand_url = (getattr(cand, "url", "") or "").strip()
+        if not cand_url or _STATIC_READ_EXT_RE.search(cand_url):
+            continue
+        cand_path = getattr(cand, "path", "") or "/"
+        if destructive_segment(cand_url):
+            continue
+        resp_hdrs = getattr(cand, "response_headers", None) or {}
+        ctype = ""
+        for hk, hv in resp_hdrs.items():
+            if hk.lower() == "content-type":
+                ctype = str(hv).lower()
+                break
+        if ctype and not any(tok in ctype for tok in ("html", "json", "xml", "text/plain")):
+            continue
+        base = cand_url.split("?", 1)[0]
+        if base in excluded or cand_url in excluded or base in seen_base:
+            continue
+        seen_base.add(base)
+        prefix_score = _shared_path_segments(src_path, cand_path)
+        scored.append((prefix_score, idx, cand_url))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [u for _, _, u in scored[:max_urls]]

@@ -570,12 +570,17 @@ class XssAgent(VulnAgent):
         payload: str,
     ):
         # Returns (resp, injected_url) — the URL matters for reflection analysis.
+        active_target = target
+        if getattr(target, "csrf_form", None) or getattr(target, "upload_form", None):
+            active_target = await probe_common.prepare_stateful_target(
+                target, client, param, _send
+            )
         request = probe_common.build_probe_request(
-            target, param, payload, locations=probe_common.LOCATIONS_NO_PATH)
+            active_target, param, payload, locations=probe_common.LOCATIONS_NO_PATH)
         if request is None:
-            return None, target.url
+            return None, active_target.url
         url, headers, body = request
-        resp = await _send(client, target.method, url, headers, body)
+        resp = await _send(client, active_target.method, url, headers, body)
         return resp, url
 
 

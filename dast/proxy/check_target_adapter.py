@@ -176,9 +176,9 @@ _CSRF_PARAM_NAMES = frozenset({
 })
 
 
-def _csrf_form_spec(entry: "ProxyEntry", params: list) -> Optional[dict]:
+def _csrf_form_spec(entry: "ProxyEntry", params: list, store=None) -> Optional[dict]:
     """Which param carries a form CSRF token and where a fresh one is served:
-    the same-host Referer (the page with the form) or the URL itself."""
+    the same-host Referer, a form page discovered in proxy history, or the URL itself."""
     from urllib.parse import urlparse
 
     param = next((p for p in params
@@ -188,9 +188,20 @@ def _csrf_form_spec(entry: "ProxyEntry", params: list) -> Optional[dict]:
     if param is None:
         return None
     referer = next((v for k, v in entry.request_headers.items() if k.lower() == "referer"), "")
-    source = entry.url
+    source = ""
     if referer and urlparse(referer).netloc == urlparse(entry.url).netloc:
         source = referer
+    if not source and store is not None:
+        try:
+            from dast.chains.form_replay import discover_form_url
+            pnames = [str(p["name"]) for p in params if p.get("name")]
+            discovered = discover_form_url(store, entry, entry.url, pnames)
+            if discovered and urlparse(discovered).netloc == urlparse(entry.url).netloc:
+                source = discovered
+        except Exception:
+            source = ""
+    if not source:
+        source = entry.url
     return {"param": param["name"], "location": param["location"], "source_url": source}
 
 
@@ -380,10 +391,24 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
                                 params.append({"name": full_key, "location": "body", "value": str(v) if v is not None else ""})
                     _flatten_json(data, "")
         except Exception:
-            for part in body_str.split("&"):
-                if "=" in part:
-                    k, _, v = part.partition("=")
-                    params.append({"name": k, "location": "body", "value": v})
+            extracted_double = False
+            if "%3d" in body_str.lower() and "=" not in body_str.split("&")[0]:
+                try:
+                    from dast.chains.form_replay import detect_body_encoding, parse_encoded_body
+                    if detect_body_encoding(entry.request_body or b"", content_type) == "double-url-encoded":
+                        parsed_double = parse_encoded_body(
+                            entry.request_body or b"", content_type, "double-url-encoded"
+                        )
+                        for k, v in parsed_double.params:
+                            params.append({"name": k, "location": "body", "value": v})
+                        extracted_double = True
+                except Exception:
+                    extracted_double = False
+            if not extracted_double:
+                for part in body_str.split("&"):
+                    if "=" in part:
+                        k, _, v = part.partition("=")
+                        params.append({"name": k, "location": "body", "value": v})
 
     # For GET entries with no detected params, try to extract params from import_hints
     # (e.g. code hypotheses where suggested_payload = "username=victim@example.com")
@@ -523,10 +548,30 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
             logger.debug("Bearer refresh for scan target failed", url=entry.url, error=str(exc))
 
     known_read_urls: list[str] = []
+    upload_form: Optional[dict] = None
     if store is not None and entry.method.upper() in ("POST", "PUT", "PATCH"):
         base_no_query = (entry.url or "").split("?", 1)[0]
         if hasattr(store, "has_captured_request") and store.has_captured_request(base_no_query, "GET"):
             known_read_urls.append(base_no_query)
+        body_param_map = {
+            str(p["name"]): str(p.get("value", ""))
+            for p in params
+            if p.get("location") == "body" and p.get("name")
+        }
+        if body_param_map:
+            try:
+                from dast.chains.form_replay import discover_upload_binding
+                binding = discover_upload_binding(store, entry, entry.url, body_param_map)
+                if binding is not None and binding.field_to_param:
+                    upload_form = {
+                        "method": binding.upload_method,
+                        "url": binding.upload_url,
+                        "headers": dict(binding.upload_headers or {}),
+                        "body": binding.upload_body,
+                        "field_to_param": list(binding.field_to_param),
+                    }
+            except Exception as exc:
+                logger.debug("upload binding discovery failed", url=entry.url, error=str(exc))
 
     return CheckTarget(
         method=entry.method,
@@ -546,7 +591,8 @@ def _entry_to_check_target(entry: "ProxyEntry", store=None, proxy_port: Optional
         only_attack_types=list(getattr(entry, "only_attack_types", None) or []) or None,
         cookie_samesite=cookie_samesite or None,
         proxy_port=int(proxy_port) if proxy_port else 8080,
-        csrf_form=_csrf_form_spec(entry, params),
+        csrf_form=_csrf_form_spec(entry, params, store=store),
+        upload_form=upload_form,
         taint_store=getattr(store, "taint_store", None) if store is not None else None,
         known_read_urls=known_read_urls or None,
     )

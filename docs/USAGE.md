@@ -39,6 +39,9 @@ The sidebar has seven areas. Each one reopens on the last view used.
 
 - **Right-click** a request, a finding, selected text or a field for the commands that apply
   to it. Shift + right-click opens the browser's menu. Shift+F10 opens it from the keyboard.
+  On `POST`/`PUT`/`PATCH` entries, **Replay form workflow (CSRF + upload)** (`POST /api/form-replay/{id}`)
+  refreshes single-use CSRF tokens and cookies from the form page, re-runs any upstream file-upload
+  pre-step (`tmpname`), and preserves baseline wire encoding (including `double-url-encoded` `%3D`/`%26`).
 - **Findings** lists by severity; the arrow keys move through the list. The Requests tab puts the
   original request beside the one the scanner sent and marks what changed. When only one request
   was recorded, it says so. False positives and fixed findings are in the state filter.

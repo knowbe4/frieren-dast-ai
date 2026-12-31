@@ -147,16 +147,21 @@ class FileReadAgent(VulnAgent):
 
         async def _send_value(value: str):
             # Shared dispatch (NO_PATH preset — historically no path injection).
-            # LFI queries are sent as bare GETs (no body): a traversal probe in a
-            # query param is a GET-shaped request by definition.
+            # Refresh rotating form CSRF / upload prerequisites when present so
+            # multi-probe LFI tests on single-use CSRF forms do not 403 after probe #1.
+            active_target = target
+            if getattr(target, "csrf_form", None) or getattr(target, "upload_form", None):
+                active_target = await probe_common.prepare_stateful_target(
+                    target, client, param, _send
+                )
             request = probe_common.build_probe_request(
-                target, param, value, locations=probe_common.LOCATIONS_NO_PATH)
+                active_target, param, value, locations=probe_common.LOCATIONS_NO_PATH)
             if request is None:
                 return None
             url, headers, body = request
             if param.get("location") == "query":
                 return await _send(client, "GET", url, headers, None)
-            return await _send(client, target.method, url, headers, body)
+            return await _send(client, active_target.method, url, headers, body)
 
         # Lazy baseline: a clean parameter must not pay an extra request unless a
         # payload response actually contains a file marker. Fetched at most once.

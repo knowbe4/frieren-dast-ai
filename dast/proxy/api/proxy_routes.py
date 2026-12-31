@@ -638,6 +638,100 @@ def make_router(ctx: DashboardContext) -> APIRouter:
             "entry_id": new_entry_id,
         }
 
+    @router.post("/api/form-replay/{entry_id}")
+    @router.post("/api/entries/{entry_id}/form-replay")
+    async def form_replay_entry(entry_id: str, body: Optional[dict] = None):
+        """Stateful multi-step form workflow replay from the Dashboard / REST API.
+
+        Refreshes single-use CSRF tokens and cookies from the hosting form page,
+        optionally re-executes an upstream chunked/file upload pre-step (binding
+        fresh ``tmpname``/upload IDs), applies optional ``mutations``, and preserves
+        exact baseline wire encoding (including ``double-url-encoded`` ``%3D``/``%26``).
+        """
+        import time as _time
+        from urllib.parse import urlparse as _up
+        import httpx
+
+        from dast.chains.form_replay import execute_form_replay
+        from dast.proxy.internal_auth import with_proxy_auth
+        from dast.scanners.redirect_guard import redirect_guard
+
+        entry = store.get_entry(entry_id)
+        if not entry:
+            return JSONResponse({"error": "not found"}, status_code=404)
+
+        opts = body or {}
+        runner = getattr(ctx, "runner", None)
+        proxy_port = getattr(runner, "_proxy_port", None) if runner is not None else None
+        proxy_url = f"http://127.0.0.1:{proxy_port}" if proxy_port else None
+
+        def _in_scope(url: str) -> bool:
+            if ctx.settings is None:
+                return True
+            return bool(ctx.settings.is_in_scope(url))
+
+        host_name = (_up(entry.url).hostname or "").lower()
+        initial_cookies = {}
+        try:
+            for c in (store.get_cookies_for_host(host_name) or []):
+                if c.get("name"):
+                    initial_cookies[c["name"]] = c.get("value", "")
+        except Exception:
+            initial_cookies = {}
+
+        follow_submit = bool(opts.get("follow_redirects", False))
+
+        async def _sender(method: str, url: str, headers: dict, body_bytes: Optional[bytes]):
+            req_headers = dict(headers or {})
+            req_headers["x-dast-source"] = "replay"
+            known_ids = {e.id for e in store.entries_newest_first()}
+            follow = True if method.upper() == "GET" else follow_submit
+            async with httpx.AsyncClient(
+                proxy=with_proxy_auth(proxy_url) if proxy_url else None,
+                verify=False,
+                follow_redirects=follow,
+                timeout=30.0,
+                event_hooks=redirect_guard(),
+            ) as client:
+                resp = await client.request(
+                    method, url, headers=req_headers, content=body_bytes
+                )
+            resp_headers: dict = {}
+            set_cookies = []
+            for hop in [*list(getattr(resp, "history", None) or []), resp]:
+                for k, v in hop.headers.multi_items():
+                    if k.lower() == "set-cookie":
+                        set_cookies.append(v)
+            for k, v in resp.headers.multi_items():
+                if k.lower() != "set-cookie":
+                    resp_headers[k] = v
+            if set_cookies:
+                resp_headers["set-cookie"] = ", ".join(set_cookies)
+            resolved_id = store.resolve_sent_entry_id(url, method, known_ids) if proxy_url else None
+            return resp.status_code, resp_headers, resp.text, resolved_id
+
+        started = _time.monotonic()
+        result = await execute_form_replay(
+            sender=_sender,
+            is_in_scope=_in_scope,
+            store=store,
+            entry_id=entry_id,
+            mutations=opts.get("mutations") if isinstance(opts.get("mutations"), dict) else None,
+            query_mutations=opts.get("query_mutations") if isinstance(opts.get("query_mutations"), dict) else None,
+            header_mutations=opts.get("header_mutations") if isinstance(opts.get("header_mutations"), dict) else None,
+            form_url=str(opts["form_url"]).strip() if opts.get("form_url") else None,
+            refresh_csrf=bool(opts.get("refresh_csrf", True)),
+            upload_entry_id=str(opts["upload_entry_id"]).strip() if opts.get("upload_entry_id") else None,
+            refresh_upload=opts.get("refresh_upload") if isinstance(opts.get("refresh_upload"), bool) else None,
+            upload_file=opts.get("upload_file") if isinstance(opts.get("upload_file"), dict) else None,
+            encoding=str(opts.get("encoding") or "auto").lower(),
+            initial_cookies=initial_cookies,
+        )
+        result["duration_ms"] = round((_time.monotonic() - started) * 1000.0, 1)
+        if not result.get("ok"):
+            return JSONResponse(result, status_code=400)
+        return result
+
     @router.get("/api/reproduce/{entry_id}")
     async def reproduce_entry(entry_id: str):
         """

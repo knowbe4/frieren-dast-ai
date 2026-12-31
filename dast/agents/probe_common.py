@@ -164,9 +164,121 @@ async def _with_fresh_csrf(target: "CheckTarget", client, param: dict,
             return target if token is None else _replace_csrf(target, form, token, dataclasses)
         form["state"] = "static" if fresh == token else "rotating"
         form["token"] = token = fresh
+        # Propagate any rotated anti-forgery Set-Cookie issued by the form GET page.
+        page_headers = getattr(page, "headers", None)
+        if page_headers is not None and hasattr(page_headers, "get"):
+            try:
+                from http.cookies import SimpleCookie
+                sc_raw = page_headers.get("set-cookie") or page_headers.get("Set-Cookie") or ""
+                if sc_raw:
+                    jar = SimpleCookie()
+                    jar.load(sc_raw)
+                    merged_hdrs = dict(target.headers or {})
+                    for cname, morsel in jar.items():
+                        merged_hdrs = _inject_cookie(merged_hdrs, cname, morsel.value)
+                    target = dataclasses.replace(target, headers=merged_hdrs)
+            except Exception:
+                pass
     if token is None:
         return target
     return _replace_csrf(target, form, token, dataclasses)
+
+
+def _extract_dotted_json(data: object, dotted: str) -> Optional[str]:
+    cur = data
+    for seg in (dotted or "").split("."):
+        if not seg:
+            continue
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
+            cur = cur[int(seg)]
+        else:
+            return None
+    if isinstance(cur, (str, int, float)) and not isinstance(cur, bool):
+        return str(cur)
+    return None
+
+
+async def _with_fresh_upload(
+    target: "CheckTarget",
+    client,
+    param: dict,
+    transport: Send,
+) -> "CheckTarget":
+    """Re-execute an upstream upload pre-step when testing sibling form fields so
+    single-use/expiring ``tmpname`` handles stay valid across probes."""
+    import dataclasses
+    import json as _json
+
+    up = getattr(target, "upload_form", None)
+    if not isinstance(up, dict):
+        return target
+    mappings = up.get("field_to_param") or []
+    if not mappings:
+        return target
+    # When the parameter under test IS the upload handle itself (e.g. LFI payload in
+    # uploader-0-tmpname), skip the pre-upload since the probe overwrites it anyway.
+    target_params = {str(dst) for _, dst in mappings}
+    if param.get("name") in target_params and len(target_params) == 1:
+        return target
+
+    up_headers = {
+        k: v for k, v in dict(up.get("headers") or {}).items()
+        if k.lower() != "content-length"
+    }
+    # Carry current session cookies onto the upload pre-step
+    cur_cookie = (target.headers or {}).get("Cookie") or (target.headers or {}).get("cookie")
+    if cur_cookie:
+        up_headers["Cookie"] = cur_cookie
+    up_body = up.get("body")
+    if isinstance(up_body, bytes):
+        body_payload: object = up_body.decode("utf-8", errors="replace")
+    else:
+        body_payload = up_body
+    try:
+        resp = await transport(
+            client,
+            str(up.get("method") or "POST"),
+            str(up.get("url") or ""),
+            up_headers,
+            body_payload,
+        )
+    except Exception:
+        return target
+    if resp is None or not getattr(resp, "text", ""):
+        return target
+    try:
+        payload_json = _json.loads(resp.text)
+    except Exception:
+        return target
+    new_body = target.body or ""
+    ctype = (target.headers or {}).get("content-type", "")
+    changed = False
+    for json_field, submit_param in mappings:
+        if submit_param == param.get("name"):
+            continue
+        fresh_val = _extract_dotted_json(payload_json, str(json_field))
+        if fresh_val:
+            new_body = _inject_body(new_body, str(submit_param), fresh_val, ctype, location="body")
+            changed = True
+    return dataclasses.replace(target, body=new_body) if changed else target
+
+
+async def prepare_stateful_target(
+    target: "CheckTarget",
+    client,
+    param: dict,
+    transport: Optional[Send] = None,
+) -> "CheckTarget":
+    """Refresh stateful form prerequisites (rotating CSRF token + rotated cookies +
+    upstream chunked upload handles) before constructing a probe request."""
+    send_fn = transport if transport is not None else _default_send
+    if getattr(target, "csrf_form", None):
+        target = await _with_fresh_csrf(target, client, param, send_fn)
+    if getattr(target, "upload_form", None):
+        target = await _with_fresh_upload(target, client, param, send_fn)
+    return target
 
 
 def _replace_csrf(target, form, token, dataclasses):
@@ -200,8 +312,8 @@ async def send_probe(
     is_cookie = param.get("location") == "cookie"
     if is_cookie and is_control_cookie(target.url, param.get("name", "")):
         return None  # The app resets this cookie — probing it tests nothing
-    if getattr(target, "csrf_form", None):
-        target = await _with_fresh_csrf(target, client, param, transport)
+    if getattr(target, "csrf_form", None) or getattr(target, "upload_form", None):
+        target = await prepare_stateful_target(target, client, param, transport)
     request = build_probe_request(target, param, payload,
                                   locations=locations, query_fallback=query_fallback)
     if request is None:

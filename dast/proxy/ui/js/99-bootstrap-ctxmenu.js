@@ -85,16 +85,43 @@
       showToast('Replay failed', true);
     }
   };
+
+  window._formReplayEntry = async function(id) {
+    if (!id) return;
+    showToast('Replaying form workflow (CSRF + upload)…');
+    try {
+      const r = await fetch('/api/form-replay/' + encodeURIComponent(id), {
+        method: 'POST', headers: {'content-type': 'application/json'}, body: '{}',
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) {
+        showToast(`Form replay failed: ${d.error || r.status}`, true);
+        return;
+      }
+      const notes = [d.encoding_used || d.encoding];
+      if (Array.isArray(d.csrf_refreshed) ? d.csrf_refreshed.length : d.csrf_refreshed) notes.push('CSRF refreshed');
+      if (Array.isArray(d.upload_refreshed) ? d.upload_refreshed.length : d.upload_refreshed) notes.push('upload refreshed');
+      showToast(`Form workflow → ${d.status} (${notes.filter(Boolean).join(', ')})`);
+      if (typeof loadAllEntries === 'function') await loadAllEntries();
+      if (d.entry_id && typeof selectRow === 'function') selectRow(d.entry_id);
+    } catch (_) {
+      showToast('Form workflow replay failed', true);
+    }
+  };
   // ── What each target offers ───────────────────────────────────────────────
 
   function requestItems(id) {
     const entry = entries[id];
+    const method = String(entry?.method || '').toUpperCase();
     const items = [
       { label: 'Send to Repeater', run: () => repLoadEntry(id) },
       { label: 'Send to Intruder', run: () => itrLoadEntry(id) },
       { label: 'Replay through proxy', run: () => window._replayEntry(id) },
-      { label: 'Scan with AI…', run: () => openSendToAI(id) },
     ];
+    if (['POST', 'PUT', 'PATCH'].includes(method)) {
+      items.push({ label: 'Replay form workflow (CSRF + upload)', run: () => window._formReplayEntry(id) });
+    }
+    items.push({ label: 'Scan with AI…', run: () => openSendToAI(id) });
     if (entry) items.push({ label: 'Copy URL', sep: true, run: () => copyText(entry.url, 'URL copied') });
     items.push(
       { label: 'Copy as cURL', sep: !entry, run: () => copyCurl(id) },

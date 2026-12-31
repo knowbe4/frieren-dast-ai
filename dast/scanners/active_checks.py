@@ -123,6 +123,9 @@ class CheckTarget:
     # adapter: {"param", "location", "source_url"}; probe_common keeps the
     # runtime state ("state": unknown|rotating|static, "token") in it.
     csrf_form: Optional[Dict[str, str]] = None
+    # An upstream file-upload pre-step whose JSON response feeds a submit field
+    # (e.g. tmpname / uploadId), discovered from TrafficGraph or proxy history.
+    upload_form: Optional[Dict[str, object]] = None
     # In-scope hosts the captured response refers to (subdomain takeover checks).
     related_hosts: Optional[List[str]] = None
     # Shared session TaintStore so agents can inspect cross-endpoint taint sinks.
@@ -545,6 +548,24 @@ def _inject_body(body: str, param: str, value: str, content_type: str,
                 return json.dumps(data)
         except Exception as exc:
             logger.debug("failed to inject payload into JSON body; falling back to form-urlencoded", error=str(exc))
+    # Double-URL-encoded form bodies (%3D / %26, e.g. ASP.NET Core / custom AJAX serializers)
+    if "%3d" in body.lower() and "=" not in body.split("&")[0]:
+        try:
+            from dast.chains.form_replay import (
+                detect_body_encoding,
+                parse_encoded_body,
+                serialize_encoded_body,
+            )
+            raw_b = body.encode("utf-8")
+            if detect_body_encoding(raw_b, content_type) == "double-url-encoded":
+                parsed_b = parse_encoded_body(raw_b, content_type, "double-url-encoded")
+                out_bytes, _ = serialize_encoded_body(
+                    parsed_b, {param: value}, target_encoding="double-url-encoded"
+                )
+                return out_bytes.decode("utf-8", errors="replace")
+        except Exception as exc:
+            logger.debug("double-url-encoded injection fallback", error=str(exc))
+
     # form-urlencoded fallback
     pairs = {}
     for part in body.split("&"):
